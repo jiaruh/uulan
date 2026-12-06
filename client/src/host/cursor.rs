@@ -22,8 +22,10 @@ pub fn run(stop: &AtomicBool, scale: &AtomicU32, send: impl Fn(u8, Vec<u8>)) {
     let mut sent = HashSet::new();
     while !stop.load(Relaxed) {
         std::thread::sleep(Duration::from_millis(30));
+        super::desktop::follow_every(Duration::from_millis(500));
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
         if unsafe { GetCursorInfo(&mut ci) }.is_err() {
+            super::desktop::follow();
             continue;
         }
         let showing = ci.flags.0 & CURSOR_SHOWING.0 != 0 && !ci.hCursor.is_invalid();

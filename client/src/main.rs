@@ -15,9 +15,13 @@ mod host_backend;
 #[cfg(target_os = "macos")]
 mod mac;
 #[cfg(windows)]
+mod setup;
+#[cfg(windows)]
 mod win;
 
 use uulan_core::{config, discovery, headless, net, proto, session};
+#[cfg(windows)]
+use uulan_core::files;
 
 use anyhow::{bail, Context, Result};
 use config::{CodecPref, Config, Resolution};
@@ -52,7 +56,11 @@ usage: uulan                      open the main window
   --discover          list uulan hosts on the LAN and exit
 
        uulan --host --password PW [--port N]
-                      share this PC's screen (Windows host)
+                      share this computer's screen without the main window
+       uulan --install-service | --uninstall-service [--quiet]
+                      (Windows, as administrator) the system service that lets the viewer
+                      see and use the lock screen, the sign-in screen and UAC prompts
+                      (--quiet: errors only on stderr, no message box; the setup program)
        uulan --host-probe
                       list displays and hardware encoders, then exit
        uulan --decode-test FILE.h265 [--drop N,N...]
@@ -223,6 +231,19 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if let Some(r) = service_command(&args) {
+        if let Err(e) = r {
+            // The setup program's calls: a message box in a session nobody sees (a silent install
+            // over SSH) would hang it.
+            if args.iter().any(|a| a == "--quiet") || args[0] == "--launch-unelevated" {
+                eprintln!("error: {e:#}");
+                std::process::exit(1);
+            }
+            fail(&format!("{e:#}"));
+        }
+        return;
+    }
+    #[cfg(windows)]
     if args.first().is_some_and(|a| a == "--decode-test") {
         if let Err(e) = win::decode_test(&args[1..]) {
             eprintln!("error: {e:#}");
@@ -230,7 +251,7 @@ fn main() {
         }
         return;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     if args.first().is_some_and(|a| a == "--host") {
         if let Err(e) = run_host(&args[1..]) {
             fail(&format!("{e:#}"));
@@ -287,6 +308,48 @@ fn run_session(req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     return win::run_session(req, ctl);
     #[cfg(not(windows))]
     return headless::run_session(req, ctl);
+}
+
+/// --install-service / --uninstall-service / --service / --system-host (host/service.rs), and
+/// the setup program's --setup-stop / --launch-unelevated (setup.rs).
+#[cfg(windows)]
+fn service_command(args: &[String]) -> Option<Result<()>> {
+    use host::service;
+    Some(match args.first()?.as_str() {
+        "--setup-stop" => {
+            if setup::stop_all() {
+                std::process::exit(2);
+            }
+            Ok(())
+        }
+        "--launch-unelevated" => setup::launch_unelevated(&args[1..]),
+        "--install-service" => service::install().map(|()| {
+            println!("uulan 系统服务已安装并启动：{}", service::installed_exe().display());
+        }),
+        "--uninstall-service" => service::uninstall().map(|()| println!("uulan 系统服务已卸载")),
+        "--service" => service::run_service(),
+        "--system-host" => service::run_system_host(),
+        _ => return None,
+    })
+}
+
+/// Command-line host on macOS: the same Swift host as the app's (with file transfer), no window.
+#[cfg(target_os = "macos")]
+fn run_host(args: &[String]) -> Result<()> {
+    let (mut port, mut password) = (proto::DEFAULT_PORT, String::new());
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |name: &str| it.next().cloned().with_context(|| format!("{name} needs a value"));
+        match a.as_str() {
+            "--port" => port = val("--port")?.parse()?,
+            "--password" => password = val("--password")?,
+            x => bail!("unknown host option {x}\n\n{USAGE}"),
+        }
+    }
+    if password.is_empty() {
+        bail!("--host needs --password");
+    }
+    mac::run_host_cli(port, &password)
 }
 
 #[cfg(windows)]

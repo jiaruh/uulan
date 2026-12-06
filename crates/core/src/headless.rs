@@ -26,6 +26,8 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let mut last_print = Instant::now();
     let started = Instant::now();
     let mut viewport_sent = false;
+    let mut privacy_sent = (false, false);
+    let mut files: Option<Option<crate::files::FileLink>> = None;
     let mut total_frames = 0u64;
     let mut keyframes = 0u64;
     let mut audio_last = 0u64;
@@ -58,10 +60,56 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                         eprintln!("stream targets rev={revision} reason={reason} fps={fps} kbps={kbps}");
                     }
                 }
+                Event::Privacy(s) => eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported)"),
             }
         }
         if ended.is_some() {
             break;
+        }
+        // Test hook: UULAN_TEST_PRIVACY=1 turns the host's privacy screen on 1 s in
+        // (=2: on at 1 s, off again at 4 s).
+        if let Ok(v) = std::env::var("UULAN_TEST_PRIVACY") {
+            let t = started.elapsed();
+            if !privacy_sent.0 && t >= Duration::from_secs(1) {
+                privacy_sent.0 = true;
+                eprintln!("privacy on");
+                client.input.privacy(true);
+            }
+            if v == "2" && !privacy_sent.1 && t >= Duration::from_secs(4) {
+                privacy_sent.1 = true;
+                eprintln!("privacy off");
+                client.input.privacy(false);
+            }
+        }
+        // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in;
+        // UULAN_TEST_PULL=1 asks for the host's copied files. Received files go to
+        // UULAN_TEST_DEST (default: Downloads).
+        if files.is_none() && started.elapsed() >= Duration::from_secs(1) {
+            let send = std::env::var("UULAN_TEST_SEND").ok().filter(|v| !v.is_empty());
+            let pull = std::env::var("UULAN_TEST_PULL").is_ok_and(|v| v == "1");
+            if send.is_some() || pull {
+                let dest = std::env::var_os("UULAN_TEST_DEST").map(std::path::PathBuf::from);
+                let dest = dest.unwrap_or_else(crate::files::default_downloads);
+                let ev: crate::files::EventFn = std::sync::Arc::new(|e| match e.message() {
+                    Some(m) => eprintln!("files: {m}"),
+                    None => eprintln!("files: {e:?}"),
+                });
+                match crate::files::FileLink::connect(client.info.addr, client.info.token, std::sync::Arc::new(move || dest.clone()), ev) {
+                    Ok(link) => {
+                        if let Some(v) = send {
+                            link.send(v.split(';').map(std::path::PathBuf::from).collect());
+                        }
+                        if pull {
+                            client.input.file_pull();
+                        }
+                        files = Some(Some(link));
+                    }
+                    Err(e) => {
+                        eprintln!("files: {e:#}");
+                        files = Some(None);
+                    }
+                }
+            }
         }
         // Test hook: UULAN_TEST_VIEWPORT=WxH reports that viewport 3 s in (exercises stream re-sizing).
         if !viewport_sent && started.elapsed() >= Duration::from_secs(3) {

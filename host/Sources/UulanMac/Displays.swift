@@ -11,14 +11,20 @@ struct DisplayInfo {
     let isMain: Bool
     let name: String
 
-    /// Main display first, then the rest in CoreGraphics order.
+    /// Main display first, then the rest in CoreGraphics order. While every display is asleep the
+    /// active list is empty; the online list still has them (without mirrors folded together), so
+    /// discovery keeps showing the Mac's displays and a session can wake the one it wants.
     static func all() -> [DisplayInfo] {
         var count: UInt32 = 0
         CGGetActiveDisplayList(0, nil, &count)
         var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
         CGGetActiveDisplayList(count, &ids, &count)
+        ids = Array(ids.prefix(Int(count)))
+        if ids.isEmpty {
+            ids = DisplayWake.onlineDisplays().filter { CGDisplayMirrorsDisplay($0) == kCGNullDirectDisplay }
+        }
         let names = screenNames()
-        var list = ids.prefix(Int(count)).map { id -> DisplayInfo in
+        var list = ids.map { id -> DisplayInfo in
             let (w, h) = displayPixelSize(id)
             return DisplayInfo(id: id, pixelWidth: w, pixelHeight: h, isMain: CGDisplayIsMain(id) != 0,
                                name: names[id] ?? "Display \(id)")

@@ -2,6 +2,7 @@
 //! (../host, linked as the static library UulanMac by build.rs; C interface in its FFI.swift).
 
 use uulan_core::config::{Config, Settings};
+use uulan_core::files::{self, Dir, EventFn, FileEvent, FileLink};
 use uulan_core::proto;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use uulan_core::session_ui::{self, Cmd, Viewer};
@@ -9,6 +10,8 @@ use uulan_ui::{HostBackend, Permission, Platform};
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -85,13 +88,88 @@ struct MacHost;
 /// Where host status events go; replaced on every start.
 static HOST_STATUS: Mutex<Option<Box<dyn Fn(Option<String>) + Send + Sync>>> = Mutex::new(None);
 
+/// The current viewer's file connection to this Mac: (session token, link).
+static HOST_FILES: Mutex<Option<(u32, FileLink)>> = Mutex::new(None);
+
+/// Shows `path` selected in Finder.
+fn reveal(path: &std::path::Path) {
+    let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
+}
+
 extern "C" fn host_event(_ctx: *mut c_void, json: *const c_char) {
     let v: Value = serde_json::from_slice(unsafe { CStr::from_ptr(json) }.to_bytes()).unwrap_or(Value::Null);
-    if v["event"] == "host_status" {
-        if let Some(f) = HOST_STATUS.lock().unwrap().as_ref() {
-            f(v["peer"].as_str().map(str::to_string));
+    let token = v["token"].as_u64().unwrap_or(0) as u32;
+    match v["event"].as_str() {
+        Some("host_status") => {
+            if let Some(f) = HOST_STATUS.lock().unwrap().as_ref() {
+                f(v["peer"].as_str().map(str::to_string));
+            }
         }
+        Some("file_conn") => {
+            use std::os::fd::FromRawFd;
+            let Some(fd) = v["fd"].as_i64().filter(|&fd| fd >= 0) else { return };
+            // Swift handed the socket over: it is ours to close from here on.
+            let stream = unsafe { std::net::TcpStream::from_raw_fd(fd as i32) };
+            // Test hook: UULAN_HOST_FILES_DIR=path receives there, without showing Finder.
+            let test_dir = std::env::var_os("UULAN_HOST_FILES_DIR").map(PathBuf::from);
+            let quiet = test_dir.is_some();
+            let ev: EventFn = Arc::new(move |e: FileEvent| match &e {
+                FileEvent::Progress { done, .. } if *done > 0 => {}
+                FileEvent::Closed(why) => eprintln!("files: connection closed ({why})"),
+                FileEvent::Done { dir: Dir::Recv, items, .. } => {
+                    eprintln!("files: {}", e.message().unwrap_or_default());
+                    if let (Some(p), false) = (items.first(), quiet) {
+                        reveal(p);
+                    }
+                }
+                _ => eprintln!("files: {}", e.message().unwrap_or_default()),
+            });
+            let dest: files::DestFn = match test_dir {
+                Some(d) => Arc::new(move || d.clone()),
+                None => Arc::new(files::default_downloads),
+            };
+            match FileLink::accept(stream, dest, ev) {
+                Ok(link) => {
+                    if let Some((_, old)) = HOST_FILES.lock().unwrap().replace((token, link)) {
+                        old.close();
+                    }
+                }
+                Err(e) => eprintln!("files: {e:#}"),
+            }
+        }
+        Some("file_pull") => {
+            let link = HOST_FILES.lock().unwrap().as_ref().filter(|(t, l)| *t == token && !l.is_closed()).map(|(_, l)| l.clone());
+            let Some(link) = link else { return };
+            let paths: Vec<PathBuf> =
+                v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
+            if paths.is_empty() {
+                link.notice("对方 Mac 的剪贴板里没有文件：先在那台 Mac 的访达里选中文件，按 ⌘C 复制");
+            } else {
+                link.send(paths);
+            }
+        }
+        Some("session_end") => {
+            let mut g = HOST_FILES.lock().unwrap();
+            if g.as_ref().is_some_and(|(t, _)| *t == token) {
+                if let Some((_, l)) = g.take() {
+                    l.close();
+                }
+            }
+        }
+        _ => {}
     }
+}
+
+extern "C" {
+    fn CFRunLoopRun();
+}
+
+/// `uulan --host`: the host without the main window, until the process is killed.
+pub fn run_host_cli(port: u16, password: &str) -> anyhow::Result<()> {
+    MacHost.start(port, password, Box::new(|peer| eprintln!("host: {}", peer.as_deref().unwrap_or("no session"))))?;
+    eprintln!("uulan host listening on TCP {port}");
+    unsafe { CFRunLoopRun() };
+    Ok(())
 }
 
 impl HostBackend for MacHost {
@@ -120,8 +198,20 @@ impl HostBackend for MacHost {
     fn permissions(&self) -> Vec<Permission> {
         let p = unsafe { ls_permissions() };
         vec![
-            Permission { name: "屏幕录制", granted: p & 1 != 0, hint: "对方看不到这台 Mac 的画面" },
-            Permission { name: "辅助功能", granted: p & 2 != 0, hint: "对方的键盘和鼠标操作无效" },
+            Permission {
+                name: "屏幕录制",
+                granted: p & 1 != 0,
+                hint: "未允许：对方看不到这台 Mac 的画面",
+                action: "打开系统设置",
+                done: "已允许",
+            },
+            Permission {
+                name: "辅助功能",
+                granted: p & 2 != 0,
+                hint: "未允许：对方的键盘和鼠标操作无效",
+                action: "打开系统设置",
+                done: "已允许",
+            },
         ]
     }
 
@@ -209,8 +299,26 @@ fn save_settings(settings: &Settings) {
     cfg.save();
 }
 
+enum FileJob {
+    Send(Vec<PathBuf>),
+    Pull,
+}
+
 struct MacSession {
     id: u64,
+    /// Back to this session's own event loop (file connection results and events).
+    tx: mpsc::Sender<Value>,
+    /// The host confirmed its privacy screen is on (re-applied after an in-place reconnect).
+    privacy: bool,
+    /// Where and with which token the file connection goes (from "connected" / "reconnected").
+    file_target: Option<(SocketAddr, u32)>,
+    /// Bumped on every (re)connect: a file connection opened for an older one is dropped.
+    conn_gen: u64,
+    files: Option<(u64, FileLink)>,
+    file_jobs: Vec<FileJob>,
+    files_connecting: bool,
+    /// The file connection being opened hands its result over here (with its generation).
+    files_slot: Arc<Mutex<Option<(u64, Result<FileLink, String>)>>>,
     req: SessionRequest,
     good: SessionRequest,
     good_game: bool,
@@ -227,11 +335,19 @@ fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, b
 }
 
 impl MacSession {
-    fn new(id: u64, req: SessionRequest) -> Self {
+    fn new(id: u64, req: SessionRequest, tx: mpsc::Sender<Value>) -> Self {
         let fullscreen = req.settings.fullscreen;
         let good = req.clone();
         Self {
             id,
+            tx,
+            privacy: false,
+            file_target: None,
+            conn_gen: 0,
+            files: None,
+            file_jobs: Vec::new(),
+            files_connecting: false,
+            files_slot: Arc::new(Mutex::new(None)),
             req,
             good,
             good_game: false,
@@ -253,6 +369,7 @@ impl MacSession {
             hevc_available: self.req.hevc_available,
             fullscreen: self.fullscreen,
             game: self.game,
+            privacy: self.privacy,
         };
         let j = cstr(&session_ui::ui_json(&st).to_string());
         unsafe { ls_viewer_set_ui(self.id, j.as_ptr()) };
@@ -305,6 +422,21 @@ impl MacSession {
                     .collect()
             })
             .unwrap_or_default();
+
+        // A new session on the host: new token, the old file connection is gone with the old one.
+        self.conn_gen += 1;
+        if let Some((_, l)) = self.files.take() {
+            l.close();
+        }
+        let token = v["token"].as_u64().unwrap_or(0) as u32;
+        self.file_target = v["peer_ip"]
+            .as_str()
+            .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
+            .filter(|_| token != 0)
+            .map(|ip| (SocketAddr::from((ip, self.req.port)), token));
+        if self.privacy {
+            self.viewer_cmd("privacy_on"); // the host turned it off with the old session
+        }
 
         self.req.display_id = display_id;
         if let Some(d) = displays.iter().find(|d| d.id == display_id) {
@@ -444,6 +576,13 @@ impl MacSession {
                 }
             }
             Cmd::Minimize => self.viewer_cmd("minimize"),
+            Cmd::Privacy => {
+                let on = !self.privacy;
+                self.toast(if on { "正在开启隐私屏…" } else { "正在关闭隐私屏…" });
+                self.viewer_cmd(if on { "privacy_on" } else { "privacy_off" });
+            }
+            Cmd::SendFiles => self.viewer_cmd("pick_files"),
+            Cmd::PullFiles => self.file_job(FileJob::Pull),
             Cmd::Disconnect => unsafe { ls_viewer_close(self.id) },
             Cmd::Refresh => self.viewer_cmd("refresh"),
             Cmd::Combo(k) => {
@@ -454,6 +593,102 @@ impl MacSession {
                 }
             }
             _ => {}
+        }
+    }
+}
+
+impl MacSession {
+    fn on_privacy(&mut self, state: u8) {
+        let on = state == proto::PRIVACY_ON;
+        let was = std::mem::replace(&mut self.privacy, on);
+        match state {
+            proto::PRIVACY_ON if !was => self.toast("隐私屏已开启：对方的显示器已变黑"),
+            proto::PRIVACY_OFF if was => self.toast("隐私屏已关闭"),
+            proto::PRIVACY_UNSUPPORTED => self.toast("对方的系统不支持隐私屏"),
+            _ => {}
+        }
+        if on != was {
+            self.push_ui();
+        }
+    }
+
+    /// Runs `job` on the file connection, opening it first if need be (off this thread).
+    fn file_job(&mut self, job: FileJob) {
+        let Some((addr, token)) = self.file_target else {
+            return self.toast("未连接，无法传输文件");
+        };
+        if let Some((g, link)) = &self.files {
+            if *g == self.conn_gen && !link.is_closed() {
+                let link = link.clone();
+                return self.run_file_job(&link, job);
+            }
+        }
+        self.file_jobs.push(job);
+        if std::mem::replace(&mut self.files_connecting, true) {
+            return;
+        }
+        let (tx, slot, gen) = (self.tx.clone(), self.files_slot.clone(), self.conn_gen);
+        let _ = std::thread::Builder::new().name("files-connect".into()).spawn(move || {
+            let etx = std::sync::Mutex::new(tx.clone());
+            let ev: EventFn = Arc::new(move |e: FileEvent| {
+                let reveal = match &e {
+                    FileEvent::Done { dir: Dir::Recv, items, .. } => items.first().map(|p| p.to_string_lossy().into_owned()),
+                    _ => None,
+                };
+                if let Some(text) = e.message() {
+                    let _ = etx.lock().unwrap().send(json!({ "event": "file_msg", "text": text, "reveal": reveal }));
+                }
+            });
+            let r = FileLink::connect(addr, token, Arc::new(files::default_downloads), ev).map_err(|e| format!("{e:#}"));
+            *slot.lock().unwrap() = Some((gen, r));
+            let _ = tx.send(json!({ "event": "files_link" }));
+        });
+    }
+
+    fn on_files_link(&mut self) {
+        let Some((gen, r)) = self.files_slot.lock().unwrap().take() else { return };
+        self.files_connecting = false;
+        let jobs = std::mem::take(&mut self.file_jobs);
+        match r {
+            Ok(link) if gen == self.conn_gen => {
+                for j in jobs {
+                    self.run_file_job(&link, j);
+                }
+                if let Some((_, old)) = self.files.replace((gen, link)) {
+                    old.close();
+                }
+            }
+            Ok(link) => {
+                link.close();
+                if !jobs.is_empty() {
+                    self.toast("连接已重建，请再操作一次");
+                }
+            }
+            Err(e) => self.toast(&format!("无法传输文件：{e}")),
+        }
+    }
+
+    fn run_file_job(&mut self, link: &FileLink, job: FileJob) {
+        match job {
+            FileJob::Send(paths) => {
+                if !link.send(paths) {
+                    self.toast("文件传输连接已断开");
+                }
+            }
+            FileJob::Pull => {
+                self.toast("正在接收对方复制的文件…");
+                self.viewer_cmd("file_pull");
+            }
+        }
+    }
+
+    fn on_file_msg(&mut self, v: &Value) {
+        if let Some(t) = v["text"].as_str() {
+            self.toast(t);
+        }
+        // In fullscreen Finder would come up over the session; the toast says where they are.
+        if let (Some(p), false) = (v["reveal"].as_str(), self.fullscreen) {
+            reveal(std::path::Path::new(p));
         }
     }
 }
@@ -473,10 +708,11 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     let (tx, rx) = mpsc::channel::<Value>();
     let serial = SESSION_SERIAL.fetch_add(1, Relaxed);
     *ACTIVE_SESSION_TX.lock().unwrap() = Some((serial, tx.clone()));
+    let own_tx = tx.clone();
     let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
     let json = cstr(&params);
     let id = unsafe { ls_viewer_open(json.as_ptr(), viewer_event, ctx) };
-    let mut sess = MacSession::new(id, req);
+    let mut sess = MacSession::new(id, req, own_tx);
     *ctl.status.lock().unwrap() = format!("正在连接 {}…", sess.req.addr);
     let mut close_sent = false;
     loop {
@@ -495,6 +731,20 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                     sess.on_cmd(cmd);
                 }
             }
+            Ok(v) if v["event"] == "privacy" => {
+                sess.on_privacy(v["state"].as_u64().unwrap_or(0) as u8);
+            }
+            Ok(v) if v["event"] == "files" => {
+                let paths: Vec<PathBuf> = v["paths"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect())
+                    .unwrap_or_default();
+                if !paths.is_empty() {
+                    sess.file_job(FileJob::Send(paths));
+                }
+            }
+            Ok(v) if v["event"] == "files_link" => sess.on_files_link(),
+            Ok(v) if v["event"] == "file_msg" => sess.on_file_msg(&v),
             Ok(v) if v["event"] == "edge_pos" => {
                 if let Some(pos) = v["pos"].as_f64() {
                     sess.req.settings.edge_pos = (pos as f32).clamp(0.0, 1.0);
@@ -559,5 +809,8 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         }
     }
     let _ = ACTIVE_VIEWER.compare_exchange(id, 0, Relaxed, Relaxed);
+    if let Some((_, l)) = sess.files.take() {
+        l.close();
+    }
     end
 }

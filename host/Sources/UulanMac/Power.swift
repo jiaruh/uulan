@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import IOKit.pwr_mgt
 
@@ -58,5 +59,51 @@ enum RemoteActivity {
             IOPMAssertionDeclareUserActivity("uulan: remote input" as CFString, kIOPMUserActiveLocal, &aid)
             id = aid
         }
+    }
+}
+
+/// A display that went to sleep on idle drops out of CGGetActiveDisplayList and ScreenCaptureKit,
+/// so a viewer connecting while the screen is off got "can't start capture" until something else
+/// woke it (someone at the Mac, or another remote tool). Wake it first, as a key press would.
+enum DisplayWake {
+    private static var id: IOPMAssertionID = 0
+    private static let lock = NSLock()
+
+    /// Declares user activity (powers the displays on, resets the idle timer) and waits until
+    /// `display` (0 = the main one) is awake, at most `timeout`. Returns the seconds it waited;
+    /// nil if it was still asleep at the deadline.
+    @discardableResult
+    static func wake(_ display: CGDirectDisplayID, timeout: TimeInterval = 5) -> TimeInterval? {
+        lock.lock()
+        var aid = id
+        IOPMAssertionDeclareUserActivity("uulan: viewer connected" as CFString, kIOPMUserActiveLocal, &aid)
+        id = aid
+        lock.unlock()
+        let start = Date()
+        while sleeping(display) {
+            if Date().timeIntervalSince(start) >= timeout { return nil }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        return Date().timeIntervalSince(start)
+    }
+
+    /// `display` (0 or not connected = the main one) is asleep, or every display is. False on a
+    /// Mac with no display at all: there is nothing to wake.
+    static func sleeping(_ display: CGDirectDisplayID) -> Bool {
+        let online = onlineDisplays()
+        if online.isEmpty { return false }
+        var active: UInt32 = 0
+        CGGetActiveDisplayList(0, nil, &active)
+        if active == 0 { return true }
+        let target = online.contains(display) ? display : CGMainDisplayID()
+        return CGDisplayIsAsleep(target) != 0
+    }
+
+    static func onlineDisplays() -> [CGDirectDisplayID] {
+        var n: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &n)
+        var ids = [CGDirectDisplayID](repeating: 0, count: Int(n))
+        CGGetOnlineDisplayList(n, &ids, &n)
+        return Array(ids.prefix(Int(n)))
     }
 }

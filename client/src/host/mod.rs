@@ -9,9 +9,12 @@ mod audio;
 mod capture;
 mod clipboard;
 mod cursor;
+mod desktop;
 mod displays;
 mod encoder;
 mod input;
+mod privacy;
+pub mod service;
 mod session;
 mod udp;
 
@@ -38,6 +41,13 @@ impl Default for HostOptions {
 
 static LOG: Mutex<Option<std::fs::File>> = Mutex::new(None);
 
+/// This process is the system host (service.rs): SYSTEM in the user's session.
+static SYSTEM_MODE: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn system_mode() -> bool {
+    SYSTEM_MODE.load(Relaxed)
+}
+
 pub fn log(msg: impl AsRef<str>) {
     let line = format!("[{:10.3}] {}", crate::net::now_us() as f64 / 1e6, msg.as_ref());
     eprintln!("{line}");
@@ -50,6 +60,18 @@ pub fn log(msg: impl AsRef<str>) {
 
 fn open_log() {
     open_log_named("host.log");
+}
+
+/// The service and the system host log to %ProgramData%\uulan (SYSTEM's %APPDATA% is buried
+/// in System32).
+pub(crate) fn open_log_at(path: &std::path::Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::rename(path, path.with_extension("old.log"));
+    if let Ok(f) = std::fs::File::create(path) {
+        *LOG.lock().unwrap() = Some(f);
+    }
 }
 
 fn open_log_named(name: &str) {
@@ -128,6 +150,34 @@ impl Server {
     }
 }
 
+/// Where files from the viewer go: the Downloads folder of the user at this PC (the system
+/// host: of the signed-in user; at the sign-in screen, the public Downloads).
+pub(crate) fn user_downloads() -> std::path::PathBuf {
+    if !system_mode() {
+        return crate::win::shell::downloads(None);
+    }
+    match service::user_token() {
+        Some(t) => crate::win::shell::downloads(Some(t.0)),
+        None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()).join("Downloads"),
+    }
+}
+
+/// Shows a received file in Explorer, on this PC's screen (the viewer sees it there).
+pub(crate) fn reveal(p: &std::path::Path) {
+    if !system_mode() {
+        return crate::win::shell::reveal(p);
+    }
+    // Explorer as the signed-in user, not as SYSTEM.
+    if let Err(e) = service::run_as_user(&crate::win::shell::reveal_command(p)) {
+        log(format!("can't show {} in Explorer: {e:#}", p.display()));
+    }
+}
+
+/// Files and folders copied in Explorer.
+pub(crate) fn clipboard_files() -> Vec<std::path::PathBuf> {
+    crate::win::shell::clipboard_files()
+}
+
 fn process_setup() {
     unsafe {
         use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -140,7 +190,9 @@ fn process_setup() {
 /// Starts the host (UDP, discovery, TCP accept loop) and returns once it is listening.
 pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     process_setup();
-    open_log();
+    if LOG.lock().unwrap().is_none() {
+        open_log();
+    }
     let udp = udp::Udp::bind(opts.port + 1)?;
     udp.start();
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))

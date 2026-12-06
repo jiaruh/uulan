@@ -29,12 +29,37 @@ u8  type
 | 0x0A Clipboard | 双向 | u8 format(0=UTF-8 文本), 内容字节（换行用 `\n`） |
 | 0x0B Bye | H→C | u8 reason（1=被另一台控制端顶替，2=在 Mac 上断开）；随后关闭连接。客户端据此决定是否自动重连 |
 | 0x0C StreamTargets | H→C | 12 字节小端（协商 `F_TELEMETRY` 时发送）：`u8 schema(=1), u8 reason(0=init,1=encode,2=decode,3=network,4=probe,5=rollback), u16 fps, u32 kbps, u32 revision` |
+| 0x20 Privacy | 双向 | C→H：u8 1=打开隐私屏，0=关闭。H→C：每次变化后回 u8 状态（0 关，1 开，2 被控端不支持）。隐私屏 = 被控端每块屏幕盖上黑色窗口（本地的人看不到操作），这些窗口不进采集画面（Windows：`WDA_EXCLUDEFROMCAPTURE`，需 Windows 10 2004+；Mac：ScreenCaptureKit 的 `excludingWindows`）。会话结束时被控端自动关闭；控制端原地重连后重新打开。旧被控端不认识这条消息，不会回复 |
+| 0x21 FilePull | C→H | 空：请被控端把它剪贴板里复制的文件（Windows 资源管理器 Ctrl+C / 访达 ⌘C）通过文件连接发过来；没有文件时被控端在文件连接上回 FILE_NOTICE |
 
 Hello flags / granted_flags：bit0 光标画进视频，bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 
 显示器列表：`u8 count`，每项 `u32 id, u16 width, u16 height（像素）, u8 is_main, str8 name`。
 
 被控端同一时间只服务一个控制端：新连接通过密码校验后，旧会话收到 Bye(1) 并被关闭；密码错误的连接不影响当前会话。
+
+## 文件连接（TCP PORT，第二条连接）
+
+文件互传不走控制连接（大文件会堵住按键和鼠标），控制端按需再连一次同一个 TCP 端口，第一条消息是 `FILE_HELLO` 而不是 Hello。帧格式同上。
+
+| type | 方向 | 内容 |
+|---|---|---|
+| 0x40 FILE_HELLO | C→H | u32 token（HelloAck 里的会话 token；连接必须来自当前会话的控制端 IP） |
+| 0x40 FILE_HELLO | H→C | u8 status（0 ok，1 没有这个会话，2 这个被控端不支持文件传输——比如命令行版 uulan-host） |
+| 0x41 FILE_BATCH | 双向 | u32 batch_id, u32 文件数, u64 总字节数, str8 标签（给人看的，如「照片」（37 个文件）） |
+| 0x42 FILE_BEGIN | 双向 | u8 kind（0 文件，1 文件夹）, u64 大小, u16 长度 + UTF-8 相对路径（`/` 分隔，第一段是顶层项目名） |
+| 0x43 FILE_DATA | 双向 | 当前文件的原始字节，每条 ≤ 256 KiB |
+| 0x44 FILE_END | 双向 | 空：当前文件结束 |
+| 0x45 FILE_BATCH_END | 双向 | u32 batch_id, u8 status（0 完整，1 取消或出错） |
+| 0x46 FILE_CANCEL | 收→发 | u32 batch_id：接收方出错（磁盘满、无法写入），发送方停止这一批 |
+| 0x47 FILE_NOTICE | 双向 | UTF-8 文本，给对方的人看（如「剪贴板里没有文件」） |
+
+- 两个方向各自独立，可以同时传；同一方向一次一批。
+- 接收方把每个顶层项目放进「下载」文件夹，重名时改成 `名字 (1).扩展名`；文件先写成 `名字.uulanpart`，FILE_END 后改名。
+- 接收方净化路径：拒绝 `..`，去掉盘符和开头的 `/`，替换 Windows 不允许的字符，避开 CON/NUL 等保留名——永远写不到下载文件夹之外。
+- 发送方跳过文件夹里的符号链接。
+- 会话结束（控制连接断开、被顶替）时被控端关闭文件连接；原地重连后 token 变了，控制端下次用时重新连。
+- 实现：`crates/core/src/files.rs`（两端共用，Mac 被控端由 Swift 校验 token 后把 socket 交给 Rust）。
 
 ## UDP 媒体包（PORT+1）
 

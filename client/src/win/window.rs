@@ -11,13 +11,15 @@ use super::cursor::{Cursors, Shape};
 use chrome::{Btn, TITLE_H};
 use super::renderer::fit;
 use super::{
-    clipboard, post, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL, WM_APP_HOTKEY,
-    WM_APP_MENU, WM_APP_PING,
+    clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
+    WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PING,
 };
+use crate::files::{Dir, FileEvent, FileLink};
+use std::path::PathBuf;
 use crate::config::Settings;
 use crate::net::{Client, Closer, Event, InputSender, SessionInfo, Stats};
 use crate::session::{bye_message, SessionCtl, SessionRequest};
-use uulan_core::session_ui::{self, Action, Cmd, Entry, MenuKind, Tool, Viewer};
+use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -84,6 +86,11 @@ const VIDEO_CLASS: windows::core::PCWSTR = w!("uulan.video");
 const BAR_CLASS: windows::core::PCWSTR = w!("uulan.bar");
 const EDGE_CLASS: windows::core::PCWSTR = w!("uulan.edge");
 
+enum FileJob {
+    Send(Vec<PathBuf>),
+    Pull,
+}
+
 struct Conn {
     gen: u32,
     info: SessionInfo,
@@ -99,7 +106,7 @@ struct Ui {
     video_wnd: HWND,
     /// Notice toast (click-through).
     bar: HWND,
-    /// Fullscreen edge tab / toolbar panel.
+    /// Fullscreen floating button (opens the menu).
     edge: HWND,
     font: Cell<HFONT>,
     glyph_font: Cell<HFONT>,
@@ -108,9 +115,10 @@ struct Ui {
     active: Cell<bool>,
     title_hover: Cell<Option<Btn>>,
     title_press: Cell<Option<Btn>>,
-    edge_open: Cell<bool>,
-    edge_hover: Cell<Option<Btn>>,
-    edge_press_btn: Cell<Option<Btn>>,
+    edge_hover: Cell<bool>,
+    edge_press: Cell<bool>,
+    /// The menu is open from the floating button (drawn lit).
+    edge_menu: Cell<bool>,
     /// (cursor x, window x at press, dragging)
     edge_drag: Cell<Option<(i32, i32, bool)>>,
     edge_shape: Cell<(i32, i32)>,
@@ -142,6 +150,13 @@ struct Ui {
     hook: Cell<HHOOK>,
     arrow: HCURSOR,
     game: Cell<bool>,
+    /// The host confirmed its privacy screen is on (re-applied after an in-place reconnect).
+    privacy: Cell<bool>,
+    /// File connection of the current session (opened on first use), with its generation.
+    files: RefCell<Option<(u32, FileLink)>>,
+    /// What waits for the file connection to open.
+    file_jobs: RefCell<Vec<FileJob>>,
+    files_connecting: Cell<bool>,
     /// Window is minimized; the host has been told to slow down.
     minimized: Cell<bool>,
     menu_open: Cell<bool>,
@@ -308,6 +323,9 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             None,
         )?;
         let _ = SetLayeredWindowAttributes(edge, COLORREF(0), 238, LWA_ALPHA);
+        // Files dropped on the session window go to the other computer.
+        shell::accept_drops(hwnd);
+        shell::accept_drops(video_wnd);
         let dpi = GetDpiForWindow(hwnd).max(96);
         let scale = dpi as f32 / 96.0;
 
@@ -323,9 +341,9 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             active: Cell::new(true),
             title_hover: Cell::new(None),
             title_press: Cell::new(None),
-            edge_open: Cell::new(false),
-            edge_hover: Cell::new(None),
-            edge_press_btn: Cell::new(None),
+            edge_hover: Cell::new(false),
+            edge_press: Cell::new(false),
+            edge_menu: Cell::new(false),
             edge_drag: Cell::new(None),
             edge_shape: Cell::new((0, 0)),
             frame_dark: Cell::new(None),
@@ -353,6 +371,10 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             hook: Cell::new(HHOOK::default()),
             arrow,
             game: Cell::new(false),
+            privacy: Cell::new(false),
+            files: RefCell::new(None),
+            file_jobs: RefCell::new(Vec::new()),
+            files_connecting: Cell::new(false),
             minimized: Cell::new(false),
             menu_open: Cell::new(false),
             clip_seq: Cell::new(clipboard::sequence()),
@@ -503,17 +525,22 @@ fn add_sub(menu: HMENU, sub: HMENU, text: &str) {
     }
 }
 
-unsafe fn populate_menu(menu: HMENU, entries: &[Entry]) {
+/// `icons`: their size and color (`chrome::prepare_menu`).
+unsafe fn populate_menu(menu: HMENU, entries: &[Entry], icons: (i32, COLORREF)) {
+    // One column for the check mark or the icon: a toggle that is on shows the check.
+    let mi = MENUINFO { cbSize: std::mem::size_of::<MENUINFO>() as u32, fMask: MIM_STYLE, dwStyle: MNS_CHECKORBMP, ..Default::default() };
+    let _ = SetMenuInfo(menu, &mi);
     for e in entries {
         match e {
             Entry::Separator => add_item(menu, MF_SEPARATOR, 0, ""),
-            Entry::Sub { label, items } => {
+            Entry::Sub { label, icon, items } => {
                 if let Ok(sub) = CreatePopupMenu() {
-                    populate_menu(sub, items);
+                    populate_menu(sub, items, icons);
                     add_sub(menu, sub, label);
+                    set_menu_icon(menu, *icon, icons);
                 }
             }
-            Entry::Item { label, cmd, checked, enabled, keys } => {
+            Entry::Item { label, cmd, checked, enabled, keys, icon } => {
                 let mut flags = MF_STRING;
                 if *checked {
                     flags |= MF_CHECKED;
@@ -527,8 +554,19 @@ unsafe fn populate_menu(menu: HMENU, entries: &[Entry]) {
                 };
                 let id = cmd.map_or(0, |c| c.id() as usize);
                 add_item(menu, flags, id, &text);
+                set_menu_icon(menu, *icon, icons);
             }
         }
+    }
+}
+
+/// The icon of the item just appended.
+unsafe fn set_menu_icon(menu: HMENU, icon: Option<Icon>, (px, color): (i32, COLORREF)) {
+    let Some(bmp) = icon.and_then(|i| chrome::menu_icon(i, px, color)) else { return };
+    let n = GetMenuItemCount(menu);
+    if n > 0 {
+        let mii = MENUITEMINFOW { cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32, fMask: MIIM_BITMAP, hbmpItem: bmp, ..Default::default() };
+        let _ = SetMenuItemInfoW(menu, (n - 1) as u32, true, &mii);
     }
 }
 
@@ -593,6 +631,9 @@ impl Ui {
         }
         self.bye.set(None);
         self.last_mouse.set(None);
+        if self.privacy.get() {
+            input.privacy(true); // the host turned it off with the old session
+        }
         *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
         self.refresh_cursor();
         self.update_title();
@@ -602,6 +643,9 @@ impl Ui {
     fn drop_conn(&self) {
         if let Some(c) = self.conn.borrow_mut().take() {
             c.input.release_all();
+        }
+        if let Some((_, l)) = self.files.borrow_mut().take() {
+            l.close(); // belongs to the old session's token
         }
         *self.shared.audio.lock().unwrap() = None;
         self.buttons.set(0);
@@ -767,11 +811,121 @@ impl Ui {
                     // Live target_fps / target_kbps are already stored atomically on Stats by tcp-rx.
                 }
                 Event::Bye(code) => self.bye.set(Some(code)),
+                Event::Privacy(state) => {
+                    let on = state == crate::proto::PRIVACY_ON;
+                    let was = self.privacy.replace(on);
+                    match state {
+                        crate::proto::PRIVACY_ON if !was => self.set_notice("隐私屏已开启：对方的显示器已变黑"),
+                        crate::proto::PRIVACY_OFF if was => self.set_notice("隐私屏已关闭"),
+                        crate::proto::PRIVACY_UNSUPPORTED => self.set_notice("对方的系统不支持隐私屏"),
+                        _ => {}
+                    }
+                }
                 Event::Disconnected(why) => {
                     self.connection_lost(why);
                     return;
                 }
             }
+        }
+    }
+
+    // ---- file transfer ------------------------------------------------------------
+
+    /// Runs `job` on the file connection, opening it first if need be (off the UI thread).
+    fn file_job(&self, job: FileJob) {
+        let Some((gen, addr, token)) = self.conn.borrow().as_ref().map(|c| (c.gen, c.info.addr, c.info.token)) else {
+            return self.set_notice("未连接，无法传输文件");
+        };
+        if let Some((g, link)) = self.files.borrow().as_ref() {
+            if *g == gen && !link.is_closed() {
+                return self.run_file_job(link, job);
+            }
+        }
+        self.file_jobs.borrow_mut().push(job);
+        if self.files_connecting.replace(true) {
+            return;
+        }
+        let (shared, hwnd) = (self.shared.clone(), self.hwnd.0 as isize);
+        let _ = std::thread::Builder::new().name("files-connect".into()).spawn(move || {
+            let s2 = shared.clone();
+            let ev: crate::files::EventFn = Arc::new(move |e| {
+                s2.file_events.lock().unwrap().push_back(e);
+                post(hwnd, WM_APP_FILE_EVENTS, 0);
+            });
+            let r = FileLink::connect(addr, token, Arc::new(|| shell::downloads(None)), ev).map_err(|e| format!("{e:#}"));
+            *shared.files_link.lock().unwrap() = Some((gen, r));
+            post(hwnd, WM_APP_FILES, 0);
+        });
+    }
+
+    fn on_files_link(&self) {
+        let Some((gen, r)) = self.shared.files_link.lock().unwrap().take() else { return };
+        self.files_connecting.set(false);
+        let jobs: Vec<FileJob> = self.file_jobs.borrow_mut().drain(..).collect();
+        let current = self.conn.borrow().as_ref().map(|c| c.gen) == Some(gen);
+        match r {
+            Ok(link) if current => {
+                for j in jobs {
+                    self.run_file_job(&link, j);
+                }
+                if let Some((_, old)) = self.files.borrow_mut().replace((gen, link)) {
+                    old.close();
+                }
+            }
+            Ok(link) => {
+                link.close();
+                if !jobs.is_empty() {
+                    self.set_notice("连接已重建，请再操作一次");
+                }
+            }
+            Err(e) => self.set_notice(&format!("无法传输文件：{e}")),
+        }
+    }
+
+    fn run_file_job(&self, link: &FileLink, job: FileJob) {
+        match job {
+            FileJob::Send(paths) => {
+                if !link.send(paths) {
+                    self.set_notice("文件传输连接已断开");
+                }
+            }
+            FileJob::Pull => {
+                if let Some(i) = self.input() {
+                    self.set_notice("正在接收对方复制的文件…");
+                    i.file_pull();
+                }
+            }
+        }
+    }
+
+    fn on_file_events(&self) {
+        let evs: Vec<FileEvent> = self.shared.file_events.lock().unwrap().drain(..).collect();
+        for e in evs {
+            if let Some(m) = e.message() {
+                self.set_notice(&m);
+            }
+            if let FileEvent::Done { dir: Dir::Recv, items, .. } = &e {
+                // In fullscreen Explorer would cover the session; the notice says where they are.
+                if let (Some(p), false) = (items.first(), self.fullscreen()) {
+                    shell::reveal(p);
+                }
+            }
+        }
+    }
+
+    fn pick_and_send(&self) {
+        self.menu_open.set(true); // keys typed in the dialog stay local
+        self.focus_lost();
+        let paths = shell::pick_files(self.hwnd, "选择要发送到对方电脑的文件");
+        self.menu_open.set(false);
+        if !paths.is_empty() {
+            self.file_job(FileJob::Send(paths));
+        }
+    }
+
+    fn on_drop(&self, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            self.file_job(FileJob::Send(paths));
         }
     }
 
@@ -1000,6 +1154,9 @@ impl Ui {
                     let _ = GetMonitorInfoW(mon, &mut mi);
                     let r = mi.rcMonitor;
                     SetWindowLongPtrW(hwnd, GWL_STYLE, (WS_POPUP | WS_VISIBLE).0 as isize);
+                    // Not SWP_NOOWNERZORDER: with it the window goes on top of its own popups
+                    // (the floating button, the toast), which then stay hidden behind the
+                    // video until the window is activated again.
                     let _ = SetWindowPos(
                         hwnd,
                         HWND_TOP,
@@ -1007,7 +1164,7 @@ impl Ui {
                         r.top,
                         r.right - r.left,
                         r.bottom - r.top,
-                        SWP_FRAMECHANGED | SWP_NOOWNERZORDER,
+                        SWP_FRAMECHANGED,
                     );
                 }
                 Some((style, wp)) => {
@@ -1026,7 +1183,10 @@ impl Ui {
             }
         }
         self.req.borrow_mut().settings.fullscreen = self.fullscreen();
-        self.edge_open.set(false);
+        unsafe {
+            // Shown again by update_bar, on top.
+            let _ = ShowWindow(self.edge, SW_HIDE);
+        }
         self.edge_shape.set((0, 0));
         self.layout();
         self.clip();
@@ -1137,22 +1297,22 @@ impl Ui {
             hevc_available: req.hevc_available,
             fullscreen: self.fullscreen(),
             game: self.game.get(),
+            privacy: self.privacy.get(),
         };
         f(&st)
     }
 
-    /// Hotkey / legacy entry: the full menu under the "more" button (or the edge tab).
+    /// Hotkey / legacy entry: the full menu under the "more" button (or the floating button).
     fn open_menu(&self) {
         let anchor = if self.fullscreen() {
             let mut r = RECT::default();
             unsafe {
                 if IsWindowVisible(self.edge).as_bool() {
-                    let _ = GetWindowRect(self.edge, &mut r);
-                } else {
-                    let _ = GetWindowRect(self.hwnd, &mut r);
-                    r.left += (r.right - r.left) / 2;
-                    r.bottom = r.top;
+                    return self.open_edge_menu();
                 }
+                let _ = GetWindowRect(self.hwnd, &mut r);
+                r.left += (r.right - r.left) / 2;
+                r.bottom = r.top;
             }
             r
         } else {
@@ -1164,13 +1324,19 @@ impl Ui {
     fn build_menu(&self, kind: MenuKind) -> Option<HMENU> {
         let entries = self.with_ui_state(|st| session_ui::menu(kind, st));
         unsafe {
+            let icons = chrome::prepare_menu(self.fullscreen(), GetDpiForWindow(self.hwnd));
             let menu = CreatePopupMenu().ok()?;
-            populate_menu(menu, &entries);
+            populate_menu(menu, &entries, icons);
             Some(menu)
         }
     }
 
     fn popup_menu(&self, kind: MenuKind, pt: POINT) {
+        self.popup_menu_aligned(kind, pt, false);
+    }
+
+    /// `right`: the menu's right edge at `pt` (it opens to the left).
+    pub(super) fn popup_menu_aligned(&self, kind: MenuKind, pt: POINT, right: bool) {
         let Some(menu) = self.build_menu(kind) else { return };
         unsafe {
             // Keys typed while the menu is open belong to the menu, not the remote host.
@@ -1179,7 +1345,7 @@ impl Ui {
             let _ = SetForegroundWindow(self.hwnd);
             let cmd = TrackPopupMenu(
                 menu,
-                TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN,
+                TPM_RETURNCMD | TPM_NONOTIFY | TPM_TOPALIGN | if right { TPM_RIGHTALIGN } else { TPM_LEFTALIGN },
                 pt.x,
                 pt.y,
                 0,
@@ -1241,6 +1407,15 @@ impl Ui {
             Cmd::Refresh => {
                 if let Some(i) = self.input() {
                     i.request_keyframe();
+                }
+            }
+            Cmd::SendFiles => self.pick_and_send(),
+            Cmd::PullFiles => self.file_job(FileJob::Pull),
+            Cmd::Privacy => {
+                if let Some(i) = self.input() {
+                    let on = !self.privacy.get();
+                    self.set_notice(if on { "正在开启隐私屏…" } else { "正在关闭隐私屏…" });
+                    i.privacy(on);
                 }
             }
             Cmd::Combo(k) => {
@@ -1439,7 +1614,7 @@ unsafe extern "system" fn edge_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam
             SetCursor(ui.arrow);
             LRESULT(1)
         }
-        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE | WM_TIMER => {
+        WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSELEAVE => {
             ui.edge_mouse(msg, lo(lparam), hi(lparam));
             LRESULT(0)
         }
@@ -1464,6 +1639,10 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
+        WM_DROPFILES => {
+            ui.on_drop(shell::dropped(wparam.0));
+            LRESULT(0)
+        }
         WM_MOUSEMOVE => {
             if !ui.game.get() {
                 const MK_LBUTTON: usize = 0x0001;
@@ -1789,6 +1968,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_PING => {
             super::HB_UI.store(crate::net::now_us(), Relaxed);
+            LRESULT(0)
+        }
+        WM_APP_FILES => {
+            ui.on_files_link();
+            LRESULT(0)
+        }
+        WM_APP_FILE_EVENTS => {
+            ui.on_file_events();
+            LRESULT(0)
+        }
+        WM_DROPFILES => {
+            ui.on_drop(shell::dropped(wparam.0));
             LRESULT(0)
         }
         WM_DESTROY => {

@@ -37,6 +37,7 @@ func runViewerTest(_ p: ViewerParams, seconds: Double, png: String?, viewport: (
         case .cursorSet: cursorSets += 1
         case let .streamSize(w, h, first): sizes.append("\(w)x\(h)@\(first)")
         case .clipboard: break
+        case let .privacy(state): log("viewer-test: privacy state \(state)")
         case let .closed(r): closedReason = r
         }
     }

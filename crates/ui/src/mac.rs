@@ -135,7 +135,7 @@ fn set_menus(in_session: bool, cx: &mut App) {
             MenuItem::action("游戏模式（锁定鼠标）", SessionGame).disabled(off),
             MenuItem::action("交换 ⌘ 与 Control", SessionSwap).disabled(off),
             MenuItem::action("显示统计", SessionStats).disabled(off),
-            MenuItem::action("全屏时显示贴边工具条", SessionToolbar).disabled(off),
+            MenuItem::action("全屏时显示悬浮按钮", SessionToolbar).disabled(off),
             MenuItem::separator(),
             MenuItem::action("打开会话菜单", SessionMenu).disabled(off),
             MenuItem::action("刷新画面", SessionRefresh).disabled(off),

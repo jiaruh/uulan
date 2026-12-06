@@ -1,0 +1,645 @@
+//! Service mode: the lock screen, the sign-in screen and UAC prompts can be seen and used from
+//! the viewer.
+//!
+//! Those are on the secure ("Winlogon") desktop, which a process of the signed-in user can't
+//! capture or send input to: the viewer saw a frozen or black picture and could not unlock. A
+//! SYSTEM process in the user's session can, so:
+//!
+//!   uulan.exe --install-service    (as administrator) copies uulan.exe to
+//!                                  %ProgramFiles%\uulan (unless it runs from there: the setup
+//!                                  program, installer/uulan.nsi, installs it there) and registers
+//!                                  the auto-start service "uulan" (LocalSystem); again to update it
+//!   uulan.exe --uninstall-service
+//!   uulan.exe --service            the service: keeps one system host running in the session
+//!                                  at the console, restarts it when it exits or the session
+//!                                  changes (sign-out, switch user)
+//!   uulan.exe --system-host        the host as SYSTEM in that session (desktop.rs makes its
+//!                                  capture / input / cursor threads follow the input desktop)
+//!
+//! The system host takes port, password and 允许被控 from the console user's config.json (what
+//! the app's 本机 page saves; cached in %ProgramData%\uulan for the sign-in screen, readable by
+//! SYSTEM and administrators only). It reports to the app through service-status.json next to
+//! that config, and takes "disconnect" from a service-cmd file there. The app doesn't open its
+//! own host while the service runs.
+
+use super::{log, HostOptions, Server};
+use crate::config::{Config, HostConfig};
+use anyhow::{anyhow, bail, Context, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{w, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0};
+use windows::Win32::Security::{
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TOKEN_ACCESS_MASK,
+    TOKEN_ALL_ACCESS,
+};
+use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
+use windows::Win32::System::Services::*;
+use windows::Win32::System::Threading::{
+    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, TerminateProcess,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+};
+
+pub const NAME: PCWSTR = w!("uulan");
+const DISPLAY_NAME: PCWSTR = w!("uulan 被控服务");
+const NO_SESSION: u32 = 0xFFFF_FFFF;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// %ProgramData%\uulan: the service's logs and the cached host settings.
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\ProgramData"));
+    base.join("uulan")
+}
+
+/// Where --install-service puts the exe the service runs.
+pub fn installed_exe() -> PathBuf {
+    let base = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Program Files"));
+    base.join("uulan").join("uulan.exe")
+}
+
+// ---- service control manager ------------------------------------------------------
+
+struct Sc(SC_HANDLE);
+
+impl Drop for Sc {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseServiceHandle(self.0);
+        }
+    }
+}
+
+fn open(scm_access: u32, access: u32) -> Option<(Sc, Sc)> {
+    unsafe {
+        let scm = Sc(OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), scm_access).ok()?);
+        let svc = Sc(OpenServiceW(scm.0, NAME, access).ok()?);
+        Some((scm, svc))
+    }
+}
+
+fn query(svc: &Sc) -> Option<SERVICE_STATUS_CURRENT_STATE> {
+    let mut st = SERVICE_STATUS::default();
+    unsafe { QueryServiceStatus(svc.0, &mut st).ok()? };
+    Some(st.dwCurrentState)
+}
+
+/// None: not installed.
+pub fn state() -> Option<SERVICE_STATUS_CURRENT_STATE> {
+    let (_scm, svc) = open(SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS)?;
+    query(&svc)
+}
+
+pub fn running() -> bool {
+    state() == Some(SERVICE_RUNNING)
+}
+
+/// Stops the service if it runs (the setup program, before it replaces the exe). A stop, not a
+/// failure, so the failure actions don't start it again.
+pub fn stop() {
+    if let Some((_scm, svc)) = open(SC_MANAGER_CONNECT, SERVICE_STOP | SERVICE_QUERY_STATUS) {
+        stop_service(&svc);
+    }
+}
+
+/// Installed by the setup program: the files in %ProgramFiles%\uulan are its to remove.
+fn setup_installed() -> bool {
+    installed_exe().with_file_name("uninstall.exe").exists()
+}
+
+/// The installed copy is this build (same size and modification time: install copies it).
+pub fn up_to_date() -> bool {
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok()));
+    match std::env::current_exe() {
+        Ok(me) => id(&me).is_some() && id(&me) == id(&installed_exe()),
+        Err(_) => false,
+    }
+}
+
+fn wait_for(svc: &Sc, want: SERVICE_STATUS_CURRENT_STATE, d: Duration) -> bool {
+    let end = Instant::now() + d;
+    loop {
+        if query(svc) == Some(want) {
+            return true;
+        }
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn stop_service(svc: &Sc) {
+    if query(svc).is_some_and(|s| s != SERVICE_STOPPED) {
+        let mut st = SERVICE_STATUS::default();
+        unsafe {
+            let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
+        }
+        if !wait_for(svc, SERVICE_STOPPED, Duration::from_secs(15)) {
+            eprintln!("the service did not stop within 15 s");
+        }
+    }
+}
+
+/// SYSTEM and Administrators only (the cached settings hold the host password).
+fn protect(dir: &Path) {
+    use std::os::windows::process::CommandExt;
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::process::Command::new("icacls")
+        .arg(dir)
+        .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/q"])
+        .creation_flags(CREATE_NO_WINDOW.0)
+        .status();
+}
+
+const FIREWALL_RULE: &str = "uulan 被控服务";
+
+/// A process in the background gets no firewall prompt: allow the installed exe in (private and
+/// domain networks, like the prompt's default; not public ones).
+fn firewall(add: bool) {
+    use std::os::windows::process::CommandExt;
+    let netsh = |args: Vec<String>| {
+        let _ = std::process::Command::new("netsh").args(args).creation_flags(CREATE_NO_WINDOW.0).status();
+    };
+    let base = |verb: &str| vec!["advfirewall".into(), "firewall".into(), verb.into(), "rule".into(), format!("name={FIREWALL_RULE}")];
+    netsh(base("delete"));
+    if add {
+        let mut a = base("add");
+        a.extend([
+            "dir=in".into(),
+            "action=allow".into(),
+            format!("program={}", installed_exe().display()),
+            "enable=yes".into(),
+            "profile=private,domain".into(),
+        ]);
+        netsh(a);
+    }
+}
+
+/// --install-service (as administrator): copies this exe to %ProgramFiles%\uulan, (re)registers
+/// the service and starts it.
+pub fn install() -> Result<()> {
+    unsafe {
+        let scm = Sc(OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
+            .context("需要以管理员身份运行 (run as administrator)")?);
+        let existing = OpenServiceW(scm.0, NAME, SERVICE_ALL_ACCESS).ok().map(Sc);
+        if let Some(s) = &existing {
+            stop_service(s);
+        }
+        let target = installed_exe();
+        let me = std::env::current_exe()?;
+        let same = me.canonicalize().ok() == target.canonicalize().ok();
+        if !same {
+            std::fs::create_dir_all(target.parent().unwrap())?;
+            // The old system host may take a moment to exit after the service stopped.
+            let end = Instant::now() + Duration::from_secs(10);
+            loop {
+                match std::fs::copy(&me, &target) {
+                    Ok(_) => break,
+                    Err(e) if Instant::now() < end => {
+                        let _ = e;
+                        std::thread::sleep(Duration::from_millis(500));
+                    }
+                    Err(e) => bail!("无法复制到 {}：{e}", target.display()),
+                }
+            }
+        }
+        let bin = wide(&format!("\"{}\" --service", target.display()));
+        let svc = match existing {
+            Some(s) => {
+                ChangeServiceConfigW(
+                    s.0,
+                    SERVICE_WIN32_OWN_PROCESS,
+                    SERVICE_AUTO_START,
+                    SERVICE_ERROR_NORMAL,
+                    PCWSTR(bin.as_ptr()),
+                    PCWSTR::null(),
+                    None,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    DISPLAY_NAME,
+                )?;
+                s
+            }
+            None => Sc(CreateServiceW(
+                scm.0,
+                NAME,
+                DISPLAY_NAME,
+                SERVICE_ALL_ACCESS,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                PCWSTR(bin.as_ptr()),
+                PCWSTR::null(),
+                None,
+                PCWSTR::null(),
+                PCWSTR::null(), // LocalSystem
+                PCWSTR::null(),
+            )?),
+        };
+        let mut desc = wide("让 uulan 的控制端也能看到并操作锁屏、登录界面和 UAC 管理员授权弹窗。");
+        let d = SERVICE_DESCRIPTIONW { lpDescription: PWSTR(desc.as_mut_ptr()) };
+        let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_DESCRIPTION, Some(&d as *const _ as *const _));
+        let mut actions = [SC_ACTION { Type: SC_ACTION_RESTART, Delay: 2000 }; 3];
+        let fa = SERVICE_FAILURE_ACTIONSW {
+            dwResetPeriod: 86_400,
+            lpRebootMsg: PWSTR::null(),
+            lpCommand: PWSTR::null(),
+            cActions: actions.len() as u32,
+            lpsaActions: actions.as_mut_ptr(),
+        };
+        let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some(&fa as *const _ as *const _));
+        protect(&data_dir());
+        firewall(true);
+        StartServiceW(svc.0, None).context("无法启动服务")?;
+        if !wait_for(&svc, SERVICE_RUNNING, Duration::from_secs(10)) {
+            bail!("服务没有在 10 秒内启动，见 {}", data_dir().join("service.log").display());
+        }
+        Ok(())
+    }
+}
+
+/// --uninstall-service (as administrator).
+pub fn uninstall() -> Result<()> {
+    let (_scm, svc) = open(SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS).ok_or_else(|| anyhow!("服务没有安装，或需要以管理员身份运行"))?;
+    stop_service(&svc);
+    unsafe { DeleteService(svc.0)? };
+    firewall(false);
+    if !setup_installed() {
+        let _ = std::fs::remove_file(installed_exe());
+        let _ = std::fs::remove_dir(installed_exe().parent().unwrap());
+    }
+    Ok(())
+}
+
+/// The app's "安装服务" button: --install-service through a UAC prompt. True when it worked.
+pub fn install_elevated() -> bool {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+    let Ok(me) = std::env::current_exe() else { return false };
+    let file = wide(&me.display().to_string());
+    let params = wide("--install-service");
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+        lpVerb: w!("runas"),
+        lpFile: PCWSTR(file.as_ptr()),
+        lpParameters: PCWSTR(params.as_ptr()),
+        nShow: SW_HIDE.0,
+        ..Default::default()
+    };
+    unsafe {
+        if ShellExecuteExW(&mut info).is_err() || info.hProcess.is_invalid() {
+            return false; // declined at the UAC prompt
+        }
+        WaitForSingleObject(info.hProcess, 60_000);
+        let mut code = 1u32;
+        let _ = GetExitCodeProcess(info.hProcess, &mut code);
+        let _ = CloseHandle(info.hProcess);
+        code == 0
+    }
+}
+
+// ---- the service ------------------------------------------------------------------
+
+static STATUS: AtomicIsize = AtomicIsize::new(0);
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// --service: run by the service control manager.
+pub fn run_service() -> Result<()> {
+    let mut name = wide("uulan");
+    let table = [
+        SERVICE_TABLE_ENTRYW { lpServiceName: PWSTR(name.as_mut_ptr()), lpServiceProc: Some(service_main) },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) }
+        .context("--service is started by Windows (install it with --install-service)")
+}
+
+fn report(state: SERVICE_STATUS_CURRENT_STATE, wait_hint: u32) {
+    let h = STATUS.load(Relaxed);
+    if h == 0 {
+        return;
+    }
+    let st = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING { SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN } else { 0 },
+        dwWin32ExitCode: 0,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: wait_hint,
+    };
+    unsafe {
+        let _ = SetServiceStatus(SERVICE_STATUS_HANDLE(h as *mut _), &st);
+    }
+}
+
+unsafe extern "system" fn handler(ctl: u32, _ty: u32, _data: *mut core::ffi::c_void, _ctx: *mut core::ffi::c_void) -> u32 {
+    match ctl {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP.store(true, Relaxed);
+            report(SERVICE_STOP_PENDING, 5000);
+            NO_ERROR.0
+        }
+        SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
+        _ => ERROR_CALL_NOT_IMPLEMENTED.0,
+    }
+}
+
+unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
+    let Ok(h) = RegisterServiceCtrlHandlerExW(NAME, Some(handler), None) else { return };
+    STATUS.store(h.0 as isize, Relaxed);
+    super::open_log_at(&data_dir().join("service.log"));
+    report(SERVICE_RUNNING, 0);
+    supervise();
+    report(SERVICE_STOPPED, 0);
+}
+
+/// Keeps one system host in the console session.
+fn supervise() {
+    log(format!("service started ({})", std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default()));
+    let mut child: Option<(HANDLE, u32, Instant)> = None;
+    let mut next_start = Instant::now();
+    let mut quick_exits = 0u32;
+    while !STOP.load(Relaxed) {
+        let sid = unsafe { WTSGetActiveConsoleSessionId() };
+        if let Some((p, s, started)) = child {
+            let exited = unsafe { WaitForSingleObject(p, 0) } == WAIT_OBJECT_0;
+            if exited || s != sid {
+                unsafe {
+                    if exited {
+                        let mut code = 0u32;
+                        let _ = GetExitCodeProcess(p, &mut code);
+                        log(format!("system host exited (code {code:#x})"));
+                        // Crashing at once again and again (port taken, …): back off.
+                        if started.elapsed() < Duration::from_secs(10) {
+                            quick_exits += 1;
+                            next_start = Instant::now() + Duration::from_secs((1u64 << quick_exits.min(5)).min(30));
+                        } else {
+                            quick_exits = 0;
+                        }
+                    } else {
+                        log(format!("console session {s} -> {sid}: restarting the system host"));
+                        let _ = TerminateProcess(p, 0);
+                        WaitForSingleObject(p, 3000);
+                    }
+                    let _ = CloseHandle(p);
+                }
+                child = None;
+            }
+        }
+        if child.is_none() && sid != NO_SESSION && Instant::now() >= next_start {
+            match unsafe { spawn_system_host(sid) } {
+                Ok(p) => {
+                    log(format!("system host started in session {sid}"));
+                    child = Some((p, sid, Instant::now()));
+                }
+                Err(e) => {
+                    log(format!("can't start the system host in session {sid}: {e:#}"));
+                    next_start = Instant::now() + Duration::from_secs(5);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if let Some((p, _, _)) = child {
+        unsafe {
+            let _ = TerminateProcess(p, 0);
+            WaitForSingleObject(p, 3000);
+            let _ = CloseHandle(p);
+        }
+    }
+    log("service stopped");
+}
+
+/// This exe with --system-host, as SYSTEM, in session `sid` on its default desktop.
+unsafe fn spawn_system_host(sid: u32) -> Result<HANDLE> {
+    let mut tok = HANDLE::default();
+    OpenProcessToken(GetCurrentProcess(), TOKEN_ALL_ACCESS, &mut tok)?;
+    let mut dup = HANDLE::default();
+    let r = DuplicateTokenEx(tok, TOKEN_ACCESS_MASK(0x0200_0000 /* MAXIMUM_ALLOWED */), None, SecurityImpersonation, TokenPrimary, &mut dup);
+    let _ = CloseHandle(tok);
+    r?;
+    let r = (|| -> Result<HANDLE> {
+        SetTokenInformation(dup, TokenSessionId, &sid as *const u32 as *const _, 4)?;
+        let exe = std::env::current_exe()?;
+        let mut cmd = wide(&format!("\"{}\" --system-host", exe.display()));
+        let mut desk = wide("winsta0\\default");
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desk.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        CreateProcessAsUserW(
+            dup,
+            PCWSTR::null(),
+            PWSTR(cmd.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_NO_WINDOW,
+            None,
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        )?;
+        let _ = CloseHandle(pi.hThread);
+        Ok(pi.hProcess)
+    })();
+    let _ = CloseHandle(dup);
+    r
+}
+
+// ---- the console user -------------------------------------------------------------
+
+/// The signed-in user at the console (None at the sign-in screen).
+pub struct UserToken(pub HANDLE);
+
+impl Drop for UserToken {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+pub fn user_token() -> Option<UserToken> {
+    let mut t = HANDLE::default();
+    unsafe {
+        let sid = WTSGetActiveConsoleSessionId();
+        if sid == NO_SESSION {
+            return None;
+        }
+        WTSQueryUserToken(sid, &mut t).ok()?;
+    }
+    Some(UserToken(t))
+}
+
+/// %APPDATA%\uulan of the console user: their config.json, and where the app and the system
+/// host talk.
+pub fn user_data_dir() -> Option<PathBuf> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_RoamingAppData, KF_FLAG_DEFAULT};
+    let t = user_token()?;
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, t.0).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        Some(PathBuf::from(s?).join("uulan"))
+    }
+}
+
+/// Starts `cmdline` as the console user (Explorer showing a received file).
+pub fn run_as_user(cmdline: &str) -> Result<()> {
+    let t = user_token().ok_or_else(|| anyhow!("nobody signed in"))?;
+    unsafe {
+        let mut env: *mut core::ffi::c_void = std::ptr::null_mut();
+        CreateEnvironmentBlock(&mut env, t.0, false)?;
+        let mut cmd = wide(cmdline);
+        let mut desk = wide("winsta0\\default");
+        let si = STARTUPINFOW {
+            cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+            lpDesktop: PWSTR(desk.as_mut_ptr()),
+            ..Default::default()
+        };
+        let mut pi = PROCESS_INFORMATION::default();
+        let r = CreateProcessAsUserW(
+            t.0,
+            PCWSTR::null(),
+            PWSTR(cmd.as_mut_ptr()),
+            None,
+            None,
+            false,
+            CREATE_UNICODE_ENVIRONMENT,
+            Some(env),
+            PCWSTR::null(),
+            &si,
+            &mut pi,
+        );
+        let _ = DestroyEnvironmentBlock(env);
+        r?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+    }
+    Ok(())
+}
+
+// ---- the system host --------------------------------------------------------------
+
+fn cache_path() -> PathBuf {
+    data_dir().join("host.json")
+}
+
+/// The console user's host settings; the cached ones at the sign-in screen.
+fn host_config(cached: &mut Option<HostConfig>) -> HostConfig {
+    let user = user_data_dir()
+        .and_then(|d| std::fs::read(d.join("config.json")).ok())
+        .and_then(|b| serde_json::from_slice::<Config>(&b).ok())
+        .map(|c| c.host);
+    match user {
+        Some(h) => {
+            let changed = cached.as_ref().is_none_or(|c| c.port != h.port || c.password != h.password || c.enabled != h.enabled);
+            if changed {
+                if let Ok(b) = serde_json::to_vec(&h) {
+                    let _ = std::fs::write(cache_path(), b);
+                }
+                *cached = Some(h.clone());
+            }
+            h
+        }
+        None => {
+            if cached.is_none() {
+                *cached = std::fs::read(cache_path()).ok().and_then(|b| serde_json::from_slice(&b).ok());
+            }
+            cached.clone().unwrap_or_default()
+        }
+    }
+}
+
+fn effective(h: &HostConfig) -> bool {
+    h.enabled && !h.password.is_empty()
+}
+
+/// --system-host: started by the service. Runs until the port setting changes (the service
+/// starts it again) or it is terminated.
+pub fn run_system_host() -> Result<()> {
+    super::SYSTEM_MODE.store(true, Relaxed);
+    super::open_log_at(&data_dir().join("system-host.log"));
+    let mut cached = None;
+    let mut cfg = host_config(&mut cached);
+    log(format!("system host: port {}, enabled {}", cfg.port, effective(&cfg)));
+    let mut warned = false;
+    let server: Arc<Server> = loop {
+        match super::start(HostOptions { port: cfg.port, password: cfg.password.clone(), ..Default::default() }) {
+            Ok(s) => break s,
+            Err(e) => {
+                if !warned {
+                    log(format!("system host: {e:#}; retrying (is the app still hosting?)"));
+                    warned = true;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+                cfg = host_config(&mut cached);
+            }
+        }
+    };
+    let peer: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    {
+        let peer = peer.clone();
+        server.set_on_status(Box::new(move |p| *peer.lock().unwrap() = p));
+    }
+    server.set_enabled(effective(&cfg));
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let c = host_config(&mut cached);
+        if c.port != cfg.port {
+            log(format!("system host: port {} -> {}: restarting", cfg.port, c.port));
+            std::process::exit(0);
+        }
+        if c.password != cfg.password {
+            server.set_password(&c.password);
+        }
+        if effective(&c) != effective(&cfg) {
+            server.set_enabled(effective(&c));
+        }
+        cfg = c;
+        if let Some(dir) = user_data_dir() {
+            let cmd = dir.join("service-cmd");
+            if let Ok(s) = std::fs::read_to_string(&cmd) {
+                let _ = std::fs::remove_file(&cmd);
+                if s.trim() == "disconnect" {
+                    server.disconnect();
+                }
+            }
+            let st = serde_json::json!({
+                "peer": *peer.lock().unwrap(),
+                "enabled": effective(&cfg),
+                "pid": std::process::id(),
+                "time": crate::config::unix_now(),
+            });
+            let tmp = dir.join("service-status.json.tmp");
+            if std::fs::write(&tmp, st.to_string()).is_ok() {
+                let _ = std::fs::rename(&tmp, dir.join("service-status.json"));
+            }
+        }
+    }
+}
+
+/// The app's side of service-status.json: the current viewer, if the system host is alive.
+pub fn read_status(dir: &Path) -> Option<Option<String>> {
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("service-status.json")).ok()?).ok()?;
+    let fresh = v["time"].as_u64().is_some_and(|t| crate::config::unix_now().saturating_sub(t) <= 5);
+    fresh.then(|| v["peer"].as_str().map(str::to_string))
+}
+
+/// The app asks the system host to end the current session.
+pub fn request_disconnect(dir: &Path) {
+    let _ = std::fs::write(dir.join("service-cmd"), "disconnect");
+}

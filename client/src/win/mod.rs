@@ -12,6 +12,7 @@ mod decode_test;
 mod decoder;
 mod hevc;
 mod renderer;
+pub(crate) mod shell;
 mod window;
 
 pub use decode_test::run as decode_test;
@@ -525,6 +526,13 @@ impl ComGuard {
         let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         ComGuard { uninit: hr.is_ok() }
     }
+
+    /// Single-threaded apartment (shell dialogs); a no-op on a thread that already chose one.
+    pub(crate) fn init_sta() -> Self {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        ComGuard { uninit: hr.is_ok() }
+    }
 }
 
 impl Drop for ComGuard {
@@ -587,6 +595,8 @@ pub const WM_APP_HOTKEY: u32 = WM_APP + 3;
 pub const WM_APP_CONNECTED: u32 = WM_APP + 4;
 pub const WM_APP_MENU: u32 = WM_APP + 5;
 pub const WM_APP_PING: u32 = WM_APP + 6;
+pub const WM_APP_FILES: u32 = WM_APP + 7;
+pub const WM_APP_FILE_EVENTS: u32 = WM_APP + 8;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {
@@ -615,6 +625,9 @@ pub struct Shared {
     pub audio: Mutex<Option<Arc<AudioQueue>>>,
     /// Result of a (re)connect attempt: (generation, client or error).
     pub connected: Mutex<Option<(u32, Result<Client, String>)>>,
+    /// Result of opening the file connection: (generation, link or error).
+    pub files_link: Mutex<Option<(u32, Result<crate::files::FileLink, String>)>>,
+    pub file_events: Mutex<VecDeque<crate::files::FileEvent>>,
 }
 
 impl Shared {
@@ -718,6 +731,8 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
         tearing: AtomicBool::new(false),
         audio: Mutex::new(None),
         connected: Mutex::new(None),
+        files_link: Mutex::new(None),
+        file_events: Mutex::new(VecDeque::new()),
     });
     let (stream_tx, stream_rx) = channel::<Stream>();
     log_crumb("window_create_start");

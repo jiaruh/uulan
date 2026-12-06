@@ -5,15 +5,15 @@ import QuartzCore
 // - ViewerUIModel: parsed JSON from crates/core/src/session_ui.rs (`ui_json`).
 // - ViewerMenuBuilder: builds native NSMenu for Full / Quality / Keys without double shortcuts.
 // - ViewerToolbarController: compact titlebar NSToolbar (.unifiedCompact) for windowed mode.
-// - EdgeChromeView: fullscreen top-edge draggable tab (56x12 / stats pill) + height-40 panel.
+// - EdgeChromeView: fullscreen floating button near the top edge (draggable along it), opens the menu.
 // - ToastView: centered click-through translucent status toast.
 
 // MARK: - Model (parsed from session_ui::ui_json)
 
 enum ViewerMenuEntry {
     case separator
-    case sub(label: String, items: [ViewerMenuEntry])
-    case item(label: String, id: UInt32?, checked: Bool, enabled: Bool, keys: String?, hotkey: String?)
+    case sub(label: String, icon: String?, items: [ViewerMenuEntry])
+    case item(label: String, id: UInt32?, checked: Bool, enabled: Bool, keys: String?, hotkey: String?, icon: String?)
 }
 
 struct ViewerToolDef {
@@ -35,7 +35,6 @@ struct ViewerDisplayTab: Equatable {
 struct ViewerUIModel {
     var menus: [String: [ViewerMenuEntry]] = [:]
     var toolbar: [ViewerToolDef] = []
-    var panel: [ViewerToolDef] = []
     var displays: [ViewerDisplayTab] = []
     var combos: [[UInt16]] = []
     var showStats: Bool = false
@@ -57,9 +56,6 @@ struct ViewerUIModel {
         }
         if let arr = obj["toolbar"] as? [[String: Any]] {
             m.toolbar = parseTools(arr)
-        }
-        if let arr = obj["panel"] as? [[String: Any]] {
-            m.panel = parseTools(arr)
         }
         if let arr = obj["displays"] as? [[String: Any]] {
             m.displays = arr.compactMap { d in
@@ -96,7 +92,7 @@ struct ViewerUIModel {
             }
             guard let label = d["label"] as? String else { continue }
             if let sub = d["items"] as? [[String: Any]] {
-                out.append(.sub(label: label, items: parseEntries(sub)))
+                out.append(.sub(label: label, icon: d["icon"] as? String, items: parseEntries(sub)))
                 continue
             }
             let id = (d["id"] as? NSNumber)?.uint32Value
@@ -104,7 +100,7 @@ struct ViewerUIModel {
             let enabled = (d["enabled"] as? Bool) ?? false
             let keys = d["keys"] as? String
             let hotkey = d["hotkey"] as? String
-            out.append(.item(label: label, id: id, checked: checked, enabled: enabled, keys: keys, hotkey: hotkey))
+            out.append(.item(label: label, id: id, checked: checked, enabled: enabled, keys: keys, hotkey: hotkey, icon: d["icon"] as? String))
         }
         return out
     }
@@ -144,6 +140,36 @@ enum ViewerChromeStyle {
         return img
     }
 
+    /// session_ui::Icon names → SF Symbols (the full menu's top level).
+    static func menuSymbol(_ icon: String) -> String? {
+        switch icon {
+        case "display": return "display"
+        case "resolution": return "aspectratio"
+        case "fps": return "speedometer"
+        case "quality": return "photo"
+        case "codec": return "film"
+        case "audio": return "speaker.wave.2"
+        case "clipboard": return "doc.on.clipboard"
+        case "privacy": return "eye.slash"
+        case "game": return "gamecontroller"
+        case "files": return "folder"
+        case "keys": return "keyboard"
+        case "more": return "ellipsis.circle"
+        case "fullscreen": return "arrow.up.left.and.arrow.down.right"
+        case "exit_fullscreen": return "arrow.down.right.and.arrow.up.left"
+        case "minimize": return "minus.square"
+        case "disconnect": return "power"
+        default: return nil
+        }
+    }
+
+    static func menuImage(_ icon: String?) -> NSImage? {
+        guard let icon, let name = menuSymbol(icon) else { return nil }
+        let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
+        img?.isTemplate = true
+        return img
+    }
+
     static func menuKind(for tool: String) -> String? {
         switch tool {
         case "quality": return "quality"
@@ -174,14 +200,15 @@ enum ViewerMenuBuilder {
             switch entry {
             case .separator:
                 menu.addItem(.separator())
-            case let .sub(label, items):
+            case let .sub(label, icon, items):
                 let item = NSMenuItem(title: label, action: nil, keyEquivalent: "")
+                item.image = ViewerChromeStyle.menuImage(icon)
                 let sub = NSMenu(title: label)
                 sub.autoenablesItems = false
                 populate(sub, entries: items, target: target, action: action)
                 item.submenu = sub
                 menu.addItem(item)
-            case let .item(label, id, checked, enabled, keys, hotkey):
+            case let .item(label, id, checked, enabled, keys, hotkey, icon):
                 guard let id else {
                     // Greyed read-only info row.
                     let info = NSMenuItem(title: label, action: nil, keyEquivalent: "")
@@ -190,6 +217,7 @@ enum ViewerMenuBuilder {
                     continue
                 }
                 let item = NSMenuItem(title: label, action: action, keyEquivalent: "")
+                item.image = ViewerChromeStyle.menuImage(icon)
                 item.target = target
                 item.tag = Int(id)
                 item.state = checked ? .on : .off
@@ -227,7 +255,7 @@ enum ViewerMenuBuilder {
 
 // MARK: - Non-focus-stealing Pill Button
 
-/// Compact button used in both the titlebar NSToolbar and the fullscreen dark edge panel.
+/// Compact button used in the titlebar NSToolbar.
 final class ChromePillButton: NSButton {
     let toolName: String
     var cmdId: UInt32?
@@ -595,56 +623,48 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
     }
 }
 
-// MARK: - Fullscreen Top-Edge Tab & Collapsible Panel
+// MARK: - Fullscreen Floating Button
 
 /// In-window subview hosted inside ViewerView so clicking it never steals keyboard focus.
+/// Fullscreen: a small floating button near the top of the screen (draggable along it) that opens
+/// the session menu, which ends with 退出全屏 and 断开连接 (UI_SPEC 全屏). With stats on, the stats
+/// text sits in it, left of the icon.
 final class EdgeChromeView: NSView {
-    private static let tabPillWidth: CGFloat = 56
-    private static let tabPillHeight: CGFloat = 12
-    private static let tabStatsHeight: CGFloat = 22
-    private static let panelHeight: CGFloat = 40
-    private static let collapseDelay: TimeInterval = 0.7
+    private static let size: CGFloat = 30
+    private static let topGap: CGFloat = 6
+    private static let accent = NSColor(red: 0.38, green: 0.80, blue: 1.0, alpha: 1.0)
 
-    private(set) var expanded = false
     private(set) var edgePos: CGFloat = 0.5
     private var showStats = false
     private var statsText = ""
-    private var panelDefs: [ViewerToolDef] = []
-    private var displays: [ViewerDisplayTab] = []
-    private let panelDisplayTabs = DisplayTabsView(darkSurface: true)
-    private var menuOpen = false
-
-    private var collapseTimer: Timer?
+    private var menuOpen = false { didSet { updateLook() } }
+    private var hovered = false { didSet { updateLook() } }
+    private var pressed = false { didSet { updateLook() } }
     private var trackingAreaRef: NSTrackingArea?
 
-    // Collapsed tab subviews.
-    private let tabContainer = NSView()
-    private let tabStatsLabel = NSTextField(labelWithString: "")
-    private let tabChevron = NSImageView()
+    private let statsLabel = NSTextField(labelWithString: "")
+    private let icon = NSImageView()
     private var dragStartScreenX: CGFloat = 0
     private var dragStartFrameX: CGFloat = 0
     private var didDrag = false
 
-    // Expanded panel subviews.
-    private let panelContainer = NSView()
-    private let panelStack = NSStackView()
-    private let panelStatsLabel = NSTextField(labelWithString: "")
-    private var panelButtons: [ChromePillButton] = []
-    private let collapseBtn: ChromePillButton
-
-    var onCommand: ((UInt32) -> Void)?
     var onMenu: ((String, NSView) -> Void)?
     var onEdgePosChanged: ((CGFloat) -> Void)?
 
     override init(frame frameRect: NSRect) {
-        collapseBtn = ChromePillButton(toolName: "collapse", label: "收起", darkSurface: true)
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.masksToBounds = false
-
-        setupTab()
-        setupPanel()
-        setExpanded(false, relayout: false)
+        layer?.cornerRadius = 9
+        layer?.borderWidth = 1
+        statsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        statsLabel.textColor = NSColor(white: 0.92, alpha: 1.0)
+        statsLabel.lineBreakMode = .byTruncatingTail
+        icon.image = ViewerChromeStyle.symbolImage("line.3.horizontal", pointSize: 13, weight: .semibold)
+        icon.imageScaling = .scaleNone
+        addSubview(statsLabel)
+        addSubview(icon)
+        toolTip = "菜单（⌃⌥⇧O）"
+        updateLook()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -655,139 +675,37 @@ final class EdgeChromeView: NSView {
         addCursorRect(bounds, cursor: .arrow)
     }
 
-    private func setupTab() {
-        tabContainer.wantsLayer = true
-        tabContainer.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.88).cgColor
-        tabContainer.layer?.borderColor = NSColor(white: 1.0, alpha: 0.14).cgColor
-        tabContainer.layer?.borderWidth = 0.5
-        tabContainer.layer?.cornerRadius = 6
-        tabContainer.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-
-        tabStatsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .medium)
-        tabStatsLabel.textColor = NSColor(white: 0.92, alpha: 1.0)
-        tabStatsLabel.lineBreakMode = .byTruncatingTail
-
-        tabChevron.image = ViewerChromeStyle.symbolImage("chevron.down", pointSize: 9, weight: .semibold)
-        tabChevron.contentTintColor = NSColor(white: 0.82, alpha: 1.0)
-        tabChevron.imageScaling = .scaleProportionallyDown
-
-        tabContainer.addSubview(tabStatsLabel)
-        tabContainer.addSubview(tabChevron)
-        addSubview(tabContainer)
-    }
-
-    private func setupPanel() {
-        panelContainer.wantsLayer = true
-        panelContainer.layer?.backgroundColor = NSColor(white: 0.11, alpha: 0.93).cgColor
-        panelContainer.layer?.borderColor = NSColor(white: 1.0, alpha: 0.15).cgColor
-        panelContainer.layer?.borderWidth = 0.5
-        panelContainer.layer?.cornerRadius = 8
-        panelContainer.layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-
-        panelStatsLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
-        panelStatsLabel.textColor = NSColor(white: 0.78, alpha: 1.0)
-        panelStatsLabel.lineBreakMode = .byTruncatingTail
-        panelStatsLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
-
-        panelDisplayTabs.onSelect = { [weak self] id in
-            self?.collapseNow()
-            self?.onCommand?(id)
+    private func updateLook() {
+        let bg: NSColor
+        if pressed {
+            bg = NSColor(white: 0.27, alpha: 0.95)
+        } else if hovered || menuOpen {
+            bg = NSColor(white: 0.21, alpha: 0.95)
+        } else {
+            bg = NSColor(white: 0.12, alpha: 0.90)
         }
-
-        collapseBtn.image = ViewerChromeStyle.symbolImage("chevron.up", pointSize: 11, weight: .semibold)
-        collapseBtn.target = self
-        collapseBtn.action = #selector(collapseClicked)
-        collapseBtn.toolTip = "收起"
-
-        panelStack.orientation = .horizontal
-        panelStack.alignment = .centerY
-        panelStack.spacing = 4
-        panelStack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
-        panelStack.translatesAutoresizingMaskIntoConstraints = false
-
-        panelContainer.addSubview(panelStack)
-        NSLayoutConstraint.activate([
-            panelStack.leadingAnchor.constraint(equalTo: panelContainer.leadingAnchor),
-            panelStack.trailingAnchor.constraint(equalTo: panelContainer.trailingAnchor),
-            panelStack.topAnchor.constraint(equalTo: panelContainer.topAnchor),
-            panelStack.bottomAnchor.constraint(equalTo: panelContainer.bottomAnchor),
-        ])
-        addSubview(panelContainer)
+        layer?.backgroundColor = bg.cgColor
+        layer?.borderColor = (menuOpen ? Self.accent : NSColor(white: 1.0, alpha: 0.22)).cgColor
+        icon.contentTintColor = menuOpen ? Self.accent : NSColor(white: 0.95, alpha: 1.0)
     }
 
     func update(model: ViewerUIModel, statsText: String) {
-        self.showStats = model.showStats
-        self.edgePos = max(0.0, min(1.0, model.edgePos))
+        showStats = model.showStats
+        edgePos = max(0.0, min(1.0, model.edgePos))
         self.statsText = statsText
-        self.panelDefs = model.panel
-        self.displays = model.displays
-        rebuildPanelStack()
-        updateTabContent()
         layoutInSuperview()
     }
 
     func updateStats(_ text: String, showStats: Bool) {
-        self.statsText = text
+        statsText = text
         self.showStats = showStats
-        panelStatsLabel.stringValue = text
-        panelStatsLabel.isHidden = !showStats || text.isEmpty
-        updateTabContent()
         layoutInSuperview()
     }
 
-    func collapseNow() {
-        cancelCollapseTimer()
-        if expanded { setExpanded(false, relayout: true) }
-    }
-
+    /// The menu opened from this button is up (drawn lit) or closed.
     func setMenuOpen(_ open: Bool) {
         menuOpen = open
-        if open {
-            cancelCollapseTimer()
-        } else if expanded {
-            scheduleCollapseIfPointerOutside()
-        }
-    }
-
-    private func setExpanded(_ on: Bool, relayout: Bool) {
-        expanded = on
-        tabContainer.isHidden = on
-        panelContainer.isHidden = !on
-        if !on { cancelCollapseTimer() }
-        if relayout { layoutInSuperview() }
-        window?.invalidateCursorRects(for: self)
-    }
-
-    private func rebuildPanelStack() {
-        for v in panelStack.arrangedSubviews {
-            panelStack.removeArrangedSubview(v)
-            v.removeFromSuperview()
-        }
-        panelButtons.removeAll()
-
-        panelDisplayTabs.update(displays, short: true)
-        panelStack.addArrangedSubview(panelDisplayTabs)
-        if !displays.isEmpty { panelStack.setCustomSpacing(10, after: panelDisplayTabs) }
-
-        panelStatsLabel.stringValue = statsText
-        panelStatsLabel.isHidden = !showStats || statsText.isEmpty
-        panelStack.addArrangedSubview(panelStatsLabel)
-
-        for def in panelDefs {
-            let btn = ChromePillButton(toolName: def.tool, label: def.label, darkSurface: true)
-            btn.configure(def: def)
-            btn.target = self
-            btn.action = #selector(panelButtonClicked(_:))
-            panelButtons.append(btn)
-            panelStack.addArrangedSubview(btn)
-        }
-        panelStack.addArrangedSubview(collapseBtn)
-    }
-
-    private func updateTabContent() {
-        let withStats = showStats && !statsText.isEmpty
-        tabStatsLabel.stringValue = statsText
-        tabStatsLabel.isHidden = !withStats
+        if open { hovered = false }
     }
 
     func layoutInSuperview() {
@@ -795,49 +713,35 @@ final class EdgeChromeView: NSView {
         let pw = parent.bounds.width
         let ph = parent.bounds.height
         guard pw > 0, ph > 0 else { return }
-
-        if expanded {
-            panelStack.layoutSubtreeIfNeeded()
-            let fitting = panelStack.fittingSize.width
-            let w = min(max(fitting, 320), max(320, pw - 16))
-            let h = Self.panelHeight
-            let x = Self.left(center: edgePos * pw, width: w, in: pw, margin: 8)
-            frame = NSRect(x: x.rounded(), y: ph - h, width: w.rounded(), height: h)
-            panelContainer.frame = bounds
+        let h = Self.size
+        var x: CGFloat = 0
+        if showStats && !statsText.isEmpty {
+            statsLabel.stringValue = statsText
+            statsLabel.sizeToFit()
+            let tw = min(ceil(statsLabel.frame.width), max(0, pw - 120))
+            let th = ceil(statsLabel.frame.height)
+            statsLabel.frame = NSRect(x: 11, y: ((h - th) / 2).rounded(), width: tw, height: th)
+            statsLabel.isHidden = false
+            x = 11 + tw + 2
         } else {
-            let withStats = showStats && !statsText.isEmpty
-            let h = withStats ? Self.tabStatsHeight : Self.tabPillHeight
-            let w: CGFloat
-            if withStats {
-                tabStatsLabel.sizeToFit()
-                w = min(max(Self.tabPillWidth, ceil(tabStatsLabel.frame.width) + 28), max(Self.tabPillWidth, pw - 16))
-            } else {
-                w = Self.tabPillWidth
-            }
-            let x = Self.left(center: edgePos * pw, width: w, in: pw, margin: 0)
-            frame = NSRect(x: x.rounded(), y: ph - h, width: w.rounded(), height: h)
-            tabContainer.frame = bounds
-            if withStats {
-                let textW = max(0, w - 24)
-                tabStatsLabel.frame = NSRect(x: 8, y: ((h - 15) / 2).rounded(), width: textW, height: 15)
-                tabChevron.frame = NSRect(x: w - 16, y: ((h - 10) / 2).rounded(), width: 10, height: 10)
-            } else {
-                tabChevron.frame = NSRect(x: ((w - 12) / 2).rounded(), y: ((h - 8) / 2).rounded(), width: 12, height: 8)
-            }
+            statsLabel.isHidden = true
         }
+        icon.frame = NSRect(x: x, y: 0, width: h, height: h)
+        let w = x + h
+        let fx = Self.left(center: edgePos * pw, width: w, in: pw)
+        frame = NSRect(x: fx.rounded(), y: ph - Self.topGap - h, width: w, height: h)
         window?.invalidateCursorRects(for: self)
     }
 
-    /// `edge_pos` is where the tab's center sits, as a fraction of the screen width (same as
-    /// Windows); the tab / panel is kept on screen.
-    private static func left(center: CGFloat, width w: CGFloat, in pw: CGFloat, margin: CGFloat) -> CGFloat {
-        let lo = margin, hi = max(margin, pw - w - margin)
-        return min(hi, max(lo, center - w / 2))
+    /// `edge_pos` is where the button's center sits, as a fraction of the screen width (same as
+    /// Windows); the button is kept on screen.
+    private static func left(center: CGFloat, width w: CGFloat, in pw: CGFloat) -> CGFloat {
+        min(max(0, pw - w), max(0, center - w / 2))
     }
 
-    /// The collapsed tab is one control: its label and chevron must not take the click or drag.
+    /// One control: the label and the icon don't take the click.
     override func hitTest(_ point: NSPoint) -> NSView? {
-        if !isHidden, !expanded, frame.contains(point) { return self }
+        if !isHidden, frame.contains(point) { return self }
         return super.hitTest(point)
     }
 
@@ -849,37 +753,10 @@ final class EdgeChromeView: NSView {
         super.updateTrackingAreas()
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        cancelCollapseTimer()
-    }
+    override func mouseEntered(with event: NSEvent) { hovered = true }
+    override func mouseExited(with event: NSEvent) { hovered = false }
 
-    override func mouseExited(with event: NSEvent) {
-        guard expanded, !menuOpen else { return }
-        startCollapseTimer()
-    }
-
-    private func startCollapseTimer() {
-        cancelCollapseTimer()
-        collapseTimer = Timer.scheduledTimer(withTimeInterval: Self.collapseDelay, repeats: false) { [weak self] _ in
-            guard let self, self.expanded, !self.menuOpen else { return }
-            self.setExpanded(false, relayout: true)
-        }
-    }
-
-    private func scheduleCollapseIfPointerOutside() {
-        guard let win = window else { return }
-        let pt = convert(win.mouseLocationOutsideOfEventStream, from: nil)
-        if !bounds.contains(pt) {
-            startCollapseTimer()
-        }
-    }
-
-    private func cancelCollapseTimer() {
-        collapseTimer?.invalidate()
-        collapseTimer = nil
-    }
-
-    // Absorb all mouse/scroll events over the overlay so nothing bubbles up to ViewerView -> remote host.
+    // Absorb all mouse/scroll events over the button so nothing bubbles up to ViewerView -> remote host.
     override func mouseMoved(with event: NSEvent) {}
     override func rightMouseDown(with event: NSEvent) {}
     override func rightMouseUp(with event: NSEvent) {}
@@ -889,52 +766,37 @@ final class EdgeChromeView: NSView {
     override func otherMouseDragged(with event: NSEvent) {}
     override func scrollWheel(with event: NSEvent) {}
 
-    // Tab drag & click handling (collapsed state only; panel buttons handle their own clicks).
     override func mouseDown(with event: NSEvent) {
-        guard !expanded else { return }
         dragStartScreenX = NSEvent.mouseLocation.x
         dragStartFrameX = frame.minX
         didDrag = false
+        pressed = true
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !expanded, let parent = superview else { return }
+        guard let parent = superview else { return }
         let dx = NSEvent.mouseLocation.x - dragStartScreenX
         if abs(dx) > 4 { didDrag = true }
         guard didDrag else { return }
+        pressed = false
         let pw = max(1, parent.bounds.width)
-        let x = Self.left(center: dragStartFrameX + dx + frame.width / 2, width: frame.width, in: pw, margin: 0)
+        let x = Self.left(center: dragStartFrameX + dx + frame.width / 2, width: frame.width, in: pw)
         edgePos = max(0.0, min(1.0, (x + frame.width / 2) / pw))
         layoutInSuperview()
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard !expanded else { return }
+        let wasPressed = pressed
+        pressed = false
         if didDrag {
             didDrag = false
             onEdgePosChanged?(edgePos)
-        } else {
-            setExpanded(true, relayout: true)
+            return
         }
-    }
-
-    @objc private func panelButtonClicked(_ sender: ChromePillButton) {
-        if let kind = sender.menuKind {
-            cancelCollapseTimer()
-            onMenu?(kind, sender)
-        } else if let id = sender.cmdId {
-            // UI_SPEC: clicking an action button collapses the panel automatically.
-            collapseNow()
-            onCommand?(id)
+        let p = convert(event.locationInWindow, from: nil)
+        if wasPressed && bounds.contains(p) {
+            onMenu?("full", self)
         }
-    }
-
-    @objc private func collapseClicked() {
-        collapseNow()
-    }
-
-    deinit {
-        collapseTimer?.invalidate()
     }
 }
 
@@ -1000,7 +862,7 @@ final class ToastView: NSView {
         let w = min(maxW, ceil(label.frame.width) + 28)
         let h = ceil(label.frame.height) + 14
         let x = ((parent.bounds.width - w) / 2).rounded()
-        // Sit below the height-40 fullscreen edge panel so it never collides.
+        // Below the fullscreen floating button so it never collides.
         let y = max(16, (parent.bounds.height - h - 56).rounded())
         frame = NSRect(x: x, y: y, width: w, height: h)
         label.frame = NSRect(x: 14, y: 7, width: w - 28, height: h - 14)

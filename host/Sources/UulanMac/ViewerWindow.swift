@@ -79,9 +79,35 @@ final class ViewerView: NSView {
         edgeChrome.isHidden = true
         addSubview(edgeChrome)
         addSubview(toastView)
+        registerForDraggedTypes([.fileURL])
     }
 
     required init?(coder: NSCoder) { fatalError() }
+
+    // MARK: files dropped from Finder go to the other computer
+
+    private func droppedPaths(_ info: NSDraggingInfo) -> [String] {
+        let urls = info.draggingPasteboard.readObjects(forClasses: [NSURL.self],
+                                                       options: [.urlReadingFileURLsOnly: true]) as? [URL]
+        return (urls ?? []).map(\.path)
+    }
+
+    override func draggingEntered(_ info: NSDraggingInfo) -> NSDragOperation {
+        guard !droppedPaths(info).isEmpty else { return [] }
+        controller?.showToast("松开鼠标，把文件发送到对方电脑")
+        return .copy
+    }
+
+    override func draggingUpdated(_ info: NSDraggingInfo) -> NSDragOperation {
+        droppedPaths(info).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ info: NSDraggingInfo) -> Bool {
+        let paths = droppedPaths(info)
+        guard !paths.isEmpty else { return false }
+        controller?.filesChosen(paths)
+        return true
+    }
 
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -135,17 +161,14 @@ final class ViewerView: NSView {
     override func rightMouseDragged(with e: NSEvent) { controller?.mouseMoved(e) }
     override func otherMouseDragged(with e: NSEvent) { controller?.mouseMoved(e) }
     override func mouseDown(with e: NSEvent) {
-        edgeChrome.collapseNow()
         controller?.mouseButton(e, 0, down: true)
     }
     override func mouseUp(with e: NSEvent) { controller?.mouseButton(e, 0, down: false) }
     override func rightMouseDown(with e: NSEvent) {
-        edgeChrome.collapseNow()
         controller?.mouseButton(e, 1, down: true)
     }
     override func rightMouseUp(with e: NSEvent) { controller?.mouseButton(e, 1, down: false) }
     override func otherMouseDown(with e: NSEvent) {
-        edgeChrome.collapseNow()
         controller?.mouseButton(e, UInt8(clamping: e.buttonNumber), down: true)
     }
     override func otherMouseUp(with e: NSEvent) { controller?.mouseButton(e, UInt8(clamping: e.buttonNumber), down: false) }
@@ -209,6 +232,10 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     var onWindowState: ((Bool, Bool) -> Void)?
     var onReconnected: ((ViewerInfo) -> Void)?
     var onReconnectFailed: ((String, Bool) -> Void)?
+    /// The host's privacy screen state changed (P.privacyOff / On / Unsupported).
+    var onPrivacy: ((UInt8) -> Void)?
+    /// Files / folders to send (dropped on the window or picked in the panel).
+    var onFiles: (([String]) -> Void)?
 
     private var closeReason: String?
     private let startFullscreen: Bool
@@ -253,7 +280,6 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         toolbarController.onCommand = { [weak self] id in self?.emitCommand(id) }
         toolbarController.onMenu = { [weak self] kind, anchor in self?.popupMenu(kind: kind, anchor: anchor) }
 
-        view.edgeChrome.onCommand = { [weak self] id in self?.emitCommand(id) }
         view.edgeChrome.onMenu = { [weak self] kind, anchor in self?.popupMenu(kind: kind, anchor: anchor) }
         view.edgeChrome.onEdgePosChanged = { [weak self] pos in
             guard let self else { return }
@@ -317,6 +343,34 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         view.toastView.show(text)
     }
 
+    func filesChosen(_ paths: [String]) {
+        guard !closed, !paths.isEmpty else { return }
+        onFiles?(paths)
+    }
+
+    /// The open panel (files and folders, several at once) as a sheet on the viewer window.
+    func pickFiles() {
+        guard !closed, !menuOpen else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = true
+        panel.prompt = "发送"
+        panel.message = "选择要发送到对方电脑的文件或文件夹"
+        menuOpen = true
+        releaseKeys()
+        unlockMouse()
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard let self else { return }
+            self.menuOpen = false
+            if !self.closed {
+                self.window.makeFirstResponder(self.view)
+                if self.gameMode && self.window.isKeyWindow { self.lockMouse() }
+            }
+            if resp == .OK { self.filesChosen(panel.urls.map(\.path)) }
+        }
+    }
+
     /// Sends a remote key combo verbatim (press in order, release in reverse), bypassing swapCmdCtrl.
     func sendCombo(_ scancodes: [UInt16]) {
         guard !closed, !scancodes.isEmpty else { return }
@@ -339,28 +393,31 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
+    /// Below `anchor`; from the fullscreen floating button on the right half of the screen, the
+    /// menu's right edge lines up with the button's (it opens to the left).
     private func popupMenu(kind: String, anchor: NSView) {
         let pt = NSPoint(x: 0, y: anchor.isFlipped ? anchor.bounds.height + 4 : -4)
-        popupMenu(kind: kind, at: pt, in: anchor)
+        let fab = anchor === view.edgeChrome
+        let right = fab && view.edgeChrome.frame.midX > view.bounds.midX
+        popupMenu(kind: kind, at: pt, in: anchor, rightEdge: right ? anchor.bounds.width : nil, fromFab: fab)
     }
 
-    private func popupMenu(kind: String, at point: NSPoint, in anchor: NSView) {
+    private func popupMenu(kind: String, at point: NSPoint, in anchor: NSView, rightEdge: CGFloat? = nil, fromFab: Bool = false) {
         guard !closed, !menuOpen, let entries = uiModel.menus[kind], !entries.isEmpty else { return }
         let menu = ViewerMenuBuilder.build(entries: entries, target: self, action: #selector(menuItemClicked(_:)), delegate: self)
         menuOpen = true
         activeMenu = menu
         releaseKeys()
         unlockMouse()
-        view.edgeChrome.setMenuOpen(true)
+        if fromFab { view.edgeChrome.setMenuOpen(true) }
 
-        let selected = menu.popUp(positioning: nil, at: point, in: anchor)
+        var at = point
+        if let r = rightEdge { at.x = r - menu.size.width }
+        _ = menu.popUp(positioning: nil, at: at, in: anchor)
 
         activeMenu = nil
         menuOpen = false
-        view.edgeChrome.setMenuOpen(false)
-        if selected && isFullscreen {
-            view.edgeChrome.collapseNow()
-        }
+        if fromFab { view.edgeChrome.setMenuOpen(false) }
         if !closed {
             window.makeFirstResponder(view)
             if gameMode && window.isKeyWindow { lockMouse() }
@@ -399,7 +456,6 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         gameMode = on
         view.suppressCursorRects = on
         if on {
-            view.edgeChrome.collapseNow()
             if window.isKeyWindow && !menuOpen { lockMouse() }
         } else {
             unlockMouse()
@@ -597,6 +653,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             applyCursor()
         case let .clipboard(text):
             clipboard?.apply(text)
+        case let .privacy(state):
+            onPrivacy?(state)
         case let .streamSize(w, h, _):
             view.streamSize = CGSize(width: max(w, 1), height: max(h, 1))
             applyCursor()
@@ -770,9 +828,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func updateChromeVisibility() {
         let showEdge = isFullscreen && showToolbar && !gameMode
         view.edgeChrome.isHidden = !showEdge
-        if !showEdge {
-            view.edgeChrome.collapseNow()
-        } else {
+        if showEdge {
             view.edgeChrome.layoutInSuperview()
         }
     }
@@ -853,7 +909,6 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func windowDidExitFullScreen(_ notification: Notification) {
         isFullscreen = false
         window.toolbar?.isVisible = true
-        view.edgeChrome.collapseNow()
         updateChromeVisibility()
         updateStatsDisplay()
         scheduleViewport(delay: 0.05)

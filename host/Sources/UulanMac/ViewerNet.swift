@@ -73,6 +73,8 @@ struct ViewerInfo {
     var displays: [RemoteDisplay] = []
     var hostName = ""
     var hostOS: UInt8 = P.osMac
+    /// The host's IPv4 address as connected to (the file connection goes there too).
+    var peerIP = ""
 
     var osName: String { hostOS == P.osWindows ? "Windows" : "Mac" }
 }
@@ -87,6 +89,8 @@ enum ViewerEvent {
     case cursorShape(id: UInt32, hotX: Int, hotY: Int, w: Int, h: Int, bgra: [UInt8])
     case cursorSet(UInt32)
     case clipboard(String)
+    /// The host's privacy screen state (P.privacyOff / On / Unsupported).
+    case privacy(UInt8)
     /// The stream changed size; frames from `first` on are encoded at w×h.
     case streamSize(w: Int, h: Int, first: UInt32)
     /// The session is over (host closed it, network error). Sent once, not after close().
@@ -307,6 +311,7 @@ final class ViewerSession {
         info.displays = displays
         info.hostName = name
         info.hostOS = r.u8() ?? P.osMac
+        info.peerIP = ipString(addr.sin_addr.s_addr)
 
         let u = socket(AF_INET, SOCK_DGRAM, 0)
         guard u >= 0 else { throw ViewerError("UDP socket: errno \(errno)") }
@@ -459,6 +464,10 @@ final class ViewerSession {
 
     func visibility(_ visible: Bool) { tcpSend(P.visibility, [visible ? 1 : 0]) }
 
+    func privacy(_ on: Bool) { tcpSend(P.privacy, [on ? 1 : 0]) }
+
+    func filePull() { tcpSend(P.filePull, []) }
+
     func requestKeyframe() {
         lock.lock(); lastKeyframeReq = Clock.nowUs(); counters.keyframeRequests += 1; lock.unlock()
         tcpSend(P.requestKeyframe, [])
@@ -492,6 +501,8 @@ final class ViewerSession {
             case P.clipboard:
                 guard r.u8() == 0 else { continue }
                 onEvent?(.clipboard(String(decoding: r.rest(), as: UTF8.self)))
+            case P.privacy:
+                if let s = r.u8() { onEvent?(.privacy(s)) }
             case P.streamSize:
                 if let w = r.u16(), let h = r.u16(), let first = r.u32() {
                     onEvent?(.streamSize(w: Int(w), h: Int(h), first: first))

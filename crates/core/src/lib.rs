@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod discovery;
+pub mod files;
 pub mod headless;
 pub mod net;
 pub mod proto;

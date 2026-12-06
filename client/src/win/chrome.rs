@@ -1,18 +1,18 @@
 //! Window chrome, drawn by us:
 //! - window mode: a title bar that carries the toolbar and the min / max / close buttons, so
 //!   nothing covers the video;
-//! - fullscreen: a small tab on the top edge (draggable along it) that opens a toolbar panel;
+//! - fullscreen: a small floating button at the top of the screen (draggable along it) that
+//!   opens the session menu, which ends with 退出全屏 and 断开连接;
 //! - a click-through toast for short notices.
 
 use super::*;
 
 pub(super) const TITLE_H: f32 = 34.0;
 const CAP_W: f32 = 46.0;
-const TAB_W: f32 = 56.0;
-/// Chevron at the right end of the stats tab (logical px).
-const TAB_CHEVRON_W: f32 = 18.0;
-const TAB_H: f32 = 12.0;
-const PANEL_H: f32 = 40.0;
+/// The fullscreen floating button (logical px): size, distance from the top edge, corner radius.
+const FAB: f32 = 34.0;
+const FAB_TOP: f32 = 6.0;
+const FAB_RADIUS: f32 = 10.0;
 
 const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
@@ -22,7 +22,7 @@ const CLOSE_PRESS: COLORREF = rgb(150, 30, 20);
 const WHITE: COLORREF = rgb(255, 255, 255);
 
 /// Colors of the title bar (light or dark, after the app's appearance) and of the fullscreen
-/// edge tab / panel (always dark: it sits on the video).
+/// floating button (always dark: it sits on the video).
 #[derive(Clone, Copy, PartialEq)]
 pub(super) struct Pal {
     bg: COLORREF,
@@ -111,7 +111,6 @@ pub(super) enum Btn {
     Tool(Tool),
     /// Display tab: index into the host's display list.
     Display(usize),
-    Collapse,
     CapMin,
     CapMax,
     CapClose,
@@ -142,16 +141,12 @@ pub(super) struct TabPlaced {
     current: bool,
 }
 
-/// The fullscreen panel, left to right: display tabs, stats text, buttons; and its width.
-struct PanelLayout {
-    tabs: Vec<TabPlaced>,
-    stats: Option<RECT>,
-    items: Vec<Placed>,
-    width: i32,
-}
-
 /// Icon font: Segoe Fluent Icons (Windows 11), else Segoe MDL2 Assets (same code points).
 pub(super) fn make_glyph_font(px: f32) -> HFONT {
+    glyph_font(px, CLEARTYPE_QUALITY)
+}
+
+fn glyph_font(px: f32, quality: FONT_QUALITY) -> HFONT {
     unsafe {
         for face in ["Segoe Fluent Icons", "Segoe MDL2 Assets"] {
             let f = CreateFontW(
@@ -166,7 +161,7 @@ pub(super) fn make_glyph_font(px: f32) -> HFONT {
                 DEFAULT_CHARSET.0 as u32,
                 OUT_DEFAULT_PRECIS.0 as u32,
                 CLIP_DEFAULT_PRECIS.0 as u32,
-                CLEARTYPE_QUALITY.0 as u32,
+                quality.0 as u32,
                 (DEFAULT_PITCH.0 | FF_DONTCARE.0) as u32,
                 &HSTRING::from(face),
             );
@@ -184,6 +179,119 @@ pub(super) fn make_glyph_font(px: f32) -> HFONT {
         }
         HFONT::default()
     }
+}
+
+// ---- session menu: icons and theme ----------------------------------------------------------
+
+/// The Segoe Fluent / MDL2 glyph of a menu icon.
+fn menu_glyph(i: Icon) -> u16 {
+    match i {
+        Icon::Display => 0xE7F4,        // TVMonitor
+        Icon::Resolution => 0xE799,     // AspectRatio
+        Icon::Fps => 0xE916,            // Stopwatch
+        Icon::Quality => 0xE8B9,        // Photo
+        Icon::Codec => 0xE714,          // Video
+        Icon::Audio => 0xE767,          // Volume
+        Icon::Clipboard => 0xE77F,      // Paste
+        Icon::Privacy => 0xED1A,        // Hide
+        Icon::Game => 0xE7FC,           // Game
+        Icon::Files => 0xE8B7,          // Folder
+        Icon::Keys => 0xE765,           // KeyboardClassic
+        Icon::More => 0xE712,           // More
+        Icon::Fullscreen => 0xE740,     // FullScreen
+        Icon::ExitFullscreen => 0xE73F, // BackToWindow
+        Icon::Minimize => 0xE921,       // ChromeMinimize
+        Icon::Disconnect => 0xE7E8,     // PowerButton
+    }
+}
+
+thread_local! {
+    /// (glyph, size, color) -> bitmap. Kept for the life of the process: menus only borrow
+    /// them, and there are a few dozen at most (icons × sizes × two colors).
+    static MENU_ICONS: RefCell<std::collections::HashMap<(u16, i32, u32), HBITMAP>> = Default::default();
+}
+
+/// How the session menu looks now: popup menus switched to the dark or light theme, and the
+/// icons' size and color for it. Dark in fullscreen (the floating button is dark too), else
+/// after the title bar.
+pub(super) fn prepare_menu(fullscreen: bool, dpi: u32) -> (i32, COLORREF) {
+    let dark = fullscreen || !title_light();
+    set_menu_theme(dark);
+    let px = (16 * dpi.max(96) as i32 + 48) / 96;
+    (px, if dark { DARK.text } else { LIGHT.text })
+}
+
+/// Popup menus in the dark or light theme: uxtheme's undocumented SetPreferredAppMode (ordinal
+/// 135, Windows 10 1903+; ForceDark 2, ForceLight 3) and FlushMenuThemes (136), as Explorer and
+/// Notepad++ use them. On older systems the menus stay light.
+fn set_menu_theme(dark: bool) {
+    static MODE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+    let want = if dark { 2 } else { 3 };
+    if MODE.swap(want, Relaxed) == want {
+        return;
+    }
+    use windows::core::PCSTR;
+    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    unsafe {
+        let Ok(ux) = LoadLibraryW(w!("uxtheme.dll")) else { return };
+        if let (Some(set), Some(flush)) = (GetProcAddress(ux, PCSTR(135 as *const u8)), GetProcAddress(ux, PCSTR(136 as *const u8))) {
+            let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+            let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+            set(want);
+            flush();
+        }
+    }
+}
+
+/// A menu icon: the glyph as a 32-bit premultiplied-alpha bitmap (menus draw those with alpha).
+/// None when GDI failed.
+pub(super) fn menu_icon(i: Icon, px: i32, color: COLORREF) -> Option<HBITMAP> {
+    let key = (menu_glyph(i), px, color.0);
+    if let Some(b) = MENU_ICONS.with(|c| c.borrow().get(&key).copied()) {
+        return Some(b);
+    }
+    let b = unsafe { render_glyph(key.0, px, color)? };
+    MENU_ICONS.with(|c| c.borrow_mut().insert(key, b));
+    Some(b)
+}
+
+unsafe fn render_glyph(glyph: u16, px: i32, color: COLORREF) -> Option<HBITMAP> {
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: px,
+            biHeight: -px, // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    if bits.is_null() {
+        let _ = DeleteObject(bmp);
+        return None;
+    }
+    // White on black with grey (not ClearType) antialiasing: the grey level is the coverage.
+    let dc = CreateCompatibleDC(None);
+    let old = SelectObject(dc, bmp);
+    let font = glyph_font(px as f32, ANTIALIASED_QUALITY);
+    let old_font = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    text(dc, &String::from_utf16_lossy(&[glyph]), &RECT { left: 0, top: 0, right: px, bottom: px }, WHITE, DT_CENTER);
+    let _ = GdiFlush();
+    SelectObject(dc, old_font);
+    let _ = DeleteObject(font);
+    SelectObject(dc, old);
+    let _ = DeleteDC(dc);
+    let (r, g, b) = (color.0 & 0xFF, (color.0 >> 8) & 0xFF, (color.0 >> 16) & 0xFF);
+    for v in std::slice::from_raw_parts_mut(bits as *mut u32, (px * px) as usize) {
+        let a = (*v >> 8) & 0xFF;
+        *v = a << 24 | (r * a / 255) << 16 | (g * a / 255) << 8 | (b * a / 255);
+    }
+    Some(bmp)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -319,9 +427,9 @@ impl Ui {
         }
     }
 
-    fn tool_items(&self, panel: bool) -> Vec<Item> {
+    fn tool_items(&self) -> Vec<Item> {
         self.with_ui_state(|st| {
-            session_ui::toolbar(st, panel)
+            session_ui::toolbar(st)
                 .into_iter()
                 .map(|t| {
                     let glyph = match t.tool {
@@ -331,8 +439,6 @@ impl Ui {
                         Tool::Audio => if t.active { 0xE767 } else { 0xE74F },
                         Tool::Stats => 0xE9D9,
                         Tool::Fullscreen => if t.active { 0xE73F } else { 0xE740 },
-                        Tool::Minimize => 0xE921,
-                        Tool::Disconnect => 0xE7E8,
                         Tool::More => 0xE712,
                     };
                     let active = matches!(t.tool, Tool::Game | Tool::Stats) && t.active;
@@ -365,7 +471,7 @@ impl Ui {
             x -= bw;
         }
         x -= (8.0 * s) as i32;
-        let items = self.tool_items(false);
+        let items = self.tool_items();
         let gap = (2.0 * s) as i32;
         let with_labels: i32 = items.iter().map(|i| self.btn_width(i, true) + gap).sum();
         let labels = x - with_labels >= (220.0 * s) as i32;
@@ -620,14 +726,10 @@ impl Ui {
                 let zoomed = IsZoomed(self.hwnd).as_bool();
                 let _ = ShowWindow(self.hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
             },
-            Btn::Collapse => {
-                self.edge_open.set(false);
-                self.update_edge();
-            }
         }
     }
 
-    // ---- fullscreen edge tab / panel -------------------------------------------------
+    // ---- fullscreen floating button -------------------------------------------------
 
     fn monitor_rect(&self) -> RECT {
         unsafe {
@@ -638,51 +740,26 @@ impl Ui {
         }
     }
 
-    fn panel_layout(&self) -> PanelLayout {
+    /// The floating button, left to right: the stats text (when shown), the menu icon; and its
+    /// size. All of it opens the menu.
+    fn fab_layout(&self) -> (Option<RECT>, RECT, (i32, i32)) {
         let s = self.scale();
-        let h = (PANEL_H * s) as i32;
-        let pad = (5.0 * s) as i32;
-        let gap = (2.0 * s) as i32;
-        let mut x = (8.0 * s) as i32;
-        let mut tabs = Vec::new();
-        for (k, t) in self.with_ui_state(session_ui::display_tabs).into_iter().enumerate() {
-            let w = self.text_width(&t.short) + (20.0 * s) as i32;
-            tabs.push(TabPlaced { k, text: t.short, rc: RECT { left: x, top: (7.0 * s) as i32, right: x + w, bottom: h - (7.0 * s) as i32 }, current: t.current });
-            x += w + (4.0 * s) as i32;
+        let h = (FAB * s) as i32;
+        let mut x = 0;
+        let mut stats = None;
+        let short = self.stats_short.borrow();
+        if self.req.borrow().settings.show_stats && !short.is_empty() {
+            let l = (12.0 * s) as i32;
+            let w = self.text_width(&short);
+            stats = Some(RECT { left: l, top: 0, right: l + w, bottom: h });
+            x = l + w + (2.0 * s) as i32;
         }
-        if !tabs.is_empty() {
-            x += (8.0 * s) as i32;
-        }
-        let mut stats_rc = None;
-        let status = self.title_status();
-        if !status.is_empty() {
-            let w = self.text_width(&status);
-            stats_rc = Some(RECT { left: x + (4.0 * s) as i32, top: 0, right: x + (4.0 * s) as i32 + w, bottom: h });
-            x += w + (16.0 * s) as i32;
-        }
-        let mut out = Vec::new();
-        for it in self.tool_items(true) {
-            let bw = self.btn_width(&it, true);
-            out.push((it, RECT { left: x, top: pad, right: x + bw, bottom: h - pad }, true));
-            x += bw + gap;
-        }
-        let it = Item { btn: Btn::Collapse, glyph: 0xE70E, label: "", active: false };
-        let bw = (34.0 * s) as i32;
-        out.push((it, RECT { left: x, top: pad, right: x + bw, bottom: h - pad }, false));
-        x += bw + (6.0 * s) as i32;
-        PanelLayout { tabs, stats: stats_rc, items: out, width: x }
+        let icon = RECT { left: x, top: 0, right: x + h, bottom: h };
+        (stats, icon, (icon.right, h))
     }
 
-    fn edge_size(&self) -> (i32, i32) {
-        let s = self.scale();
-        if self.edge_open.get() {
-            (self.panel_layout().width, (PANEL_H * s) as i32)
-        } else if self.req.borrow().settings.show_stats && !self.stats_short.borrow().is_empty() {
-            // Stats text plus the tab's chevron, so it still reads as the toolbar button.
-            (self.text_width(&self.stats_short.borrow()) + ((28.0 + TAB_CHEVRON_W) * s) as i32, (24.0 * s) as i32)
-        } else {
-            ((TAB_W * s) as i32, (TAB_H * s) as i32)
-        }
+    fn fab_y(&self) -> i32 {
+        self.monitor_rect().top + (FAB_TOP * self.scale()) as i32
     }
 
     pub(super) fn update_edge(&self) {
@@ -693,21 +770,22 @@ impl Ui {
                 && IsWindowVisible(self.hwnd).as_bool()
                 && !IsIconic(self.hwnd).as_bool();
             if !show {
-                self.edge_open.set(false);
                 let _ = ShowWindow(self.edge, SW_HIDE);
                 return;
             }
             let mon = self.monitor_rect();
-            let (w, h) = self.edge_size();
+            let (_, _, (w, h)) = self.fab_layout();
             let pos = self.req.borrow().settings.edge_pos.clamp(0.0, 1.0);
             let mw = mon.right - mon.left;
             let x = (mon.left + (pos * mw as f32) as i32 - w / 2).clamp(mon.left, (mon.right - w).max(mon.left));
-            let _ = SetWindowPos(self.edge, None, x, mon.top, w, h, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+            // Coming up: on top of the session window (its owner), which may have been raised
+            // over it in the meantime.
+            let z = if IsWindowVisible(self.edge).as_bool() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
+            let _ = SetWindowPos(self.edge, HWND_TOP, x, self.fab_y(), w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW | z);
             if self.edge_shape.get() != (w, h) {
                 self.edge_shape.set((w, h));
-                let r = (if self.edge_open.get() { 12.0 } else { 10.0 } * self.scale()) as i32;
-                // Rounded at the bottom only: the tab hangs from the screen edge.
-                let rgn = CreateRoundRectRgn(0, -r, w + 1, h + 1, r, r);
+                let r = (FAB_RADIUS * self.scale()) as i32;
+                let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
                 SetWindowRgn(self.edge, rgn, true);
             }
             let _ = InvalidateRect(self.edge, None, false);
@@ -718,62 +796,54 @@ impl Ui {
         unsafe {
             paint_buffered(self.edge, None, |hdc, rc| {
                 let pal = &DARK;
-                let open = self.edge_open.get();
-                let hover = self.edge_hover.get();
-                fill(hdc, &rc, if !open && hover == Some(Btn::Tool(Tool::More)) { pal.hover } else { pal.bg });
-                let old = SelectObject(hdc, self.font.get());
-                if open {
-                    let l = self.panel_layout();
-                    let press = self.edge_press_btn.get();
-                    for t in &l.tabs {
-                        let b = Some(Btn::Display(t.k));
-                        self.draw_tab(hdc, t, hover == b, press == b, pal);
-                    }
-                    if let Some(r) = l.stats {
-                        text(hdc, &self.title_status(), &r, pal.dim, DT_LEFT);
-                    }
-                    for p in &l.items {
-                        self.draw_button(hdc, p, hover == Some(p.0.btn), press == Some(p.0.btn), pal);
-                    }
-                } else if self.req.borrow().settings.show_stats && !self.stats_short.borrow().is_empty() {
-                    let cw = (TAB_CHEVRON_W * self.scale()) as i32;
-                    let pad = (6.0 * self.scale()) as i32;
-                    let body = RECT { right: rc.right - cw, ..rc };
-                    text(hdc, &self.stats_short.borrow(), &body, pal.text, DT_CENTER);
-                    SelectObject(hdc, self.cap_font.get());
-                    let chev = RECT { left: rc.right - cw - pad, right: rc.right - pad, ..rc };
-                    text(hdc, &String::from_utf16_lossy(&[0xE70D]), &chev, pal.dim, DT_CENTER);
+                let s = self.scale();
+                let menu = self.edge_menu.get();
+                let bg = if self.edge_press.get() {
+                    pal.press
+                } else if self.edge_hover.get() || menu {
+                    pal.hover
                 } else {
-                    SelectObject(hdc, self.cap_font.get());
-                    text(hdc, &String::from_utf16_lossy(&[0xE70D]), &rc, pal.text, DT_CENTER);
+                    pal.bg
+                };
+                fill(hdc, &rc, bg);
+                let border = if menu { pal.accent } else { rgb(88, 88, 88) };
+                round_frame(hdc, &rc, (FAB_RADIUS * s) as i32, bg, border);
+                let (stats, icon, _) = self.fab_layout();
+                let old = SelectObject(hdc, self.font.get());
+                if let Some(r) = stats {
+                    text(hdc, &self.stats_short.borrow(), &r, pal.text, DT_LEFT);
                 }
+                SelectObject(hdc, self.glyph_font.get());
+                text(hdc, &String::from_utf16_lossy(&[0xE700]), &icon, if menu { pal.accent } else { pal.text }, DT_CENTER);
                 SelectObject(hdc, old);
             });
         }
     }
 
-    fn edge_hit(&self, x: i32, y: i32) -> Option<Btn> {
-        if !self.edge_open.get() {
-            return Some(Btn::Tool(Tool::More)); // the whole tab
-        }
-        let l = self.panel_layout();
-        if let Some(t) = l.tabs.iter().find(|t| inside(&t.rc, x, y)) {
-            return Some(Btn::Display(t.k));
-        }
-        l.items.into_iter().find(|(_, rc, _)| inside(rc, x, y)).map(|(i, _, _)| i.btn)
-    }
-
-    fn edge_screen_rect(&self, b: Btn) -> RECT {
-        let mut rc = RECT::default();
+    /// Opens the menu under the floating button (to its left half of the screen: left-aligned,
+    /// right half: right-aligned), lit while the menu is open.
+    pub(super) fn open_edge_menu(&self) {
+        let mut r = RECT::default();
         unsafe {
-            let _ = GetWindowRect(self.edge, &mut rc);
+            let _ = GetWindowRect(self.edge, &mut r);
         }
-        if self.edge_open.get() {
-            if let Some((_, r, _)) = self.panel_layout().items.into_iter().find(|(i, _, _)| i.btn == b) {
-                return RECT { left: rc.left + r.left, top: rc.top + r.top, right: rc.left + r.right, bottom: rc.top + r.bottom };
+        let mon = self.monitor_rect();
+        let right = (r.left + r.right) / 2 > (mon.left + mon.right) / 2;
+        self.edge_menu.set(true);
+        self.edge_hover.set(false);
+        unsafe {
+            let _ = InvalidateRect(self.edge, None, false);
+            let _ = UpdateWindow(self.edge);
+        }
+        let gap = (4.0 * self.scale()) as i32;
+        let pt = POINT { x: if right { r.right } else { r.left }, y: r.bottom + gap };
+        self.popup_menu_aligned(MenuKind::Full, pt, right);
+        if ui_alive() {
+            self.edge_menu.set(false);
+            unsafe {
+                let _ = InvalidateRect(self.edge, None, false);
             }
         }
-        rc
     }
 
     pub(super) fn edge_mouse(&self, msg: u32, x: i32, y: i32) {
@@ -787,28 +857,28 @@ impl Ui {
                         dwHoverTime: 0,
                     };
                     let _ = TrackMouseEvent(&mut tme);
-                    let _ = KillTimer(self.edge, 1);
+                    // Dragged sideways: moves along the top edge (the position is remembered).
                     if let Some((sx, wx, dragging)) = self.edge_drag.get() {
                         let mut p = POINT::default();
                         let _ = GetCursorPos(&mut p);
                         let dx = p.x - sx;
                         if dragging || dx.abs() > (4.0 * self.scale()) as i32 {
                             self.edge_drag.set(Some((sx, wx, true)));
-                            self.edge_press_btn.set(None);
+                            if self.edge_press.replace(false) {
+                                let _ = InvalidateRect(self.edge, None, false);
+                            }
                             let mon = self.monitor_rect();
                             let mut rc = RECT::default();
                             let _ = GetWindowRect(self.edge, &mut rc);
                             let w = rc.right - rc.left;
                             let nx = (wx + dx).clamp(mon.left, (mon.right - w).max(mon.left));
-                            let _ = SetWindowPos(self.edge, None, nx, mon.top, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
+                            let _ = SetWindowPos(self.edge, None, nx, self.fab_y(), 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE);
                             let center = nx + w / 2 - mon.left;
                             self.req.borrow_mut().settings.edge_pos = center as f32 / (mon.right - mon.left).max(1) as f32;
                             return;
                         }
                     }
-                    let h = self.edge_hit(x, y);
-                    if self.edge_hover.get() != h {
-                        self.edge_hover.set(h);
+                    if !self.edge_hover.replace(true) {
                         let _ = InvalidateRect(self.edge, None, false);
                     }
                 }
@@ -819,54 +889,23 @@ impl Ui {
                     let mut rc = RECT::default();
                     let _ = GetWindowRect(self.edge, &mut rc);
                     self.edge_drag.set(Some((p.x, rc.left, false)));
-                    self.edge_press_btn.set(self.edge_hit(x, y));
+                    self.edge_press.set(true);
                     let _ = InvalidateRect(self.edge, None, false);
                 }
                 WM_LBUTTONUP => {
                     let _ = ReleaseCapture();
                     let drag = self.edge_drag.take();
-                    let pressed = self.edge_press_btn.take();
+                    let pressed = self.edge_press.replace(false);
                     let _ = InvalidateRect(self.edge, None, false);
-                    if drag.is_some_and(|d| d.2) {
-                        return;
-                    }
-                    let hit = self.edge_hit(x, y);
-                    if hit.is_none() || hit != pressed {
-                        return;
-                    }
-                    if !self.edge_open.get() {
-                        self.edge_open.set(true);
-                        self.edge_hover.set(None);
-                        self.update_edge();
-                        return;
-                    }
-                    let b = hit.unwrap();
-                    let anchor = self.edge_screen_rect(b);
-                    self.act(b, anchor);
-                    // A finished action closes the panel (Collapse already did).
-                    if self.edge_open.get() && b != Btn::Collapse && ui_alive() {
-                        self.edge_open.set(false);
-                        self.edge_hover.set(None);
-                        self.update_edge();
+                    let mut rc = RECT::default();
+                    let _ = GetClientRect(self.edge, &mut rc);
+                    if pressed && !drag.is_some_and(|d| d.2) && inside(&rc, x, y) {
+                        self.open_edge_menu();
                     }
                 }
                 WM_MOUSELEAVE => {
-                    if self.edge_hover.take().is_some() {
+                    if self.edge_hover.replace(false) {
                         let _ = InvalidateRect(self.edge, None, false);
-                    }
-                    if self.edge_open.get() && self.edge_drag.get().is_none() {
-                        SetTimer(self.edge, 1, 700, None);
-                    }
-                }
-                WM_TIMER => {
-                    let _ = KillTimer(self.edge, 1);
-                    let mut p = POINT::default();
-                    let _ = GetCursorPos(&mut p);
-                    let mut rc = RECT::default();
-                    let _ = GetWindowRect(self.edge, &mut rc);
-                    if self.edge_open.get() && !self.menu_open.get() && !inside(&rc, p.x, p.y) {
-                        self.edge_open.set(false);
-                        self.update_edge();
                     }
                 }
                 _ => {}
@@ -891,9 +930,10 @@ impl Ui {
             let mut vr = RECT::default();
             let _ = GetWindowRect(self.video_wnd, &mut vr);
             let x = vr.left + ((vr.right - vr.left) - bw) / 2;
-            let top_gap = if self.fullscreen() { 30.0 } else { 12.0 };
+            let top_gap = if self.fullscreen() { FAB_TOP + FAB + 10.0 } else { 12.0 };
             let y = vr.top + (top_gap * s) as i32;
-            let _ = SetWindowPos(self.bar, None, x, y, bw, bh, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+            let z = if IsWindowVisible(self.bar).as_bool() { SWP_NOZORDER } else { SET_WINDOW_POS_FLAGS(0) };
+            let _ = SetWindowPos(self.bar, HWND_TOP, x, y, bw, bh, SWP_NOACTIVATE | SWP_SHOWWINDOW | z);
             if self.bar_size.get() != (bw, bh) {
                 self.bar_size.set((bw, bh));
                 let r = (14.0 * s) as i32;

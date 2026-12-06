@@ -842,12 +842,12 @@ impl MainView {
                 let mut g = group(&theme);
                 for (i, p) in perms.iter().enumerate() {
                     let state: AnyElement = if p.granted {
-                        div().text_sm().text_color(theme.success).child("✓ 已允许").into_any_element()
+                        div().text_sm().text_color(theme.success).child(format!("✓ {}", p.done)).into_any_element()
                     } else {
                         Button::new(("perm-open", i))
                             .outline()
                             .small()
-                            .label("打开系统设置")
+                            .label(p.action)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if let Some(h) = this.state.read(cx).platform.host.clone() {
                                     h.open_permission_settings(i);
@@ -855,7 +855,7 @@ impl MainView {
                             }))
                             .into_any_element()
                     };
-                    let desc = (!p.granted).then(|| SharedString::from(format!("未允许：{}", p.hint)));
+                    let desc = (!p.granted).then(|| SharedString::from(p.hint));
                     g = g.child(setting_row(p.name, desc, state, i == 0, &theme));
                 }
                 page.child(
@@ -863,9 +863,16 @@ impl MainView {
                         .gap_2()
                         .child(section("系统权限", &theme))
                         .child(g)
-                        .child(div().text_sm().text_color(theme.muted_foreground).child(
-                            "权限给的是启动 uulan 的程序：从终端启动时是「终端」。改了屏幕录制权限要重新打开 uulan 才生效。",
-                        )),
+                        .when(cfg!(target_os = "macos"), |c| {
+                            c.child(div().text_sm().text_color(theme.muted_foreground).child(
+                                "权限给的是启动 uulan 的程序：从终端启动时是「终端」。改了屏幕录制权限要重新打开 uulan 才生效。",
+                            ))
+                        })
+                        .when(cfg!(windows), |c| {
+                            c.child(div().text_sm().text_color(theme.muted_foreground).child(
+                                "系统服务以 SYSTEM 身份在这台电脑上运行被控端，安装时 Windows 会请求管理员授权；装好后 uulan 会自动重启一次。",
+                            ))
+                        }),
                 )
             })
             .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(windows) {
@@ -976,8 +983,8 @@ impl MainView {
                         ))
                         .child(toggle(
                             "toolbar",
-                            "全屏时显示贴边工具条",
-                            "远程窗口顶部的贴边按钮，点击打开工具面板（Ctrl+Alt+Shift+T）",
+                            "全屏时显示悬浮按钮",
+                            "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）",
                             st.show_toolbar,
                             |c, v| c.settings.show_toolbar = v,
                             false,
@@ -1018,7 +1025,7 @@ impl MainView {
             ('F', "全屏 / 退出全屏"),
             ('G', "游戏模式（锁定鼠标，发送相对位移）"),
             ('O', "打开菜单"),
-            ('T', "显示 / 隐藏贴边工具条"),
+            ('T', "显示 / 隐藏全屏悬浮按钮"),
             ('S', "显示统计"),
             ('M', "最小化"),
             ('Q', "断开"),

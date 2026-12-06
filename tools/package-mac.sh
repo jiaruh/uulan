@@ -4,6 +4,9 @@
 #   tools/package-mac.sh              build (release), package, sign
 #   tools/package-mac.sh --no-build   package what target/release already has
 #
+# $UULAN_BUNDLE_ID overrides the bundle id (io.github.jizizr.uulan): macOS ties the Screen Recording /
+# Accessibility grants to it, so a build that should keep an earlier build's grants needs that id.
+#
 # Signing: $UULAN_SIGN_ID (identity name or SHA-1) if set, else the first "Apple Development"
 # or "Developer ID Application" identity in the keychain, else ad-hoc. macOS keeps the Screen
 # Recording / Accessibility grants across updates only for a real identity: an ad-hoc signature
@@ -30,6 +33,9 @@ cp $BIN $tmp/Contents/MacOS/uulan
 cp client/macos/AppIcon.icns $tmp/Contents/Resources/
 sed -e "s/@VERSION@/$version/" -e "s/@BUILD@/$build/" client/macos/Info.plist > $tmp/Contents/Info.plist
 printf 'APPL????' > $tmp/Contents/PkgInfo
+if [[ -n ${UULAN_BUNDLE_ID:-} ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $UULAN_BUNDLE_ID" $tmp/Contents/Info.plist
+fi
 
 id=${UULAN_SIGN_ID:-}
 if [[ -z $id ]]; then
@@ -50,4 +56,4 @@ rm -rf $APP.old
 mv $tmp $APP
 rm -rf $APP.old
 cp $BIN $DIST/.uulan.tmp && mv -f $DIST/.uulan.tmp $DIST/uulan
-echo "dist/uulan.app $version ($build), $how"
+echo "dist/uulan.app $version ($build), ${UULAN_BUNDLE_ID:-io.github.jizizr.uulan}, $how"

@@ -129,8 +129,20 @@ impl uulan_ui::HostBackend for FakeHost {
     fn set_password(&self, _: &str) {}
     fn permissions(&self) -> Vec<uulan_ui::Permission> {
         vec![
-            uulan_ui::Permission { name: "屏幕录制", granted: true, hint: "对方看不到这台 Mac 的画面" },
-            uulan_ui::Permission { name: "辅助功能", granted: false, hint: "对方的键盘和鼠标操作无效" },
+            uulan_ui::Permission {
+                name: "屏幕录制",
+                granted: true,
+                hint: "未允许：对方看不到这台 Mac 的画面",
+                action: "打开系统设置",
+                done: "已允许",
+            },
+            uulan_ui::Permission {
+                name: "辅助功能",
+                granted: false,
+                hint: "未允许：对方的键盘和鼠标操作无效",
+                action: "打开系统设置",
+                done: "已允许",
+            },
         ]
     }
 }

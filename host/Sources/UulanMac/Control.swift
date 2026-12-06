@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import ScreenCaptureKit
@@ -34,6 +35,15 @@ final class ControlServer {
 
     /// Called on the main queue whenever a session starts (non-nil) or ends (nil).
     var onStatus: ((SessionStatus?) -> Void)?
+
+    /// File transfer lives in Rust (crates/core/src/files.rs); without these (the command-line
+    /// host) file connections are answered "not available". Any thread.
+    /// A checked file connection: the handler owns `fd` from then on and answers FILE_HELLO.
+    var onFileConnection: ((_ fd: Int32, _ token: UInt32) -> Void)?
+    /// The viewer asked for the files copied on this Mac (`paths` may be empty).
+    var onFilePull: ((_ token: UInt32, _ paths: [String]) -> Void)?
+    /// The session with `token` ended (its file connection goes with it).
+    var onSessionEnd: ((_ token: UInt32) -> Void)?
 
     init(opts: HostOptions, udp: UdpServer, password: String) {
         self.opts = opts
@@ -108,12 +118,48 @@ final class ControlServer {
         setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
         log("TCP connection from \(ipString(peer.sin_addr.s_addr))")
-        let s = Session(fd: fd, peerIP: peer.sin_addr.s_addr, opts: opts, udp: udp,
-                        telemetryLogger: telemetryLogger, server: self)
-        let t = Thread { s.run() }
+        let t = Thread { [self] in
+            // The first message says what the connection is: a session (Hello) or the file
+            // connection of the current one (FILE_HELLO).
+            var tv = timeval(tv_sec: 10, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            let first = readMessage(fd)
+            tv = timeval(tv_sec: 0, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            guard let (type, payload) = first else { close(fd); return }
+            if type == P.fileHello {
+                fileConnection(fd: fd, peerIP: peer.sin_addr.s_addr, payload: payload)
+                return
+            }
+            let s = Session(fd: fd, peerIP: peer.sin_addr.s_addr, opts: opts, udp: udp,
+                            telemetryLogger: telemetryLogger, server: self)
+            s.run(first: (type, payload))
+        }
         t.name = "uulan.session"
         t.qualityOfService = .userInteractive
         t.start()
+    }
+
+    private func fileConnection(fd: Int32, peerIP: UInt32, payload: [UInt8]) {
+        var r = Reader(payload)
+        let token = r.u32()
+        lock.lock()
+        let s = current
+        lock.unlock()
+        let reply = { (status: UInt8) in
+            var w = Writer(capacity: 6)
+            w.u32(2); w.u8(P.fileHello); w.u8(status)
+            _ = w.bytes.withUnsafeBytes { Darwin.send(fd, $0.baseAddress!, w.bytes.count, 0) }
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+        guard let s, let token, s.token == token, s.peerIP == peerIP, s.isLive else {
+            log("file connection from \(ipString(peerIP)) refused: no such session")
+            reply(1); return
+        }
+        guard let handler = onFileConnection else { reply(2); return }
+        log("file connection from \(ipString(peerIP))")
+        handler(fd, token)
     }
 
     /// Called by a session once its password checked out: it becomes the active one.
@@ -123,6 +169,14 @@ final class ControlServer {
         current = s
         lock.unlock()
         if old !== s { old?.stop(reason: "replaced by new connection", bye: P.byeReplaced) }
+    }
+
+    fileprivate func sessionEnded(_ s: Session) {
+        onSessionEnd?(s.token)
+    }
+
+    fileprivate func filePull(_ s: Session, _ paths: [String]) {
+        onFilePull?(s.token, paths)
     }
 
     fileprivate func publish(_ s: Session, _ status: SessionStatus?) {
@@ -137,12 +191,20 @@ final class ControlServer {
 
 final class Session {
     private let fd: Int32
-    private let peerIP: UInt32
+    fileprivate let peerIP: UInt32
     private let opts: HostOptions
     private let udp: UdpServer
     private let telemetryLogger: TelemetryLogger
     private weak var server: ControlServer?
-    private let token = UInt32.random(in: 1...UInt32.max)
+    fileprivate let token = UInt32.random(in: 1...UInt32.max)
+    /// This session put the privacy screen up (main thread).
+    private var privacyActive = false
+
+    /// Started and not stopped yet.
+    fileprivate var isLive: Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return started && !stopped
+    }
 
     private let writeLock = NSLock()
     private let stateLock = NSLock()
@@ -230,9 +292,10 @@ final class Session {
         self.server = server
     }
 
-    func run() {
+    func run(first: (UInt8, [UInt8])) {
         defer { stop(reason: "connection closed") }
-        guard let (type, payload) = readMessage(), type == P.hello else { return }
+        let (type, payload) = first
+        guard type == P.hello else { return }
         var r = Reader(payload)
         guard let version = r.u16() else { return }
         guard version == P.version else {
@@ -254,9 +317,20 @@ final class Session {
         let granted = flags & (P.flagCursorInVideo | P.flagAudio | P.flagClipboard | P.flagTelemetry)
         let telemEnabled = (granted & P.flagTelemetry) != 0
 
+        // A display asleep on idle can't be captured: wake it, as a key press at the Mac would.
+        if DisplayWake.sleeping(displayId) {
+            if let waited = DisplayWake.wake(displayId) {
+                log(String(format: "display was asleep: woke it in %.0f ms", waited * 1000))
+            } else {
+                log("display was asleep and did not wake within 5 s")
+            }
+        }
         let displays = DisplayInfo.all()
         let chosen = displays.first { $0.id == displayId } ?? displays.first { $0.isMain } ?? displays.first
-        guard let chosen = chosen else { sendAck(status: 3); return }
+        guard let chosen = chosen else {
+            log("failed to start: no display (online \(DisplayWake.onlineDisplays().count))")
+            sendAck(status: 3); return
+        }
 
         let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, revision: UInt32)
         do {
@@ -329,9 +403,14 @@ final class Session {
         reqFps: Int, negotiatedFps: Int, negotiatedKbps: Int,
         hevc: Bool, flags: UInt8, telemetryEnabled: Bool
     ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, revision: UInt32) {
-        let displays = try ScreenCapture.shareableDisplays()
+        // Right after a wake ScreenCaptureKit can take a moment to list the display again.
+        var displays = try ScreenCapture.shareableDisplays()
+        for _ in 0..<15 where !displays.contains(where: { $0.displayID == info.id }) {
+            Thread.sleep(forTimeInterval: 0.2)
+            displays = try ScreenCapture.shareableDisplays()
+        }
         guard let display = displays.first(where: { $0.displayID == info.id }) ?? displays.first else {
-            throw HostError.capture("no displays")
+            throw HostError.capture("no displays (ScreenCaptureKit lists none)")
         }
         let (pw, ph) = displayPixelSize(display.displayID)
         // 0x0 = native. Otherwise fit inside the display's aspect ratio; never upscale.
@@ -970,8 +1049,74 @@ final class Session {
         case P.clipboard:
             guard r.u8() == 0, let bytes = r.bytes(r.remaining), let text = String(bytes: bytes, encoding: .utf8) else { return }
             cb?.apply(text)
+        case P.privacy:
+            setPrivacy(r.u8() == 1)
+        case P.filePull:
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self],
+                                                            options: [.urlReadingFileURLsOnly: true]) as? [URL]
+                let paths = (urls ?? []).map(\.path)
+                log("viewer asked for the copied files: \(paths.count) item(s)")
+                self.server?.filePull(self, paths)
+            }
         default:
             break
+        }
+    }
+
+    // MARK: - privacy screen
+
+    private func setPrivacy(_ on: Bool) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let ps = PrivacyScreen.shared
+            self.stateLock.lock()
+            let cap = self.capture, dead = self.stopped
+            self.stateLock.unlock()
+            if !on || dead {
+                if self.privacyActive {
+                    self.privacyActive = false
+                    ps.hide()
+                    ps.onLayoutChange = nil
+                    cap?.setExcludedWindows([]) { _ in }
+                    log("privacy screen off")
+                }
+                if !dead { self.send(P.privacy, [P.privacyOff]) }
+                return
+            }
+            if self.privacyActive { self.send(P.privacy, [P.privacyOn]); return }
+            guard let cap else { self.send(P.privacy, [P.privacyUnsupported]); return }
+            self.privacyActive = true
+            let fail = { [weak self] (why: String) in
+                guard let self else { return }
+                log("privacy screen unavailable: \(why)")
+                self.privacyActive = false
+                ps.hide()
+                ps.onLayoutChange = nil
+                cap.setExcludedWindows([]) { _ in }
+                if self.isLive { self.send(P.privacy, [P.privacyUnsupported]) }
+            }
+            ps.onLayoutChange = { ids in
+                cap.setExcludedWindows(ids) { ok in
+                    DispatchQueue.main.async { ok ? ps.reveal() : fail("could not leave the new windows out of the capture") }
+                }
+            }
+            cap.setExcludedWindows(ps.prepare()) { ok in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.privacyActive else { return }
+                    guard ok else { return fail("could not leave the windows out of the capture") }
+                    guard self.isLive else {
+                        self.privacyActive = false
+                        ps.hide()
+                        ps.onLayoutChange = nil
+                        return
+                    }
+                    ps.reveal()
+                    log("privacy screen on")
+                    self.send(P.privacy, [P.privacyOn])
+                }
+            }
         }
     }
 
@@ -998,6 +1143,14 @@ final class Session {
         close(fd)
         aw?.release()
         ka?.release()
+        DispatchQueue.main.async { [self] in
+            guard privacyActive else { return }
+            privacyActive = false
+            PrivacyScreen.shared.hide()
+            PrivacyScreen.shared.onLayoutChange = nil
+            log("privacy screen off (session ended)")
+        }
+        if wasStarted { server?.sessionEnded(self) }
         if wasStarted {
             telemetryLogger.logEvent([
                 "event": "session_end",
@@ -1011,23 +1164,7 @@ final class Session {
 
     // MARK: - TCP framing
 
-    private func readExact(_ n: Int) -> [UInt8]? {
-        var buf = [UInt8](repeating: 0, count: n)
-        var got = 0
-        while got < n {
-            let r = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + got, n - got, 0) }
-            if r <= 0 { return nil }
-            got += r
-        }
-        return buf
-    }
-
-    private func readMessage() -> (UInt8, [UInt8])? {
-        guard let lenBytes = readExact(4) else { return nil }
-        let len = Int(lenBytes[0]) | Int(lenBytes[1]) << 8 | Int(lenBytes[2]) << 16 | Int(lenBytes[3]) << 24
-        guard len >= 1, len <= 1 << 20, let body = readExact(len) else { return nil }
-        return (body[0], Array(body[1...]))
-    }
+    private func readMessage() -> (UInt8, [UInt8])? { UulanMac.readMessage(fd) }
 
     func send(_ type: UInt8, _ payload: [UInt8]) {
         var w = Writer(capacity: payload.count + 5)
@@ -1050,6 +1187,25 @@ final class Session {
         w.u8(status)
         send(P.helloAck, w.bytes)
     }
+}
+
+private func readExact(_ fd: Int32, _ n: Int) -> [UInt8]? {
+    var buf = [UInt8](repeating: 0, count: n)
+    var got = 0
+    while got < n {
+        let r = buf.withUnsafeMutableBytes { recv(fd, $0.baseAddress! + got, n - got, 0) }
+        if r <= 0 { return nil }
+        got += r
+    }
+    return buf
+}
+
+/// One framed TCP message: u32 length (type byte included), u8 type, payload.
+func readMessage(_ fd: Int32) -> (UInt8, [UInt8])? {
+    guard let lenBytes = readExact(fd, 4) else { return nil }
+    let len = Int(lenBytes[0]) | Int(lenBytes[1]) << 8 | Int(lenBytes[2]) << 16 | Int(lenBytes[3]) << 24
+    guard len >= 1, len <= 1 << 20, let body = readExact(fd, len) else { return nil }
+    return (body[0], Array(body[1...]))
 }
 
 private func constantTimeEqual(_ a: [UInt8], _ b: [UInt8]) -> Bool {

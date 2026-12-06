@@ -9,10 +9,11 @@ use super::encoder::{EncStats, Encoded, Encoder, Output};
 use super::input::Injector;
 use super::udp::{Handlers, Udp};
 use super::{log, Server};
+use crate::files::{Dir, EventFn, FileEvent, FileLink};
 use crate::net::{now_us, read_msg, write_msg};
 use crate::proto::*;
 use anyhow::{anyhow, Result};
-use std::net::{IpAddr, Shutdown, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -99,9 +100,13 @@ impl Ctl {
 pub struct Session {
     pub ctl: Arc<Ctl>,
     token: u32,
+    /// The viewer's address: a file connection must come from it too.
+    ip: Ipv4Addr,
+    files: Mutex<Option<FileLink>>,
     udp: Arc<Udp>,
     input: Mutex<Option<Arc<Injector>>>,
     clipboard: Mutex<Option<Arc<Clipboard>>>,
+    privacy: Mutex<Option<super::privacy::Overlay>>,
     started: AtomicBool,
     stopped: AtomicBool,
 }
@@ -115,6 +120,12 @@ impl Session {
         self.udp.end_session(self.token);
         if let Some(i) = self.input.lock().unwrap().take() {
             i.release_all();
+        }
+        if self.privacy.lock().unwrap().take().is_some() {
+            log("privacy screen off (session ended)");
+        }
+        if let Some(f) = self.files.lock().unwrap().take() {
+            f.close();
         }
         if let Some(c) = self.clipboard.lock().unwrap().take() {
             c.stop();
@@ -183,8 +194,14 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         Err(_) => return,
     };
     let _ = rd.set_read_timeout(Some(Duration::from_secs(10)));
-    let Ok((T_HELLO, body)) = read_msg(&mut rd) else { return };
+    let Ok((ty, body)) = read_msg(&mut rd) else { return };
     let _ = rd.set_read_timeout(None);
+    if ty == FILE_HELLO {
+        return files_connect(&server, stream, ip, &body);
+    }
+    if ty != T_HELLO {
+        return;
+    }
     let mut r = Reader::new(&body);
     let Some(version) = r.u16() else { return };
     if version != VERSION {
@@ -247,9 +264,12 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let session = Arc::new(Session {
         ctl: ctl.clone(),
         token,
+        ip,
+        files: Mutex::new(None),
         udp: server.udp.clone(),
         input: Mutex::new(None),
         clipboard: Mutex::new(None),
+        privacy: Mutex::new(None),
         started: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
@@ -356,6 +376,42 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     server.finished(&session);
 }
 
+/// The viewer's file connection (FILE_HELLO with the current session's token, from its address).
+fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) {
+    let token = FileLink::hello_token(body);
+    let cur = server.current.lock().unwrap().clone();
+    let Some(s) = cur.filter(|s| Some(s.token) == token && s.ip == ip && s.started.load(Relaxed) && !s.stopped.load(Relaxed))
+    else {
+        log(format!("file connection from {ip} refused: no such session"));
+        return FileLink::reject(stream);
+    };
+    let ev: EventFn = Arc::new(|e: FileEvent| match &e {
+        FileEvent::Progress { done, .. } if *done > 0 => {}
+        FileEvent::Closed(why) => log(format!("file connection closed ({why})")),
+        FileEvent::Done { dir: Dir::Recv, items, .. } => {
+            log(format!("files: {}", e.message().unwrap_or_default()));
+            if let Some(p) = items.first() {
+                super::reveal(p);
+            }
+        }
+        _ => log(format!("files: {}", e.message().unwrap_or_default())),
+    });
+    match FileLink::accept(stream, Arc::new(super::user_downloads), ev) {
+        Ok(link) => {
+            log(format!("file connection from {ip}"));
+            if let Some(old) = s.files.lock().unwrap().replace(link) {
+                old.close();
+            }
+            if s.stopped.load(Relaxed) {
+                if let Some(l) = s.files.lock().unwrap().take() {
+                    l.close();
+                }
+            }
+        }
+        Err(e) => log(format!("file connection from {ip}: {e:#}")),
+    }
+}
+
 fn dispatch(s: &Session, inj: &Injector, ty: u8, body: &[u8]) {
     let mut r = Reader::new(body);
     match ty {
@@ -387,6 +443,46 @@ fn dispatch(s: &Session, inj: &Injector, ty: u8, body: &[u8]) {
             }
         }
         T_RELEASE_ALL => inj.release_all(),
+        T_FILE_PULL => {
+            let link = s.files.lock().unwrap().clone().filter(|l| !l.is_closed());
+            let Some(link) = link else {
+                return log("file pull without a file connection");
+            };
+            let paths = super::clipboard_files();
+            if paths.is_empty() {
+                link.notice("对方电脑的剪贴板里没有文件：先在那台电脑上选中文件，按 Ctrl+C 复制");
+            } else {
+                log(format!("sending {} copied item(s) to the viewer", paths.len()));
+                link.send(paths);
+            }
+        }
+        T_PRIVACY => {
+            let on = r.u8() == Some(1);
+            let state = {
+                let mut p = s.privacy.lock().unwrap();
+                if !on {
+                    if p.take().is_some() {
+                        log("privacy screen off");
+                    }
+                    PRIVACY_OFF
+                } else if p.is_some() || s.stopped.load(Relaxed) {
+                    if p.is_some() { PRIVACY_ON } else { PRIVACY_OFF }
+                } else {
+                    match super::privacy::Overlay::start() {
+                        Ok(o) => {
+                            *p = Some(o);
+                            log("privacy screen on");
+                            PRIVACY_ON
+                        }
+                        Err(e) => {
+                            log(format!("privacy screen unavailable: {e:#}"));
+                            PRIVACY_UNSUPPORTED
+                        }
+                    }
+                }
+            };
+            s.ctl.send(T_PRIVACY, &[state]);
+        }
         T_CLIPBOARD => {
             if r.u8() == Some(0) {
                 if let (Ok(text), Some(cb)) = (String::from_utf8(r.rest().to_vec()), s.clipboard.lock().unwrap().clone()) {

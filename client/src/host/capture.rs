@@ -130,6 +130,7 @@ impl Capture {
                 lost_logged: false,
                 setup: String::new(),
             };
+            super::desktop::follow();
             c.duplicate().context("Desktop Duplication")?;
             c.setup = format!(
                 "device {} {} ms, duplication {} ms",
@@ -168,6 +169,8 @@ impl Capture {
                     std::thread::sleep(Duration::from_millis(timeout_ms.min(20) as u64));
                     return Ok(None);
                 }
+                // The system host: the lock screen / UAC prompt is on another desktop.
+                super::desktop::follow();
                 if let Err(e) = self.duplicate() {
                     if !self.lost_logged {
                         super::log(format!("capture unavailable, retrying: {e}"));

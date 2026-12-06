@@ -46,8 +46,12 @@ pub struct Platform {
 pub struct Permission {
     pub name: &'static str,
     pub granted: bool,
-    /// What doesn't work without it.
+    /// Shown while not granted: what doesn't work without it.
     pub hint: &'static str,
+    /// The button that fixes it ("打开系统设置").
+    pub action: &'static str,
+    /// Shown once granted ("已允许").
+    pub done: &'static str,
 }
 
 /// The platform's host ("允许被控").
@@ -65,7 +69,7 @@ pub trait HostBackend: Send + Sync {
     fn permissions(&self) -> Vec<Permission> {
         Vec::new()
     }
-    /// Opens the system settings page for `permissions()[index]`.
+    /// Opens the system settings page for `permissions()[index]` (or does what its action says).
     fn open_permission_settings(&self, _index: usize) {}
 }
 

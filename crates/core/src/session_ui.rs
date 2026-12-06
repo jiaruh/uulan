@@ -46,6 +46,12 @@ pub enum Cmd {
     Refresh,
     Minimize,
     Disconnect,
+    /// Privacy screen on the host (not remembered: off at every connect).
+    Privacy,
+    /// Pick files / folders and send them to the host.
+    SendFiles,
+    /// Have the host send the files copied on it.
+    PullFiles,
 }
 
 const ID_DISPLAY: u32 = 1000;
@@ -73,6 +79,9 @@ impl Cmd {
             Cmd::Vsync => 1506,
             Cmd::Stats => 1507,
             Cmd::Toolbar => 1508,
+            Cmd::Privacy => 1509,
+            Cmd::SendFiles => 1510,
+            Cmd::PullFiles => 1511,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -97,6 +106,9 @@ impl Cmd {
             1506 => Cmd::Vsync,
             1507 => Cmd::Stats,
             1508 => Cmd::Toolbar,
+            1509 => Cmd::Privacy,
+            1510 => Cmd::SendFiles,
+            1511 => Cmd::PullFiles,
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -255,6 +267,8 @@ pub struct State<'a> {
     pub hevc_available: bool,
     pub fullscreen: bool,
     pub game: bool,
+    /// The host confirmed its privacy screen is on.
+    pub privacy: bool,
 }
 
 impl State<'_> {
@@ -277,6 +291,52 @@ impl State<'_> {
 
 // ---- menus ----
 
+/// The icon in front of a menu entry: each viewer maps it to its own (Windows: a Segoe Fluent /
+/// MDL2 glyph, Mac: an SF Symbol). Only the full menu's top level has icons.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Display,
+    Resolution,
+    Fps,
+    Quality,
+    Codec,
+    Audio,
+    Clipboard,
+    Privacy,
+    Game,
+    Files,
+    Keys,
+    More,
+    Fullscreen,
+    ExitFullscreen,
+    Minimize,
+    Disconnect,
+}
+
+impl Icon {
+    /// The name in `ui_json` (the Mac viewer maps it to an SF Symbol).
+    pub fn name(self) -> &'static str {
+        match self {
+            Icon::Display => "display",
+            Icon::Resolution => "resolution",
+            Icon::Fps => "fps",
+            Icon::Quality => "quality",
+            Icon::Codec => "codec",
+            Icon::Audio => "audio",
+            Icon::Clipboard => "clipboard",
+            Icon::Privacy => "privacy",
+            Icon::Game => "game",
+            Icon::Files => "files",
+            Icon::Keys => "keys",
+            Icon::More => "more",
+            Icon::Fullscreen => "fullscreen",
+            Icon::ExitFullscreen => "exit_fullscreen",
+            Icon::Minimize => "minimize",
+            Icon::Disconnect => "disconnect",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Entry {
     Item {
@@ -287,9 +347,11 @@ pub enum Entry {
         enabled: bool,
         /// Right-hand text: a hotkey or a combo's keys.
         keys: Option<String>,
+        icon: Option<Icon>,
     },
     Sub {
         label: String,
+        icon: Option<Icon>,
         items: Vec<Entry>,
     },
     Separator,
@@ -297,29 +359,41 @@ pub enum Entry {
 
 impl Entry {
     fn cmd(label: impl Into<String>, cmd: Cmd, checked: bool) -> Entry {
-        Entry::Item { label: label.into(), cmd: Some(cmd), checked, enabled: true, keys: None }
+        Entry::Item { label: label.into(), cmd: Some(cmd), checked, enabled: true, keys: None, icon: None }
     }
 
     fn info(label: impl Into<String>) -> Entry {
-        Entry::Item { label: label.into(), cmd: None, checked: false, enabled: false, keys: None }
+        Entry::Item { label: label.into(), cmd: None, checked: false, enabled: false, keys: None, icon: None }
+    }
+
+    fn sub(label: impl Into<String>, icon: Icon, items: Vec<Entry>) -> Entry {
+        Entry::Sub { label: label.into(), icon: Some(icon), items }
     }
 
     fn with_hotkey(self, viewer: Viewer) -> Entry {
         match self {
-            Entry::Item { label, cmd: Some(c), checked, enabled, .. } => Entry::Item {
+            Entry::Item { cmd: Some(c), label, checked, enabled, icon, .. } => Entry::Item {
                 label,
                 cmd: Some(c),
                 checked,
                 enabled,
                 keys: c.hotkey().map(|k| hotkey_text(viewer, k)),
+                icon,
             },
+            e => e,
+        }
+    }
+
+    fn with_icon(self, i: Icon) -> Entry {
+        match self {
+            Entry::Item { label, cmd, checked, enabled, keys, .. } => Entry::Item { label, cmd, checked, enabled, keys, icon: Some(i) },
             e => e,
         }
     }
 
     fn disabled(self) -> Entry {
         match self {
-            Entry::Item { label, cmd, checked, keys, .. } => Entry::Item { label, cmd, checked, enabled: false, keys },
+            Entry::Item { label, cmd, checked, keys, icon, .. } => Entry::Item { label, cmd, checked, enabled: false, keys, icon },
             e => e,
         }
     }
@@ -327,7 +401,7 @@ impl Entry {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MenuKind {
-    /// 更多 / edge tab / hotkey O.
+    /// 更多 / the fullscreen floating button / hotkey O.
     Full,
     /// 画质 button.
     Quality,
@@ -348,16 +422,16 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
                     Entry::cmd(label, Cmd::Display(k), d.id == i.display_id)
                 })
                 .collect();
-            out.push(Entry::Sub { label: "显示器".into(), items });
+            out.push(Entry::sub("显示器", Icon::Display, items));
         }
     }
     let items = Resolution::ALL
         .iter()
         .map(|r| Entry::cmd(r.label(), Cmd::Resolution(*r), !st.resolution_overridden && s.resolution == *r))
         .collect();
-    out.push(Entry::Sub { label: "分辨率".into(), items });
+    out.push(Entry::sub("分辨率", Icon::Resolution, items));
     let items = FPS_CHOICES.iter().map(|f| Entry::cmd(format!("{f} fps"), Cmd::Fps(*f), s.fps == *f)).collect();
-    out.push(Entry::Sub { label: "帧率".into(), items });
+    out.push(Entry::sub("帧率", Icon::Fps, items));
     let items = Quality::ALL
         .iter()
         .map(|q| {
@@ -369,7 +443,7 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
             Entry::cmd(label, Cmd::Quality(*q), s.quality == *q)
         })
         .collect();
-    out.push(Entry::Sub { label: "画质".into(), items });
+    out.push(Entry::sub("画质", Icon::Quality, items));
     let items = CodecPref::ALL
         .iter()
         .map(|c| {
@@ -385,14 +459,14 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
             }
         })
         .collect();
-    out.push(Entry::Sub { label: "编码".into(), items });
+    out.push(Entry::sub("编码", Icon::Codec, items));
 }
 
 fn combo_items(st: &State, out: &mut Vec<Entry>) {
     let mac_host = st.host_os() == OS_MAC;
     for (k, c) in combos(st.host_os()).iter().enumerate() {
         let keys = if mac_host && st.viewer == Viewer::Windows { mac_keys_for_windows(c.keys) } else { c.keys.to_string() };
-        out.push(Entry::Item { label: c.label.into(), cmd: Some(Cmd::Combo(k)), checked: false, enabled: true, keys: Some(keys) });
+        out.push(Entry::Item { label: c.label.into(), cmd: Some(Cmd::Combo(k)), checked: false, enabled: true, keys: Some(keys), icon: None });
     }
 }
 
@@ -418,9 +492,24 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             }
         }
         MenuKind::Full => {
+            // Short names, hotkey text only for 全屏 (the rest are in 更多 or in the spec), so the
+            // menu stays narrow; the connection details are in 更多.
+            stream_items(st, &mut out);
+            out.push(Entry::Separator);
+            out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
+            out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
+            out.push(Entry::cmd("隐私屏", Cmd::Privacy, st.privacy).with_icon(Icon::Privacy));
+            out.push(Entry::cmd("游戏模式", Cmd::Game, st.game).with_icon(Icon::Game));
+            out.push(Entry::Separator);
+            let files = vec![Entry::cmd("发送文件…", Cmd::SendFiles, false), Entry::cmd("接收对方复制的文件", Cmd::PullFiles, false)];
+            out.push(Entry::sub("文件", Icon::Files, files));
+            let mut combos = Vec::new();
+            combo_items(st, &mut combos);
+            out.push(Entry::sub("组合键", Icon::Keys, combos));
+            let mut more = Vec::new();
             if let Some(i) = st.stream {
-                out.push(Entry::info(format!(
-                    "{}   {}×{} @{}  {}  {:.0} Mbit/s",
+                more.push(Entry::info(format!(
+                    "{}  {}×{} @{}  {}  {:.0} Mbit/s",
                     i.host_name,
                     i.width,
                     i.height,
@@ -429,33 +518,28 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
                     i.kbps as f64 / 1000.0
                 )));
                 if let Some(d) = &i.decoder {
-                    out.push(Entry::info(format!("解码：{d}")));
+                    more.push(Entry::info(format!("解码：{d}")));
                 }
-                out.push(Entry::Separator);
+                more.push(Entry::Separator);
             }
-            stream_items(st, &mut out);
-            out.push(Entry::Separator);
-            out.push(Entry::cmd("全屏", Cmd::Fullscreen, st.fullscreen).with_hotkey(v));
-            out.push(Entry::cmd("游戏模式（锁定鼠标）", Cmd::Game, st.game).with_hotkey(v));
-            out.push(Entry::cmd("声音", Cmd::Audio, s.audio));
-            out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard));
-            out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
+            more.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
+            more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
+            more.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if st.swap_applies() {
-                out.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
+                more.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
             }
             if v == Viewer::Windows {
-                out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
+                more.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
             }
-            out.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
-            out.push(Entry::cmd("全屏时显示贴边工具条", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
+            more.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
+            out.push(Entry::sub("更多", Icon::More, more));
             out.push(Entry::Separator);
-            let mut combos = Vec::new();
-            combo_items(st, &mut combos);
-            out.push(Entry::Sub { label: "发送组合键".into(), items: combos });
-            out.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
-            out.push(Entry::Separator);
-            out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_hotkey(v));
-            out.push(Entry::cmd("断开连接", Cmd::Disconnect, false).with_hotkey(v));
+            // Last, like other remote desktops: leave fullscreen, put away, end.
+            let (fs, fs_icon) =
+                if st.fullscreen { ("退出全屏", Icon::ExitFullscreen) } else { ("全屏", Icon::Fullscreen) };
+            out.push(Entry::cmd(fs, Cmd::Fullscreen, false).with_hotkey(v).with_icon(fs_icon));
+            out.push(Entry::cmd("最小化", Cmd::Minimize, false).with_icon(Icon::Minimize));
+            out.push(Entry::cmd("断开连接", Cmd::Disconnect, false).with_icon(Icon::Disconnect));
         }
     }
     out
@@ -473,10 +557,6 @@ pub enum Tool {
     Audio,
     Stats,
     Fullscreen,
-    /// Fullscreen panel only.
-    Minimize,
-    /// Fullscreen panel only.
-    Disconnect,
     /// Opens the full menu.
     More,
 }
@@ -489,8 +569,6 @@ impl Tool {
             Tool::Audio => Some(Cmd::Audio),
             Tool::Stats => Some(Cmd::Stats),
             Tool::Fullscreen => Some(Cmd::Fullscreen),
-            Tool::Minimize => Some(Cmd::Minimize),
-            Tool::Disconnect => Some(Cmd::Disconnect),
             Tool::Quality | Tool::Keys | Tool::More => None,
         }
     }
@@ -512,8 +590,6 @@ impl Tool {
             Tool::Audio => "audio",
             Tool::Stats => "stats",
             Tool::Fullscreen => "fullscreen",
-            Tool::Minimize => "minimize",
-            Tool::Disconnect => "disconnect",
             Tool::More => "more",
         }
     }
@@ -527,24 +603,20 @@ pub struct ToolItem {
     pub active: bool,
 }
 
-/// Title-bar toolbar (`panel` false) or the fullscreen edge panel (true), left to right.
-pub fn toolbar(st: &State, panel: bool) -> Vec<ToolItem> {
+/// The title bar's toolbar (window mode), left to right. Fullscreen has only the floating button,
+/// which opens the full menu.
+pub fn toolbar(st: &State) -> Vec<ToolItem> {
     let s = st.settings;
     let t = |tool, label, active| ToolItem { tool, label, active };
-    let mut v = vec![
+    vec![
         t(Tool::Quality, "画质", false),
         t(Tool::Keys, "按键", false),
         t(Tool::Game, "游戏", st.game),
         t(Tool::Audio, "声音", s.audio),
         t(Tool::Stats, "统计", s.show_stats),
         t(Tool::Fullscreen, if st.fullscreen { "退出全屏" } else { "全屏" }, st.fullscreen),
-    ];
-    if panel {
-        v.push(t(Tool::Minimize, "最小化", false));
-        v.push(t(Tool::Disconnect, "断开", false));
-    }
-    v.push(t(Tool::More, "更多", false));
-    v
+        t(Tool::More, "更多", false),
+    ]
 }
 
 // ---- display tabs ----
@@ -649,11 +721,13 @@ pub fn entries_json(entries: &[Entry]) -> Value {
         entries
             .iter()
             .map(|e| match e {
-                Entry::Item { label, cmd, checked, enabled, keys } => json!({
+                Entry::Item { label, cmd, checked, enabled, keys, icon } => json!({
                     "label": label, "id": cmd.map(|c| c.id()), "checked": checked, "enabled": enabled,
-                    "keys": keys, "hotkey": cmd.and_then(|c| c.hotkey()).map(|k| k.to_ascii_lowercase().to_string()),
+                    // The Mac draws a hotkey from its key equivalent: only where the menu shows one.
+                    "keys": keys, "hotkey": keys.as_ref().and(*cmd).and_then(|c| c.hotkey()).map(|k| k.to_ascii_lowercase().to_string()),
+                    "icon": icon.map(Icon::name),
                 }),
-                Entry::Sub { label, items } => json!({ "label": label, "items": entries_json(items) }),
+                Entry::Sub { label, icon, items } => json!({ "label": label, "icon": icon.map(Icon::name), "items": entries_json(items) }),
                 Entry::Separator => json!({ "separator": true }),
             })
             .collect(),
@@ -662,14 +736,12 @@ pub fn entries_json(entries: &[Entry]) -> Value {
 
 /// Everything the Mac viewer draws: menus, toolbar, combos (with scancodes), local settings.
 pub fn ui_json(st: &State) -> Value {
-    let tools = |panel| {
-        Value::Array(
-            toolbar(st, panel)
-                .iter()
-                .map(|t| json!({ "tool": t.tool.name(), "label": t.label, "active": t.active, "id": t.tool.cmd().map(|c| c.id()) }))
-                .collect(),
-        )
-    };
+    let tools = Value::Array(
+        toolbar(st)
+            .iter()
+            .map(|t| json!({ "tool": t.tool.name(), "label": t.label, "active": t.active, "id": t.tool.cmd().map(|c| c.id()) }))
+            .collect(),
+    );
     let s = st.settings;
     json!({
         "menus": {
@@ -677,8 +749,7 @@ pub fn ui_json(st: &State) -> Value {
             "quality": entries_json(&menu(MenuKind::Quality, st)),
             "keys": entries_json(&menu(MenuKind::Keys, st)),
         },
-        "toolbar": tools(false),
-        "panel": tools(true),
+        "toolbar": tools,
         "displays": display_tabs(st)
             .iter()
             .map(|t| json!({ "label": t.label, "short": t.short, "tip": t.tip, "id": t.cmd.id(), "current": t.current }))
@@ -713,7 +784,7 @@ mod tests {
     }
 
     fn state<'a>(viewer: Viewer, s: &'a Settings, st: Option<&'a Stream>) -> State<'a> {
-        State { viewer, settings: s, stream: st, resolution_overridden: false, hevc_available: true, fullscreen: false, game: false }
+        State { viewer, settings: s, stream: st, resolution_overridden: false, hevc_available: true, fullscreen: false, game: false, privacy: false }
     }
 
     fn ids(es: &[Entry], out: &mut Vec<u32>) {
@@ -740,7 +811,7 @@ mod tests {
             assert_eq!(Cmd::from_id(id).map(Cmd::id), Some(id), "id {id}");
         }
         assert_eq!(Cmd::from_id(999), None);
-        assert_eq!(Cmd::from_id(1509), None);
+        assert_eq!(Cmd::from_id(1599), None);
     }
 
     #[test]
@@ -765,22 +836,56 @@ mod tests {
         let s = Settings::default();
         let st = stream(OS_WINDOWS, 1);
         let m = menu(MenuKind::Full, &state(Viewer::Mac, &s, Some(&st)));
-        let labels: Vec<_> = m
+        fn labels<'a>(m: &'a [Entry], out: &mut Vec<&'a str>) {
+            for e in m {
+                match e {
+                    Entry::Item { label, .. } => out.push(label),
+                    Entry::Sub { label, items, .. } => {
+                        out.push(label);
+                        labels(items, out);
+                    }
+                    Entry::Separator => {}
+                }
+            }
+        }
+        let mut all = Vec::new();
+        labels(&m, &mut all);
+        // One display: no 显示器 submenu; no 垂直同步 on the Mac.
+        assert!(!all.contains(&"显示器"));
+        assert!(!all.contains(&"垂直同步"));
+        assert!(all.contains(&"⌘ 与 Control 互换"));
+        let fs = m.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Fullscreen), .. })).unwrap();
+        assert!(matches!(fs, Entry::Item { keys: Some(k), label, .. } if k == "⌃⌥⇧F" && label == "全屏"));
+        let two = stream(OS_MAC, 2);
+        let mut fst = state(Viewer::Windows, &s, Some(&two));
+        fst.fullscreen = true;
+        let w = menu(MenuKind::Full, &fst);
+        assert!(matches!(&w[0], Entry::Sub { label, items, icon: Some(Icon::Display) } if label == "显示器" && items.len() == 2));
+        // It ends with 退出全屏, 最小化, 断开连接.
+        let tail: Vec<_> = w[w.len() - 3..]
             .iter()
-            .filter_map(|e| match e {
-                Entry::Item { label, .. } | Entry::Sub { label, .. } => Some(label.as_str()),
-                _ => None,
+            .map(|e| match e {
+                Entry::Item { label, .. } => label.as_str(),
+                _ => "",
             })
             .collect();
-        // One display: no 显示器 submenu; no 垂直同步 on the Mac.
-        assert!(!labels.contains(&"显示器"));
-        assert!(!labels.contains(&"垂直同步"));
-        assert!(labels.contains(&"⌘ 与 Control 互换"));
-        let fs = m.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Fullscreen), .. })).unwrap();
-        assert!(matches!(fs, Entry::Item { keys: Some(k), .. } if k == "⌃⌥⇧F"));
-        let w = menu(MenuKind::Full, &state(Viewer::Windows, &s, Some(&stream(OS_MAC, 2))));
-        assert!(matches!(&w[2], Entry::Sub { label, items } if label == "显示器" && items.len() == 2));
-        assert!(w.iter().any(|e| matches!(e, Entry::Item { keys: Some(k), cmd: Some(Cmd::Disconnect), .. } if k == "Ctrl+Alt+Shift+Q")));
+        assert_eq!(tail, ["退出全屏", "最小化", "断开连接"]);
+        // Hotkey text only on 全屏 at the top level, and an icon on every top-level entry.
+        let top_keys: Vec<_> = w.iter().filter_map(|e| match e {
+            Entry::Item { keys: Some(k), label, .. } => Some((label.as_str(), k.as_str())),
+            _ => None,
+        }).collect();
+        assert_eq!(top_keys, [("退出全屏", "Ctrl+Alt+Shift+F")]);
+        assert!(w.iter().all(|e| match e {
+            Entry::Item { icon, .. } | Entry::Sub { icon, .. } => icon.is_some(),
+            Entry::Separator => true,
+        }));
+        // The connection details are the first lines of 更多.
+        let more = w.iter().find_map(|e| match e {
+            Entry::Sub { label, items, .. } if label == "更多" => Some(items),
+            _ => None,
+        }).unwrap();
+        assert!(matches!(&more[0], Entry::Item { cmd: None, label, .. } if label.starts_with("pc  2560×1440 @120")));
     }
 
     #[test]
@@ -800,13 +905,13 @@ mod tests {
     fn toolbar_matches_spec() {
         let s = Settings::default();
         let mut st = state(Viewer::Mac, &s, None);
-        let names: Vec<_> = toolbar(&st, false).iter().map(|t| t.label).collect();
+        let names: Vec<_> = toolbar(&st).iter().map(|t| t.label).collect();
         assert_eq!(names, ["画质", "按键", "游戏", "声音", "统计", "全屏", "更多"]);
         st.fullscreen = true;
-        let names: Vec<_> = toolbar(&st, true).iter().map(|t| t.label).collect();
-        assert_eq!(names, ["画质", "按键", "游戏", "声音", "统计", "退出全屏", "最小化", "断开", "更多"]);
+        let names: Vec<_> = toolbar(&st).iter().map(|t| t.label).collect();
+        assert_eq!(names[5], "退出全屏");
         let j = ui_json(&st);
-        assert_eq!(j["panel"].as_array().unwrap().len(), 9);
+        assert!(j.get("panel").is_none());
         assert_eq!(j["combos"].as_array().unwrap().len(), MAC_COMBOS.len());
         assert!(j["displays"].as_array().unwrap().is_empty());
     }

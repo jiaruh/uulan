@@ -33,6 +33,18 @@ enum P {
     static let viewport: UInt8 = 0x0E
     /// Host -> client: u16 w, u16 h, u32 first frame id encoded at that size (starts with a keyframe).
     static let streamSize: UInt8 = 0x0F
+    /// Client -> host: u8 1 = privacy screen on, 0 = off. Host -> client: u8 privacyOff / On /
+    /// Unsupported after every change.
+    static let privacy: UInt8 = 0x20
+    static let privacyOff: UInt8 = 0
+    static let privacyOn: UInt8 = 1
+    static let privacyUnsupported: UInt8 = 2
+    /// Client -> host: send the files on your clipboard over the file connection.
+    static let filePull: UInt8 = 0x21
+    /// First message of a file connection (u32 session token) instead of `hello`. The rest of
+    /// that connection is handled in Rust (crates/core/src/files.rs). Reply: u8 0 ok,
+    /// 1 no such session, 2 file transfer not available in this host.
+    static let fileHello: UInt8 = 0x40
     static let hiddenFps = 10
     static let reasonInit: UInt8 = 0
     static let reasonEncode: UInt8 = 1

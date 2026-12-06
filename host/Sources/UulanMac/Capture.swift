@@ -36,6 +36,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     /// The display being captured, to start again on after the stream stops (a display that
     /// sleeps or is switched off drops out of ScreenCaptureKit).
     private var displayID: CGDirectDisplayID = 0
+    /// Windows left out of the picture (the privacy screen); kept for restarts. Under `lock`.
+    private var excludedIDs: [CGWindowID] = []
 
     /// Capture started again after the stream had stopped (the encoder should send a keyframe).
     var onResumed: (() -> Void)?
@@ -56,6 +58,65 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
 
     private static func needsFractionalPacing(targetFps: Int, displayHz: Int) -> Bool {
         displayHz > 0 && targetFps > (displayHz / 2) && targetFps < displayHz
+    }
+
+    static func shareableContent() throws -> SCShareableContent {
+        let sem = DispatchSemaphore(value: 0)
+        var result: SCShareableContent?
+        var failure: Error?
+        SCShareableContent.getExcludingDesktopWindows(false, onScreenWindowsOnly: true) { content, error in
+            result = content
+            failure = error
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + 10) == .timedOut {
+            throw HostError.capture("SCShareableContent timed out")
+        }
+        guard let result else {
+            throw HostError.capture("SCShareableContent failed: \(failure?.localizedDescription ?? "?")")
+        }
+        return result
+    }
+
+    /// `display` minus the excluded windows (those that ScreenCaptureKit lists yet: a window that
+    /// was just ordered in can take a moment). Returns the filter and how many were found.
+    private func makeFilter(display: SCDisplay, content: SCShareableContent?) -> (SCContentFilter, Int) {
+        lock.lock()
+        let ids = excludedIDs
+        lock.unlock()
+        guard !ids.isEmpty, let content else { return (SCContentFilter(display: display, excludingWindows: []), 0) }
+        let wins = content.windows.filter { ids.contains($0.windowID) }
+        return (SCContentFilter(display: display, excludingWindows: wins), wins.count)
+    }
+
+    /// Leaves the windows `ids` out of the capture from now on (empty: none). `done` (on the
+    /// config queue) gets true once the running stream has the new filter with all of them out.
+    func setExcludedWindows(_ ids: [CGWindowID], done: @escaping (Bool) -> Void) {
+        lock.lock()
+        excludedIDs = ids
+        let id = displayID
+        lock.unlock()
+        func attempt(_ n: Int) {
+            lock.lock()
+            let s = stream
+            lock.unlock()
+            // No stream right now (display asleep): restart() applies the filter.
+            guard let s else { done(true); return }
+            guard let content = try? Self.shareableContent(),
+                  let display = content.displays.first(where: { $0.displayID == id }) else {
+                done(false); return
+            }
+            let (filter, found) = makeFilter(display: display, content: content)
+            if found < ids.count && n < 20 {
+                configQueue.asyncAfter(deadline: .now() + 0.1) { attempt(n + 1) }
+                return
+            }
+            s.updateContentFilter(filter) { err in
+                if let err { log("capture: filter update failed: \(err.localizedDescription)") }
+                done(err == nil && found == ids.count)
+            }
+        }
+        configQueue.async { attempt(1) }
     }
 
     static func shareableDisplays() throws -> [SCDisplay] {
@@ -81,7 +142,11 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let clampedFps = max(10, fps)
         let useFractional = Self.needsFractionalPacing(targetFps: clampedFps, displayHz: hz)
 
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        lock.lock()
+        let excluding = !excludedIDs.isEmpty
+        lock.unlock()
+        let content: SCShareableContent? = excluding ? (try? Self.shareableContent()) : nil
+        let (filter, _) = makeFilter(display: display, content: content)
         let cfg = SCStreamConfiguration()
         cfg.width = width
         cfg.height = height
@@ -434,8 +499,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                 self?.restart(epoch: epoch, since: since, attempt: attempt + 1)
             }
         }
-        guard let displays = try? Self.shareableDisplays(),
-              let display = displays.first(where: { $0.displayID == id }) else {
+        guard let content = try? Self.shareableContent(),
+              let display = content.displays.first(where: { $0.displayID == id }) else {
             if attempt == 1 || attempt % 60 == 0 { log("capture: waiting for display \(id) to come back") }
             again()
             return
@@ -443,7 +508,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         let hz = displayRefreshRate(id)
         let fractional = Self.needsFractionalPacing(targetFps: fps, displayHz: hz)
         cfg.minimumFrameInterval = fractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(fps))
-        let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: cfg, delegate: self)
+        let s = SCStream(filter: makeFilter(display: display, content: content).0, configuration: cfg, delegate: self)
         do {
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             if cfg.capturesAudio { try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue) }

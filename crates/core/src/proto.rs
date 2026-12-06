@@ -25,6 +25,14 @@ pub const T_VISIBILITY: u8 = 0x0D;
 pub const T_VIEWPORT: u8 = 0x0E;
 /// Host -> client: u16 w, u16 h, u32 first frame id at that size.
 pub const T_STREAM_SIZE: u8 = 0x0F;
+/// Client -> host: u8 1 = privacy screen on, 0 = off. Host -> client: u8 PRIVACY_* after each
+/// change (and when the host turns it off itself).
+pub const T_PRIVACY: u8 = 0x20;
+pub const PRIVACY_OFF: u8 = 0;
+pub const PRIVACY_ON: u8 = 1;
+pub const PRIVACY_UNSUPPORTED: u8 = 2;
+/// Client -> host: please send the files on your clipboard over the file connection.
+pub const T_FILE_PULL: u8 = 0x21;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 
@@ -42,6 +50,26 @@ pub const STREAM_TARGETS_SCHEMA: u8 = 1;
 pub const TELEM_F_CLOCK_VALID: u8 = 1 << 0;
 pub const TELEM_F_VSYNC: u8 = 1 << 1;
 pub const TELEM_F_TEARING: u8 = 1 << 2;
+
+// File connection: a second TCP connection to the control port whose first message is
+// FILE_HELLO (u32 session token) instead of T_HELLO. Same framing; both directions carry
+// batches independently. See PROTOCOL.md.
+pub const FILE_HELLO: u8 = 0x40;
+/// u32 batch id, u32 file count, u64 total bytes, str8 label (the first item's name).
+pub const FILE_BATCH: u8 = 0x41;
+/// u8 kind (0 file, 1 directory), u64 size, u16 len + UTF-8 relative path ('/'-separated).
+pub const FILE_BEGIN: u8 = 0x42;
+/// Raw bytes of the open file, at most FILE_CHUNK.
+pub const FILE_DATA: u8 = 0x43;
+/// The open file is complete.
+pub const FILE_END: u8 = 0x44;
+/// u32 batch id, u8 status (0 complete, 1 cancelled / failed).
+pub const FILE_BATCH_END: u8 = 0x45;
+/// Receiver -> sender: u32 batch id, stop sending it.
+pub const FILE_CANCEL: u8 = 0x46;
+/// UTF-8 text to show the person on the other side (e.g. "nothing copied").
+pub const FILE_NOTICE: u8 = 0x47;
+pub const FILE_CHUNK: usize = 256 * 1024;
 
 // UDP
 pub const U_VIDEO: u8 = 0x10;

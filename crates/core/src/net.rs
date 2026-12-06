@@ -42,6 +42,8 @@ pub struct Params {
 
 #[derive(Clone, Debug)]
 pub struct SessionInfo {
+    /// The host's control address (the file connection goes here too).
+    pub addr: SocketAddr,
     pub token: u32,
     pub udp_port: u16,
     pub width: u32,
@@ -98,6 +100,8 @@ pub enum Event {
     },
     /// The host is about to close the session on purpose (BYE_* reason).
     Bye(u8),
+    /// Privacy screen state on the host (PRIVACY_*).
+    Privacy(u8),
     Disconnected(String),
 }
 
@@ -673,6 +677,16 @@ impl InputSender {
     }
 
     /// Tells the host whether the window is visible, so a minimized session costs almost nothing.
+    /// Privacy screen on the host: its own displays go black, the stream doesn't.
+    pub fn privacy(&self, on: bool) {
+        self.tcp_send(T_PRIVACY, &[on as u8]);
+    }
+
+    /// Ask the host to send the files on its clipboard (over the file connection).
+    pub fn file_pull(&self) {
+        self.tcp_send(T_FILE_PULL, &[]);
+    }
+
     pub fn set_visible(&self, visible: bool) {
         self.tcp_send(T_VISIBILITY, &[visible as u8]);
     }
@@ -762,11 +776,12 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         0 => {}
         1 => bail!("密码错误 (wrong password)"),
         2 => bail!("版本不匹配：请把被控端和控制端更新到同一版本 (protocol mismatch)"),
-        _ => bail!("被控端无法开始采集/编码，请检查 Mac 的屏幕录制权限 (host failed to start capture)"),
+        _ => bail!("被控端无法开始采集/编码：检查它的屏幕录制权限，或显示器是否可用 (host failed to start capture)"),
     }
     let parse = || -> Option<SessionInfo> {
         let mut r = Reader::new(&body[1..]);
         Some(SessionInfo {
+            addr,
             token: r.u32()?,
             udp_port: r.u16()?,
             width: r.u16()? as u32,
@@ -974,6 +989,7 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             }
             Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned()))
         }
+        T_PRIVACY => Some(Event::Privacy(r.u8()?)),
         _ => None,
     }
 }

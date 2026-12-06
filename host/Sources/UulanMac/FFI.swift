@@ -91,8 +91,10 @@ public func ls_open_permission_settings(_ kind: Int32) { onMain { HostPermission
 private var macHost: MacHost?
 
 /// Starts the host (main thread). Returns NULL on success, else the error (free with ls_free).
-/// Events: {"event":"host_status","peer":"…"|null}. Calling it again only replaces the password
-/// and callback and turns it on.
+/// Events: {"event":"host_status","peer":"…"|null}; for file transfer (handled in Rust):
+/// {"event":"file_conn","fd":N,"token":T} (the callback owns fd and answers FILE_HELLO),
+/// {"event":"file_pull","token":T,"paths":[…]}, {"event":"session_end","token":T}.
+/// Calling it again only replaces the password and callback and turns it on.
 @_cdecl("ls_host_start")
 public func ls_host_start(_ port: UInt16, _ password: UnsafePointer<CChar>, _ cb: LSEventCallback,
                           _ ctx: UnsafeMutableRawPointer?) -> UnsafeMutablePointer<CChar>? {
@@ -118,6 +120,15 @@ public func ls_host_start(_ port: UInt16, _ password: UnsafePointer<CChar>, _ cb
             peer = "\(s.peer) · \(s.width)×\(s.height) @ \(s.fps) fps · \(s.displayName)"
         }
         emit(cb, ctx, ["event": "host_status", "peer": peer])
+    }
+    host.server.onFileConnection = { fd, token in
+        emit(cb, ctx, ["event": "file_conn", "fd": Int(fd), "token": Int(token)])
+    }
+    host.server.onFilePull = { token, paths in
+        emit(cb, ctx, ["event": "file_pull", "token": Int(token), "paths": paths])
+    }
+    host.server.onSessionEnd = { token in
+        emit(cb, ctx, ["event": "session_end", "token": Int(token)])
     }
     host.enabled = true
     return nil
@@ -209,6 +220,8 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
         "fps": i.fps,
         "kbps": i.kbps,
         "hevc": i.hevc,
+        "token": Int(i.token),
+        "peer_ip": i.peerIP,
     ]
 }
 
@@ -283,6 +296,12 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             c.onReconnectFailed = { err, restored in
                 slot.emitEvent(["event": "reconnect_failed", "error": err, "restored": restored])
+            }
+            c.onPrivacy = { state in
+                slot.emitEvent(["event": "privacy", "state": Int(state)])
+            }
+            c.onFiles = { paths in
+                slot.emitEvent(["event": "files", "paths": paths])
             }
             c.onClosed = { [weak c] reason in
                 viewerSlots[id] = nil
@@ -377,6 +396,10 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "toolbar_on": v.showToolbar = true
         case "toolbar_off": v.showToolbar = false
         case "toolbar": v.showToolbar.toggle()
+        case "privacy_on": v.session.privacy(true)
+        case "privacy_off": v.session.privacy(false)
+        case "file_pull": v.session.filePull()
+        case "pick_files": v.pickFiles()
         default: log("viewer: unknown command \(c)")
         }
     }

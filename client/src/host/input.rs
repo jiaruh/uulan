@@ -23,9 +23,14 @@ struct State {
 }
 
 fn send(inputs: &[INPUT]) {
+    // The system host: input goes to the desktop in front (lock screen, UAC prompt or Default).
+    super::desktop::follow_every(std::time::Duration::from_millis(500));
     check_foreground();
     unsafe {
-        SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+        let n = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+        if (n as usize) < inputs.len() && super::desktop::follow() {
+            SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
+        }
     }
 }
 
