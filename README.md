@@ -295,6 +295,7 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 其他用法：
 
 - `uulan --host --password PW [--port N]`：不开界面，只当被控端（Windows、Mac 都可以）。
+- `uulan --selftest [秒数]`：Mac，本机自测（见「测试和 CI」）。
 - `uulan --install-service`、`uulan --uninstall-service`：Windows，安装 / 卸载系统服务，要管理员权限。
 - `uulan-windows-x64-setup.exe /S`：静默安装或更新（管理员），沿用上次的选择（第一次装时全选）；
   静默卸载用 `"C:\Program Files\uulan\uninstall.exe" /S`。
@@ -344,6 +345,26 @@ GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](htt
 ```bash
 cargo test --workspace
 ```
+
+**Mac 本机自测**（不需要第二台电脑，先 `tools/package-mac.sh`）：
+
+```bash
+tools/selftest-mac.sh
+```
+
+在一个进程里起一个临时被控端（端口 47910，随机密码），用 Mac 控制端的连接代码经 127.0.0.1 连上去，
+像真会话一样采集、编码主显示器，用 VideoToolbox 解码，逐项检查：错误提示（密码错、端口没人听）、
+连接信息、第一帧是关键帧、解码尺寸、光标形状、请求关键帧、统计和 RTT、窗口变小后改尺寸、最小化再恢复、
+声音格式、被新连接顶替、被控端断开、控制端断开后被控端结束会话、会话对象释放，最后从被控端遥测算延迟中位数
+（采集→交给解码超过 50 ms 算失败）。退出码 0 是全部通过；可选参数是中间推流的秒数（默认 5）。
+报告打在终端，被控端日志在 `~/Library/Logs/uulan/selftest.log`，遥测在同目录的 `selftest-telemetry.jsonl`。
+它用 `dist/uulan.app` 自己的屏幕录制权限（从终端运行也一样），不影响正在运行的 uulan、它的 47800 端口和 host.log。
+显示器睡着时会被叫醒，录屏期间菜单栏会出现录屏图标。
+
+自测不发键盘鼠标、不写剪贴板、不开隐私屏（这些都会真的作用在这台 Mac 上），也不开会话窗口、不放声音、不传文件。
+这些和跨机器的网络（有线 / Wi-Fi、丢包重传）要两台电脑实测：连上后试键盘（含组合键、输入法）、鼠标和滚轮、
+游戏模式、剪贴板双向、文件互传、声音、全屏和悬浮按钮、改分辨率 / 帧率 / 画质、切显示器、断开后重连；
+Mac 控制端每 10 秒在 `~/Library/Logs/uulan/host.log` 写一行 `viewer:`（帧率、码率、延迟、RTT、NACK、丢帧），用来和以前比。
 
 `.github/workflows/build.yml` 在每次推送和 PR 时分别在 macOS 和 Windows 上跑测试、打包；
 推送 `v*` 标签（要和 `client/Cargo.toml` 里的版本一致）时把 Mac 包、Windows 安装包和免安装版发布到 Releases。

@@ -24,10 +24,13 @@ private func onMain(_ f: @escaping () -> Void) {
 @_cdecl("ls_free")
 public func ls_free(_ p: UnsafeMutablePointer<CChar>?) { free(p) }
 
+/// `selftest`: `uulan --selftest`, a second process next to the running app: it must not take
+/// over host.log or touch the app's AWDL state (SelfTest.swift has its own log).
 @_cdecl("ls_init")
-public func ls_init() {
-    redirectOutputIfDetached()
+public func ls_init(_ selftest: Bool) {
     setvbuf(stdout, nil, _IOLBF, 0)
+    guard !selftest else { return }
+    redirectOutputIfDetached()
     AwdlGuard.shared.restoreLeftover()
 }
 

@@ -20,7 +20,8 @@ use std::time::Duration;
 type EventCb = extern "C" fn(*mut c_void, *const c_char);
 
 extern "C" {
-    fn ls_init();
+    fn ls_init(selftest: bool);
+    fn ls_selftest(seconds: i32) -> i32;
     fn ls_free(p: *mut c_char);
     fn ls_computer_name() -> *mut c_char;
     fn ls_interface_kinds() -> *mut c_char;
@@ -55,8 +56,8 @@ fn cstr(s: &str) -> CString {
 }
 
 /// Once, before the UI starts.
-pub fn init() {
-    unsafe { ls_init() };
+pub fn init(selftest: bool) {
+    unsafe { ls_init(selftest) };
     uulan_core::set_log_hook(|s| eprintln!("{s}"));
     let kinds = take(unsafe { ls_interface_kinds() }).unwrap_or_default();
     uulan_core::discovery::set_interface_kinds(
@@ -66,6 +67,12 @@ pub fn init() {
             .filter_map(|(n, k)| Some((n.to_string(), k.parse().ok()?)))
             .collect(),
     );
+}
+
+/// `uulan --selftest`: this Mac's host and viewer against each other over 127.0.0.1
+/// (host/Sources/UulanMac/SelfTest.swift). The process exit code: 0 passed, 1 failed, 2 couldn't run.
+pub fn selftest(seconds: u32) -> i32 {
+    unsafe { ls_selftest(seconds.min(600) as i32) }
 }
 
 pub fn hevc_available() -> bool {

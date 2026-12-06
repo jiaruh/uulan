@@ -66,6 +66,9 @@ usage: uulan                      open the main window
        uulan --decode-test FILE.h265 [--drop N,N...]
                       decode an HEVC file with Media Foundation and with the built-in
                       D3D11VA decoder, compare the pictures and the decode times
+       uulan --selftest [SECONDS]
+                      (macOS) this Mac's host and viewer against each other over 127.0.0.1:
+                      no window, no input; exit code 0 = passed (tools/selftest-mac.sh)
 
 hotkeys in the viewer (Windows): Ctrl+Alt+Shift + F fullscreen, G game mode,
   O menu, T toolbar, S stats, M minimize, Q disconnect
@@ -210,11 +213,18 @@ fn main() {
     win::init_crash_diagnostics();
     #[cfg(windows)]
     uulan_core::set_log_hook(win::log_crumb);
-    #[cfg(target_os = "macos")]
-    mac::init();
     // Finder / LaunchServices may add a process serial number (`-psn_0_1234`) to an app bundle's
     // arguments: not ours.
     let args: Vec<String> = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_")).collect();
+    #[cfg(target_os = "macos")]
+    let selftest = args.first().is_some_and(|a| a == "--selftest");
+    #[cfg(target_os = "macos")]
+    mac::init(selftest);
+    #[cfg(target_os = "macos")]
+    if selftest {
+        let seconds = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(5);
+        std::process::exit(mac::selftest(seconds));
+    }
     #[cfg(windows)]
     if !args.is_empty() {
         win::attach_console();
