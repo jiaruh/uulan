@@ -731,6 +731,31 @@ impl Client {
     pub fn signal_video_ready(&self) {
         self.stats.video_ready.store(true, Relaxed);
     }
+
+    /// The control connection's socket (the Mac viewer asks which interface it uses).
+    #[cfg(unix)]
+    pub fn tcp_fd(&self) -> i32 {
+        use std::os::unix::io::AsRawFd;
+        self.closer.tcp.as_raw_fd()
+    }
+}
+
+/// Receive threads must not wait behind the decoder or the UI: the highest priority an app
+/// thread gets (Windows: time-critical; macOS: the user-interactive QoS class).
+pub fn raise_thread_priority() {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        extern "C" {
+            fn pthread_set_qos_class_self_np(qos: u32, relative_priority: i32) -> i32;
+        }
+        const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    }
 }
 
 pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
@@ -879,6 +904,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         let stop = stop.clone();
         let stats = stats.clone();
         std::thread::Builder::new().name("tcp-rx".into()).spawn(move || {
+            #[cfg(target_os = "macos")]
+            raise_thread_priority();
             let mut last_targets_rev: Option<u32> = None;
             let reason = loop {
                 if stop.load(Relaxed) {
@@ -1222,12 +1249,8 @@ impl UdpRx {
     }
 
     fn run(mut self) {
-        #[cfg(windows)]
-        unsafe {
-            use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
-            // Little CPU work but must never be starved by decoder/renderer threads.
-            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        }
+        // Little CPU work but must never be starved by decoder/renderer threads.
+        raise_thread_priority();
 
         // Send initial Ping immediately so clock sync converges before video starts;
         // defer U_HELLO until the consumer (renderer+decoder or headless) signals video_ready.

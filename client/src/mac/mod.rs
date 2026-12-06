@@ -1,6 +1,8 @@
 //! uulan for macOS: the shared GPUI main window on top of the Swift host and viewer
 //! (../host, linked as the static library UulanMac by build.rs; C interface in its FFI.swift).
 
+mod net_ffi;
+
 use uulan_core::config::{Config, Settings};
 use uulan_core::files::{self, Dir, EventFn, FileEvent, FileLink};
 use uulan_core::proto;

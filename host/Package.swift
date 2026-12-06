@@ -10,8 +10,11 @@ let package = Package(
         .library(name: "UulanMac", type: .static, targets: ["UulanMac"]),
     ],
     targets: [
+        // The C interface of the Rust app's functions Swift calls (client/src/mac/net_ffi.rs).
+        .target(name: "CUulan", path: "Sources/CUulan"),
         .target(
             name: "UulanMac",
+            dependencies: ["CUulan"],
             path: "Sources/UulanMac",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),

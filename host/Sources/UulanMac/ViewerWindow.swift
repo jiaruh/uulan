@@ -520,11 +520,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func wireSessionCallbacks(_ s: ViewerSession) {
         s.onFrame = { [renderer] f in renderer.push(f) }
         if s.info.audio {
-            let a = AudioPlayer()
-            if a.start() {
-                audio = a
-                s.onAudio = { [a] seq, rate, ch, pcm in a.push(seq: seq, rate: rate, channels: ch, pcm: pcm) }
-            }
+            let a = AudioPlayer(session: s)
+            if a.start() { audio = a }
         }
         if s.info.clipboard {
             let c = ClipboardSync(send: { [weak self] text in self?.session.clipboard(text) })
@@ -542,7 +539,6 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func detachCurrentSession() {
         let old = session
         old.onFrame = nil
-        old.onAudio = nil
         old.onEvent = nil
         releaseKeys()
         audio?.stop()
@@ -971,7 +967,6 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         statsTimer = nil
         viewportWork?.cancel()
         session.onFrame = nil
-        session.onAudio = nil
         session.onEvent = nil
         session.close()
         audio?.stop()
