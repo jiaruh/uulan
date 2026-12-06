@@ -736,11 +736,15 @@ impl Client {
 pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let addr = (host, port)
         .to_socket_addrs()
-        .with_context(|| format!("resolve {host}"))?
-        .find(|a| a.is_ipv4())
-        .ok_or_else(|| anyhow!("no IPv4 address for {host}"))?;
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .with_context(|| format!("connect {addr}"))?;
+        .ok()
+        .and_then(|mut a| a.find(|a| a.is_ipv4()))
+        .ok_or_else(|| anyhow!("找不到 {host}"))?;
+    // Shown to the user as is (both viewers).
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| match e.kind() {
+        std::io::ErrorKind::TimedOut => anyhow!("连接 {addr} 超时（对方没开被控端，或被防火墙拦住）"),
+        std::io::ErrorKind::ConnectionRefused => anyhow!("无法连接 {addr}：对方没有运行被控端"),
+        _ => anyhow!("无法连接 {addr}：{e}"),
+    })?;
     tcp.set_nodelay(true)?;
 
     let pw = p.password.as_bytes();
@@ -765,7 +769,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     write_msg(&mut tcp, T_HELLO, &w.0)?;
 
     tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let (ty, body) = read_msg(&mut tcp).context("waiting for HelloAck")?;
+    let (ty, body) = read_msg(&mut tcp).map_err(|_| anyhow!("等待被控端回应超时或连接被关闭"))?;
     tcp.set_read_timeout(None)?;
     if ty != T_HELLO_ACK {
         bail!("unexpected reply type {ty:#x}");
