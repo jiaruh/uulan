@@ -31,6 +31,9 @@
 | 多显示器 | 会话窗口里每块屏一个标签，点一下原地切过去 |
 | 声音 | 被控端的系统声音，48 kHz 立体声，5 ms 一包 |
 | 剪贴板 | 文本双向同步，自动转换换行符 |
+| 文件互传 | 拖进会话窗口或菜单「文件 › 发送文件…」发给对方；对方复制的文件用「文件 › 接收对方复制的文件」拿过来。支持文件夹，放进「下载」 |
+| 隐私屏 | 被控端的显示器变黑，控制端照常看到桌面、照常操作（Windows 10 2004 以上、macOS） |
+| 锁屏和 UAC | Windows 被控端装成系统服务后，锁屏、登录界面和 UAC 管理员授权弹窗也能看到、能操作 |
 | 游戏模式 | 鼠标锁在窗口里，发送原始相对位移（Raw Input） |
 | 按键 | Ctrl ↔ ⌘ 默认互换；菜单里一键发 ⌘Tab、Spotlight、⌘⌥Esc、Win+Tab、Ctrl+Shift+Esc 等组合键 |
 | 统计 | 会话中实时显示帧率、码率、分阶段延迟和丢包 |
@@ -54,7 +57,7 @@
 - `crates/ui`：主窗口（设备、本机、设置）和托盘，用 GPUI 写，两端共用。
 - `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`。
 - `host`：Mac 的被控端和控制端（Swift），编成静态库，由 `client/build.rs` 链进同一个程序。
-- `third_party/gpui-pre-windows`：改过的 GPUI Windows 后端，着色器预编译好，这样能从 Mac 交叉编译。
+- `installer`：Windows 安装包（NSIS）。
 
 协议见 [PROTOCOL.md](PROTOCOL.md)，会话窗口的界面约定见 [UI_SPEC.md](UI_SPEC.md)。
 
@@ -210,26 +213,53 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
 - `uulan-macos-arm64.zip`：Apple 芯片的 Mac，macOS 14 以上。解压后把 `uulan.app` 拖进「应用程序」。
   这个包是 ad-hoc 签名，第一次打开会被拦，到「系统设置 → 隐私与安全性」里点「仍要打开」；
   或者在终端里执行 `xattr -dr com.apple.quarantine /Applications/uulan.app`。
-- `uulan-windows-x64.exe`：Windows 10 / 11 x64，单文件，放哪儿都行。没有代码签名，SmartScreen 提示时点
-  「更多信息 → 仍要运行」。
+- `uulan-windows-x64-setup.exe`：Windows 10 / 11 x64 的安装包，推荐用这个。装到 `C:\Program Files\uulan`，
+  可以选装系统服务（锁屏和 UAC，见[系统服务](#windows-系统服务)）、开机启动和桌面快捷方式，并加一条防火墙规则「uulan」
+  （专用和域网络）。**更新**：下载新版安装包直接运行，设置和上次的选择都会保留；安装时会关掉正在运行的 uulan
+  （远程会话会断开），原来开着的装好后自动重新启动。**卸载**：「设置 → 应用」里的 uulan，系统服务一起卸载，
+  `%APPDATA%\uulan` 里的设置保留。
+- `uulan-windows-x64.exe`：同一个程序的免安装版，单文件，放哪儿都行。
+
+Windows 的两个文件都没有代码签名，SmartScreen 提示时点「更多信息 → 仍要运行」。
 
 ### 被控端
 
 1. 打开 uulan，到「本机」页打开「允许被控」，页面上会显示设备名、IP 和密码。
 2. **Mac**：在「系统设置 → 隐私与安全性」里给 uulan 打开「屏幕录制」和「辅助功能」（打开屏幕录制后要退出重开一次）。
    没有辅助功能权限就只能看、不能控。声音采集包含在屏幕录制权限里。
-3. **Windows**：要控制以管理员身份运行的窗口（任务管理器、管理员终端、安装程序），uulan 自己也要以管理员身份运行，
-   见限制第 4 条。
-4. 防火墙放行 TCP 47800、UDP 47801（媒体）、UDP 47802（设备发现）。系统弹窗询问时选允许即可。
+3. **Windows**：建议装上系统服务：安装包里默认勾着「锁屏和 UAC 支持（系统服务）」；免安装版在「本机」页点
+   「安装服务」（会弹一次 UAC）。装好后由系统服务负责被控，锁屏、登录界面、UAC 弹窗和管理员窗口都能看到、
+   能操作，没登录时也能连；见下面的[系统服务](#windows-系统服务)。
+4. 防火墙放行 TCP 47800、UDP 47801（媒体）、UDP 47802（设备发现）。系统弹窗询问时选允许即可；Windows 安装包
+   和系统服务会自己加好规则。
 
 关掉主窗口后程序留在菜单栏 / 托盘里，仍然可以被连接。被控期间 Mac 的显示器不会因为闲置熄屏，
 会话结束后恢复原来的设置。
+
+#### Windows 系统服务
+
+普通进程碰不到安全桌面（锁屏、登录界面、UAC 确认框），也不能往管理员窗口里注入输入，所以被控端锁屏后对方
+只能看到黑屏。装成系统服务就没有这些限制：
+
+- 安装：安装包里勾上「锁屏和 UAC 支持（系统服务）」（默认勾着）。免安装版用「本机」页的「安装服务」按钮，
+  或者在管理员终端里运行 `uulan.exe --install-service`：程序会复制到 `C:\Program Files\uulan\uulan.exe`。
+  两种方式都注册开机自启的服务 `uulan`，并加一条防火墙规则「uulan 被控服务」（专用和域网络）。
+- 更新：用安装包装的，运行新版安装包，服务跟着更新。免安装版更新后在「本机」页再点一次（按钮会变成
+  「更新服务」），或者再运行一次同样的命令。
+- 卸载：用安装包装的，重新运行安装包去掉这一项，或者在「设置 → 应用」里整个卸载 uulan；免安装版用
+  `uulan.exe --uninstall-service`（管理员）。
+- 服务以 SYSTEM 身份在当前控制台会话里启动被控进程，跟着输入桌面在普通桌面和安全桌面之间切换。端口、密码、
+  开关仍然在「本机」页设置，服务读取当前登录用户的 `config.json`，复制一份到 `%ProgramData%\uulan\host.json`
+  （只有 SYSTEM 和管理员能读），没人登录时用这份。
+- 服务运行时 uulan 自己不再监听端口，「本机」页显示的连接状态来自服务。
+- 日志在 `%ProgramData%\uulan\service.log` 和 `system-host.log`。
 
 ### 控制端
 
 1. 「设备」页会列出局域网里开着 uulan 的电脑，也可以直接输入 IP（非默认端口写成 `IP:端口`）。
 2. 输入对方「本机」页上的密码，选分辨率、帧率、画质、编码，点连接。
-3. 会话窗口的标题栏上有对方的名字、切屏标签和统计；全屏时顶部有一个贴边按钮，点开是工具面板。
+3. 会话窗口的标题栏上有对方的名字、切屏标签和统计；全屏时屏幕顶部有一个小悬浮按钮，点开是菜单，
+   最后几项是「退出全屏」「最小化」「断开连接」。
    在会话里改设置会原地重连（约 0.3 s），窗口不关。
 
 快捷键（Windows 上按住 `Ctrl+Alt+Shift`，Mac 上按住 `⌃⌥⇧`）：
@@ -239,7 +269,7 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
 | F | 全屏 / 窗口 |
 | G | 游戏模式（锁定鼠标，发相对位移） |
 | O | 打开菜单 |
-| T | 全屏时显示 / 隐藏贴边按钮。追求最低延迟时建议隐藏，悬浮层会让 Windows 退出独立翻转，多 1–2 帧 |
+| T | 全屏时显示 / 隐藏悬浮按钮。追求最低延迟时建议隐藏，悬浮层会让 Windows 退出独立翻转，多 1–2 帧 |
 | S | 显示 / 隐藏统计 |
 | M | 最小化，把键盘还给本机 |
 | Q | 断开 |
@@ -260,20 +290,31 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 `--discover`（列出局域网里的被控端）、`--headless --seconds N --dump FILE`。没给 `--password` 时用主窗口里记住的密码。
 完整说明见 `uulan --help`。
 
+其他用法：
+
+- `uulan --host --password PW [--port N]`：不开界面，只当被控端（Windows、Mac 都可以）。
+- `uulan --install-service`、`uulan --uninstall-service`：Windows，安装 / 卸载系统服务，要管理员权限。
+- `uulan-windows-x64-setup.exe /S`：静默安装或更新（管理员），沿用上次的选择（第一次装时全选）；
+  静默卸载用 `"C:\Program Files\uulan\uninstall.exe" /S`。
+
 ### 文件位置
 
 | | macOS | Windows |
 |---|---|---|
+| 程序 | `/Applications/uulan.app` | 安装包装在 `C:\Program Files\uulan\`；免安装版放哪儿都行 |
 | 设置 | `~/Library/Application Support/uulan/config.json` | `%APPDATA%\uulan\config.json` |
-| 日志 | `~/Library/Logs/uulan/host.log` | `%APPDATA%\uulan\host.log`、`client.log` |
+| 日志 | `~/Library/Logs/uulan/host.log` | `%APPDATA%\uulan\host.log`、`client.log`；服务在 `%ProgramData%\uulan\` |
+| 收到的文件 | `~/Downloads` | 「下载」文件夹；服务模式下没人登录时是 `C:\Users\Public\Downloads` |
 | 遥测 | `~/Library/Logs/uulan/telemetry.jsonl` | 无 |
 
 ## 编译
 
-需要 Rust stable。Mac 版还要 Xcode（Swift 5.9 以上、macOS 14 SDK，以及 Metal 编译器：新版 Xcode 要单独装，
-`xcodebuild -downloadComponent MetalToolchain`）。
+各平台在本平台上编译，需要 Rust stable。
 
 ### macOS
+
+需要 Xcode（Swift 5.9 以上、macOS 14 SDK，以及 Metal 编译器：新版 Xcode 要单独装，
+`xcodebuild -downloadComponent MetalToolchain`）。
 
 ```bash
 tools/package-mac.sh
@@ -283,25 +324,18 @@ tools/package-mac.sh
 也可以用 `UULAN_SIGN_ID` 指定。签名固定时，更新后不用重新授权屏幕录制和辅助功能；没有证书时退回 ad-hoc 签名，
 每次更新都要重新授权。
 
-### Windows（从 Mac 交叉编译）
+### Windows
 
-```bash
-rustup target add x86_64-pc-windows-gnu
+需要 Rust 的 MSVC 工具链（rustup 的默认）和 Visual Studio 生成工具里的「使用 C++ 的桌面开发」（带 Windows SDK：
+GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](https://nsis.sourceforge.io/)。
+
+```powershell
+.\tools\package-windows.ps1
 ```
 
-```bash
-cargo install cargo-zigbuild
-```
-
-另外装好 zig（0.17）。然后：
-
-```bash
-PATH=$PWD/tools/cross:$PATH cargo zigbuild --release --target x86_64-pc-windows-gnu -p uulan
-```
-
-产出 `target/x86_64-pc-windows-gnu/release/uulan.exe`。`tools/cross` 里的 `x86_64-w64-mingw32-windres` 把 windres
-的调用转给 `zig rc`；GPUI 的 Windows 着色器已经预编译在 `third_party/gpui-pre-windows` 里，升级 GPUI 时用
-`tools/cross` 里的脚本重新生成，见 [tools/cross/README.md](tools/cross/README.md)。
+产出 `dist\uulan.exe`（免安装版）和 `dist\uulan-setup.exe`（安装包，[installer/uulan.nsi](installer/uulan.nsi)）。
+只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe`。
+安装包的图标 `installer/uulan.ico` 由 `installer/make-ico.py` 从 Mac 版图标生成。
 
 ### 测试和 CI
 
@@ -309,18 +343,20 @@ PATH=$PWD/tools/cross:$PATH cargo zigbuild --release --target x86_64-pc-windows-
 cargo test --workspace
 ```
 
-`.github/workflows/build.yml` 在每次推送和 PR 时跑测试，打包 Mac 版，交叉编译 Windows 版；
-推送 `v*` 标签（要和 `client/Cargo.toml` 里的版本一致）时把两个包发布到 Releases。
+`.github/workflows/build.yml` 在每次推送和 PR 时分别在 macOS 和 Windows 上跑测试、打包；
+推送 `v*` 标签（要和 `client/Cargo.toml` 里的版本一致）时把 Mac 包、Windows 安装包和免安装版发布到 Releases。
 
 ## 限制和已知问题
 
 1. **不加密。** 密码、画面、输入、剪贴板都是明文。只在可信的局域网里用，不要做端口映射暴露到公网。
-   记住的密码明文保存在设置文件里。
+   记住的密码明文保存在设置文件里。文件互传同样不加密，而且对方连上后可以直接往你的「下载」里放文件。
+   装了系统服务时，服务按登录用户的 `config.json` 决定是否被控、用什么密码，能改这个文件的人就能远程控制
+   这台电脑（包括锁屏界面）。
 2. 同一时间只能有一个控制端。新的连上以后，旧的会收到「已被顶替」并断开。
-3. 剪贴板只同步文本，不支持传文件。
-4. **Windows 被控端碰到管理员窗口。** Windows 不允许普通权限的程序往管理员窗口里注入输入，这种窗口在前台时
-   远程键鼠全部失效。以管理员身份运行 uulan 可以解决（用「最高权限」的计划任务启动就不会弹 UAC）。
-   UAC 确认框和登录 / 锁屏界面在安全桌面上，管理员权限也控制不了，要装成系统服务才行，目前没做。
+3. 剪贴板只同步文本。传文件用会话菜单「文件」里的「发送文件…」「接收对方复制的文件」或者拖拽，复制粘贴不行。
+4. **Windows 被控端没装系统服务时** 看不到也控制不了锁屏、登录界面和 UAC 确认框（锁屏后对方是黑屏），
+   管理员窗口在前台时远程键鼠失效。装上服务就好，见[系统服务](#windows-系统服务)。
+   隐私屏盖不住安全桌面：锁屏或 UAC 弹窗出现时，被控端的人能看到这些界面。Windows 10 2004 以前没有隐私屏。
 5. **自带的 HEVC 解码器** 只覆盖 uulan 被控端发出的码流：HEVC Main 8-bit 4:2:0、Annex B、无 B 帧。
    装了「HEVC 视频扩展」时仍然优先用 Media Foundation；设 `UULAN_FORCE_D3D11VA=1` 可以强制用自带的。
 6. **Mac 走 Wi-Fi 时的周期性卡顿。** AWDL（隔空投送、AirPlay、接力用的点对点 Wi-Fi）在 5 GHz 固定用 149 信道
@@ -329,12 +365,12 @@ cargo test --workspace
    `tools/awdl-permission.sh`（要输管理员密码，只放行 `ifconfig awdl0 down/up` 两条命令，`--remove` 撤销），
    之后会话走 Wi-Fi 时 uulan 会自动关掉 AWDL，结束后再打开。
 7. Mac 版只在 Apple 芯片上测过。Windows ↔ Mac 两个方向都在用；Windows ↔ Windows、Mac ↔ Mac 协议上支持，测得少。
+   Mac 上单独编译的 Swift 被控端 `uulan-host`（`host/` 里的命令行工具）不支持文件互传，用 `uulan --host`。
 8. Releases 里的 Mac 包是 ad-hoc 签名，每次更新都要重新授权屏幕录制和辅助功能。自己用开发者证书编译可以避免。
 
 ## 许可
 
-MIT，见 [LICENSE](LICENSE)。`third_party/gpui-pre-windows` 来自 [Zed](https://github.com/zed-industries/zed) 的 GPUI，
-是 Apache-2.0，许可证在它的目录里。
+MIT，见 [LICENSE](LICENSE)。
 
 ## 社区
 
