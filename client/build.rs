@@ -1,12 +1,23 @@
 //! macOS: builds the Swift package in ../host (the Mac host and viewer) as a static library and
-//! links it, plus the Swift runtime. Nothing to do for Windows.
+//! links it, plus the Swift runtime. Windows: only the main thread's stack size.
 
 use std::path::PathBuf;
 use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "windows" {
+        // 16 MiB, whichever linker: MSVC's default is 1 MiB, and the builds tested so far (linked by
+        // zig) had 16 MiB.
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            println!("cargo:rustc-link-arg-bins=/STACK:16777216");
+        } else {
+            println!("cargo:rustc-link-arg-bins=-Wl,--stack,16777216");
+        }
+        return;
+    }
+    if os != "macos" {
         return;
     }
     let pkg = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()).join("../host");

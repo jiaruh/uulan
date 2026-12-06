@@ -46,33 +46,34 @@ jobs:
           if-no-files-found: error
 
   windows:
-    name: Windows exe (cross-built with zig)
-    runs-on: macos-15
+    name: Windows exe + setup + tests
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
       - uses: Swatinem/rust-cache@v2
         with:
           key: windows
-      - uses: mlugg/setup-zig@v2
-        with:
-          version: 0.17.1
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-zigbuild
 
-      - name: Build
+      - name: Test
+        run: cargo test --workspace --release
+
+      - name: NSIS
+        run: if (-not (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
+
+      # The exe, then the setup program around it (installer/uulan.nsi).
+      - name: Package
         run: |
-          export PATH="$PWD/tools/cross:$PATH"
-          cargo zigbuild --release --target x86_64-pc-windows-gnu -p uulan
-          cp target/x86_64-pc-windows-gnu/release/uulan.exe uulan-windows-x64.exe
+          ./tools/package-windows.ps1
+          Copy-Item dist/uulan.exe uulan-windows-x64.exe
+          Copy-Item dist/uulan-setup.exe uulan-windows-x64-setup.exe
 
       - uses: actions/upload-artifact@v4
         with:
           name: uulan-windows-x64
-          path: uulan-windows-x64.exe
+          path: |
+            uulan-windows-x64.exe
+            uulan-windows-x64-setup.exe
           if-no-files-found: error
 
   release:
@@ -103,6 +104,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd assets
-          sha256sum uulan-macos-arm64.zip uulan-windows-x64.exe > SHA256SUMS
+          files="uulan-macos-arm64.zip uulan-windows-x64-setup.exe uulan-windows-x64.exe"
+          sha256sum $files > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --generate-notes uulan-macos-arm64.zip uulan-windows-x64.exe SHA256SUMS
+            --generate-notes $files SHA256SUMS
