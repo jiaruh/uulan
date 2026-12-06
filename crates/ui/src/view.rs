@@ -715,7 +715,7 @@ impl MainView {
                 .child(
                     div()
                         .text_color(theme.muted_foreground)
-                        .child("这台电脑上的「允许被控」将在下一版加入（目前请使用 uulan-host）。"),
+                        .child("这个系统上的 uulan 还不能被控。"),
                 )
                 .into_any_element();
         }

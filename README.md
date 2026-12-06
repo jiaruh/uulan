@@ -133,7 +133,7 @@
 | 项目 | 上限 | 说明 |
 |---|---|---|
 | 分辨率 | 被控端的原生分辨率 | 不放大 |
-| 帧率 | 界面 144 fps；Mac 被控端默认最多 144（`uulan-host --max-fps`），Windows 被控端最多 240 | 实际一般卡在编码器上 |
+| 帧率 | 界面 144 fps；Mac 被控端最多 144，Windows 被控端最多 240 | 实际一般卡在编码器上 |
 | 码率 | 400 Mbit/s | 大帧发送节奏最高 900 Mbit/s |
 | 网卡 | 千兆有线最好 | Wi-Fi 看 AP 和信道，见下面的限制第 6 条 |
 
@@ -365,7 +365,6 @@ cargo test --workspace
    `tools/awdl-permission.sh`（要输管理员密码，只放行 `ifconfig awdl0 down/up` 两条命令，`--remove` 撤销），
    之后会话走 Wi-Fi 时 uulan 会自动关掉 AWDL，结束后再打开。
 7. Mac 版只在 Apple 芯片上测过。Windows ↔ Mac 两个方向都在用；Windows ↔ Windows、Mac ↔ Mac 协议上支持，测得少。
-   Mac 上单独编译的 Swift 被控端 `uulan-host`（`host/` 里的命令行工具）不支持文件互传，用 `uulan --host`。
 8. Releases 里的 Mac 包是 ad-hoc 签名，每次更新都要重新授权屏幕录制和辅助功能。自己用开发者证书编译可以避免。
 
 ## 许可

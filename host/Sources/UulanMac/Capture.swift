@@ -132,7 +132,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if let failure = failure {
             throw HostError.capture("SCShareableContent failed: \(failure.localizedDescription) " +
-                "(grant Screen Recording permission to the app that launched uulan-host)")
+                "(grant uulan Screen Recording permission)")
         }
         return result
     }
@@ -195,7 +195,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         if let e = startError {
             throw HostError.capture("startCapture failed: \(e.localizedDescription) " +
-                "(grant Screen Recording permission to the app that launched uulan-host)")
+                "(grant uulan Screen Recording permission)")
         }
         lock.lock()
         stream = s

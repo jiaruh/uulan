@@ -1,8 +1,6 @@
 import AVFoundation
-import CoreImage
 import CoreMedia
 import Foundation
-import ImageIO
 import VideoToolbox
 
 /// Annex-B access units (3- or 4-byte start codes, parameter sets in-band on keyframes)
@@ -203,52 +201,5 @@ final class VideoRenderer {
         needKey = false
         r.enqueue(sb)
         lock.lock(); shown += 1; lock.unlock()
-    }
-}
-
-/// --viewer-test: decodes with VTDecompressionSession (no window) and keeps the last picture.
-final class TestDecoder {
-    private let builder: SampleBuilder
-    private var session: VTDecompressionSession?
-    private var format: CMFormatDescription?
-    private(set) var decoded = 0
-    private(set) var errors = 0
-    private(set) var lastImage: CVPixelBuffer?
-    private(set) var lastSize = (0, 0)
-
-    init(hevc: Bool) { builder = SampleBuilder(hevc: hevc) }
-
-    func decode(_ f: VideoFrame) {
-        guard let sb = builder.build(f), let fmt = CMSampleBufferGetFormatDescription(sb) else { errors += 1; return }
-        if session == nil || format.map({ !CMFormatDescriptionEqual($0, otherFormatDescription: fmt) }) ?? true {
-            if let s = session { VTDecompressionSessionInvalidate(s) }
-            let attrs = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary
-            var s: VTDecompressionSession?
-            let st = VTDecompressionSessionCreate(allocator: nil, formatDescription: fmt, decoderSpecification: nil,
-                                                  imageBufferAttributes: attrs, outputCallback: nil, decompressionSessionOut: &s)
-            guard st == noErr, let s else { log("viewer-test: VTDecompressionSessionCreate \(st)"); errors += 1; return }
-            session = s
-            format = fmt
-        }
-        let st = VTDecompressionSessionDecodeFrame(session!, sampleBuffer: sb, flags: [], infoFlagsOut: nil) { [self] status, _, image, _, _ in
-            if status == noErr, let image {
-                decoded += 1
-                lastImage = image
-                lastSize = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
-            } else {
-                errors += 1
-            }
-        }
-        if st != noErr { errors += 1 }
-    }
-
-    func savePNG(_ path: String) -> Bool {
-        guard let pb = lastImage else { return false }
-        let ci = CIImage(cvPixelBuffer: pb)
-        guard let cg = CIContext().createCGImage(ci, from: ci.extent),
-              let dest = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, "public.png" as CFString, 1, nil)
-        else { return false }
-        CGImageDestinationAddImage(dest, cg, nil)
-        return CGImageDestinationFinalize(dest)
     }
 }

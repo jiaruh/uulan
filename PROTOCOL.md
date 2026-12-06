@@ -45,7 +45,7 @@ Hello flags / granted_flags：bit0 光标画进视频，bit1 声音，bit2 剪�
 | type | 方向 | 内容 |
 |---|---|---|
 | 0x40 FILE_HELLO | C→H | u32 token（HelloAck 里的会话 token；连接必须来自当前会话的控制端 IP） |
-| 0x40 FILE_HELLO | H→C | u8 status（0 ok，1 没有这个会话，2 这个被控端不支持文件传输——比如命令行版 uulan-host） |
+| 0x40 FILE_HELLO | H→C | u8 status（0 ok，1 没有这个会话，2 这个被控端不支持文件传输） |
 | 0x41 FILE_BATCH | 双向 | u32 batch_id, u32 文件数, u64 总字节数, str8 标签（给人看的，如「照片」（37 个文件）） |
 | 0x42 FILE_BEGIN | 双向 | u8 kind（0 文件，1 文件夹）, u64 大小, u16 长度 + UTF-8 相对路径（`/` 分隔，第一段是顶层项目名） |
 | 0x43 FILE_DATA | 双向 | 当前文件的原始字节，每条 ≤ 256 KiB |

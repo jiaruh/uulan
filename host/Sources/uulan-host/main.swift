@@ -1,3 +1,0 @@
-import UulanMac
-
-uulanHostMain()
