@@ -669,7 +669,8 @@ mod tests {
 
     #[test]
     fn listing_for_explorer() {
-        let long = "x".repeat(300);
+        // Longer than MAX_NAME as a whole (each name alone is cut to 240 bytes by sanitize).
+        let long = format!("{}/{}", "x".repeat(200), "y".repeat(200));
         let l = windows_listing(vec![
             e("tree", true, 0),
             e("tree/a:b.txt", false, 1),
