@@ -34,7 +34,7 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
@@ -286,9 +286,25 @@ pub type EventFn = Arc<dyn Fn(FileEvent) + Send + Sync>;
 /// in which each batch gets a fresh subfolder.
 pub type DestFn = Arc<dyn Fn(Purpose) -> PathBuf + Send + Sync>;
 
+static DOWNLOAD_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static STAGE_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// Overrides the Downloads destination directory (for mobile sandboxes).
+pub fn set_download_dir(dir: PathBuf) {
+    *DOWNLOAD_DIR.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(dir);
+}
+
+/// Overrides the staging directory for temporary file clipboard batches (for mobile sandboxes).
+pub fn set_stage_dir(dir: PathBuf) {
+    *STAGE_DIR.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(dir);
+}
+
 /// The user's Downloads folder ($HOME/Downloads, %USERPROFILE%\Downloads). The Windows app uses
 /// the known-folder API instead (Downloads can be moved).
 pub fn default_downloads() -> PathBuf {
+    if let Some(dir) = DOWNLOAD_DIR.get().and_then(|m| m.lock().unwrap().clone()) {
+        return dir;
+    }
     let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
     home.unwrap_or_else(std::env::temp_dir).join("Downloads")
 }
@@ -297,7 +313,10 @@ pub fn default_downloads() -> PathBuf {
 pub fn default_dest(p: Purpose) -> PathBuf {
     match p {
         Purpose::Save => default_downloads(),
-        _ => stage_root(&std::env::temp_dir()),
+        _ => STAGE_DIR
+            .get()
+            .and_then(|m| m.lock().unwrap().clone())
+            .unwrap_or_else(|| stage_root(&std::env::temp_dir())),
     }
 }
 

@@ -68,9 +68,12 @@ fn targets() -> Vec<Ipv4Addr> {
     let nets = local_nets();
     v.extend(nets.iter().map(|n| Ipv4Addr::from(n.ip | !n.mask)));
     if nets.is_empty() {
-        // Primary interface, assuming a /24 (good enough for home LANs).
+        // Primary interface, assuming a /24 (good enough for home LANs, e.g. Android if getifaddrs is empty).
         if let Ok(s) = UdpSocket::bind("0.0.0.0:0") {
-            if s.connect("192.168.255.255:9").is_ok() || s.connect("10.255.255.255:9").is_ok() {
+            if s.connect("192.168.255.255:9").is_ok()
+                || s.connect("10.255.255.255:9").is_ok()
+                || s.connect("172.31.255.255:9").is_ok()
+            {
                 if let Ok(SocketAddr::V4(a)) = s.local_addr() {
                     let o = a.ip().octets();
                     v.push(Ipv4Addr::new(o[0], o[1], o[2], 255));
@@ -125,6 +128,55 @@ fn local_nets() -> Vec<LocalNet> {
         }
         libc::freeifaddrs(ifap);
     }
+    out
+}
+
+/// Every host address on this device's local IPv4 networks, for asking each one in turn where
+/// broadcasts can't be sent: an iOS app needs Apple's multicast entitlement for those, and
+/// without it a broadcast just fails. Only private (RFC 1918) networks on broadcast-capable
+/// interfaces, so a cellular or VPN link is never swept; a network bigger than `max_per_net`
+/// addresses is swept only around this device's own address (its /24).
+#[cfg(unix)]
+pub fn local_subnet_hosts(max_per_net: u32) -> Vec<Ipv4Addr> {
+    let mut out = Vec::new();
+    unsafe {
+        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut ifap) != 0 {
+            return out;
+        }
+        let mut p = ifap;
+        while !p.is_null() {
+            let ifa = &*p;
+            p = ifa.ifa_next;
+            let flags = ifa.ifa_flags as i32;
+            if ifa.ifa_addr.is_null()
+                || ifa.ifa_netmask.is_null()
+                || (*ifa.ifa_addr).sa_family as i32 != libc::AF_INET
+                || flags & libc::IFF_UP == 0
+                || flags & libc::IFF_BROADCAST == 0
+                || flags & (libc::IFF_LOOPBACK | libc::IFF_POINTOPOINT) != 0
+            {
+                continue;
+            }
+            let ip = Ipv4Addr::from(u32::from_be((*(ifa.ifa_addr as *const libc::sockaddr_in)).sin_addr.s_addr));
+            let mut mask = u32::from_be((*(ifa.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr);
+            if !ip.is_private() || mask == 0 || mask >= 0xFFFF_FFFE {
+                continue;
+            }
+            if !mask > max_per_net {
+                mask = 0xFFFF_FF00;
+            }
+            let net = u32::from(ip) & mask;
+            for h in net + 1..net | !mask {
+                if h != u32::from(ip) {
+                    out.push(Ipv4Addr::from(h));
+                }
+            }
+        }
+        libc::freeifaddrs(ifap);
+    }
+    out.sort();
+    out.dedup();
     out
 }
 
@@ -241,14 +293,33 @@ pub fn probe(host: &str, port: u16, wait: Duration) -> Option<Found> {
 
 /// Broadcasts a request and collects replies for `wait`.
 pub fn discover(port: u16, wait: Duration) -> Vec<Found> {
+    discover_with_hosts(port, &[], wait)
+}
+
+/// Broadcasts on `port + 2` and also unicast-probes `saved_hosts` `(host, control_port)` in parallel.
+pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duration) -> Vec<Found> {
+    use std::net::ToSocketAddrs;
     let mut found: Vec<Found> = Vec::new();
     let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return found };
     let _ = sock.set_broadcast(true);
     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
     let req = request();
+    let mut dests: Vec<SocketAddrV4> = targets().into_iter().map(|t| SocketAddrV4::new(t, port + 2)).collect();
+    for &(host, hport) in saved_hosts {
+        let p = if hport == 0 { port } else { hport };
+        if let Ok(addrs) = (host, p.saturating_add(2)).to_socket_addrs() {
+            for a in addrs {
+                if let SocketAddr::V4(v4) = a {
+                    dests.push(v4);
+                }
+            }
+        }
+    }
+    dests.sort_by_key(|a| (u32::from(*a.ip()), a.port()));
+    dests.dedup();
     let send_all = || {
-        for t in targets() {
-            let _ = sock.send_to(&req, SocketAddrV4::new(t, port + 2));
+        for &t in &dests {
+            let _ = sock.send_to(&req, t);
         }
     };
     send_all();

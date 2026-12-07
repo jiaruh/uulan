@@ -3,6 +3,7 @@
 use crate::net::Params;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resolution {
@@ -25,6 +26,18 @@ impl Resolution {
         Resolution::R1080,
         Resolution::R720,
     ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Resolution::Native => "Native",
+            Resolution::R2160 => "R2160",
+            Resolution::R1944 => "R1944",
+            Resolution::R1800 => "R1800",
+            Resolution::R1440 => "R1440",
+            Resolution::R1080 => "R1080",
+            Resolution::R720 => "R720",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -76,6 +89,16 @@ pub enum Quality {
 impl Quality {
     pub const ALL: [Quality; 5] = [Quality::Smooth, Quality::High, Quality::Ultra, Quality::Original, Quality::Custom];
 
+    pub fn id(self) -> &'static str {
+        match self {
+            Quality::Smooth => "Smooth",
+            Quality::High => "High",
+            Quality::Ultra => "Ultra",
+            Quality::Original => "Original",
+            Quality::Custom => "Custom",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Quality::Smooth => "流畅",
@@ -106,6 +129,14 @@ pub enum CodecPref {
 
 impl CodecPref {
     pub const ALL: [CodecPref; 3] = [CodecPref::Auto, CodecPref::H264, CodecPref::Hevc];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            CodecPref::Auto => "Auto",
+            CodecPref::H264 => "H264",
+            CodecPref::Hevc => "Hevc",
+        }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -279,6 +310,14 @@ impl Appearance {
         }
     }
 
+    pub fn id(self) -> &'static str {
+        match self {
+            Appearance::System => "System",
+            Appearance::Light => "Light",
+            Appearance::Dark => "Dark",
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Appearance::System => "跟随系统",
@@ -300,8 +339,19 @@ pub struct Config {
     pub ui: UiConfig,
 }
 
+static CONFIG_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+/// Overrides the directory where `config.json` is stored (for mobile sandboxes).
+/// Desktop platforms never call this, keeping `data_dir()` unchanged.
+pub fn set_config_dir(dir: PathBuf) {
+    *CONFIG_DIR.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(dir);
+}
+
 /// Windows: %APPDATA%\uulan; macOS: ~/Library/Application Support/uulan; else ~/.config/uulan.
 pub fn data_dir() -> Option<PathBuf> {
+    if let Some(dir) = CONFIG_DIR.get().and_then(|m| m.lock().unwrap().clone()) {
+        return Some(dir);
+    }
     let base = if cfg!(windows) {
         std::env::var_os("APPDATA").map(PathBuf::from)
     } else if cfg!(target_os = "macos") {
@@ -396,5 +446,25 @@ mod tests {
         let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
         assert_eq!(cfg.settings.fps, 60);
         assert!(!cfg.settings.chroma_444);
+    }
+
+    #[test]
+    fn enum_ids_match_serde_names() {
+        for r in Resolution::ALL {
+            let v: Resolution = serde_json::from_value(serde_json::Value::String(r.id().into())).unwrap();
+            assert_eq!(v, r);
+        }
+        for q in Quality::ALL {
+            let v: Quality = serde_json::from_value(serde_json::Value::String(q.id().into())).unwrap();
+            assert_eq!(v, q);
+        }
+        for c in CodecPref::ALL {
+            let v: CodecPref = serde_json::from_value(serde_json::Value::String(c.id().into())).unwrap();
+            assert_eq!(v, c);
+        }
+        for a in Appearance::ALL {
+            let v: Appearance = serde_json::from_value(serde_json::Value::String(a.id().into())).unwrap();
+            assert_eq!(v, a);
+        }
     }
 }

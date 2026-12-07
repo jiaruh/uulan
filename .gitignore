@@ -5,3 +5,15 @@ local/
 .DS_Store
 *.h264
 *.h265
+mobile/android/.gradle/
+mobile/android/build/
+mobile/android/app/build/
+mobile/android/keystore.properties
+mobile/android/*.jks
+mobile/android/local.properties
+mobile/android/app/src/main/jniLibs/
+mobile/ios/Frameworks/
+# Generated from mobile/ios/project.yml by XcodeGen (tools/build-ios.sh).
+mobile/ios/UulanIOS.xcodeproj/
+mobile/ios/build/
+mobile/ios/DerivedData/

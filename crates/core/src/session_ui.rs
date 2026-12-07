@@ -793,6 +793,45 @@ pub fn entries_json(entries: &[Entry]) -> Value {
     )
 }
 
+/// Combos for `host_os` exported as JSON for mobile viewers.
+pub fn combos_json(host_os: u8) -> Value {
+    Value::Array(
+        combos(host_os)
+            .iter()
+            .enumerate()
+            .map(|(index, c)| {
+                json!({
+                    "index": index,
+                    "label": c.label,
+                    "keys": c.keys,
+                    "scancodes": c.scancodes,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Resolution, FPS, quality, codec and appearance metadata exported for mobile viewers.
+pub fn stream_options_json() -> Value {
+    use crate::config::{Appearance, CodecPref, Quality};
+    json!({
+        "resolutions": Resolution::ALL.iter().map(|r| {
+            let (width, height) = r.request();
+            json!({ "id": r.id(), "label": r.label(), "width": width, "height": height })
+        }).collect::<Vec<_>>(),
+        "fps_choices": FPS_CHOICES,
+        "qualities": Quality::ALL.iter().map(|q| {
+            json!({ "id": q.id(), "label": q.label() })
+        }).collect::<Vec<_>>(),
+        "codecs": CodecPref::ALL.iter().map(|c| {
+            json!({ "id": c.id(), "label": c.label() })
+        }).collect::<Vec<_>>(),
+        "appearances": Appearance::ALL.iter().map(|a| {
+            json!({ "id": a.id(), "label": a.label() })
+        }).collect::<Vec<_>>(),
+    })
+}
+
 /// Everything the Mac viewer draws: menus, toolbar, combos (with scancodes), local settings.
 pub fn ui_json(st: &State) -> Value {
     let tools = Value::Array(
@@ -1093,5 +1132,24 @@ mod tests {
         ));
         assert_eq!(Cmd::from_id(1515), Some(Cmd::Chroma444));
         assert_eq!(Cmd::Chroma444.id(), 1515);
+    }
+
+    #[test]
+    fn mobile_metadata_exports() {
+        let mac_combos = combos_json(OS_MAC);
+        assert_eq!(mac_combos.as_array().unwrap().len(), MAC_COMBOS.len());
+        assert_eq!(mac_combos[0]["label"], "强制退出应用");
+        assert_eq!(mac_combos[0]["keys"], "⌘⌥Esc");
+
+        let win_combos = combos_json(OS_WINDOWS);
+        assert_eq!(win_combos.as_array().unwrap().len(), WINDOWS_COMBOS.len());
+        assert_eq!(win_combos[0]["label"], "开始菜单");
+
+        let opts = stream_options_json();
+        assert_eq!(opts["resolutions"].as_array().unwrap().len(), Resolution::ALL.len());
+        assert_eq!(opts["fps_choices"].as_array().unwrap().len(), FPS_CHOICES.len());
+        assert_eq!(opts["qualities"].as_array().unwrap().len(), Quality::ALL.len());
+        assert_eq!(opts["codecs"].as_array().unwrap().len(), CodecPref::ALL.len());
+        assert_eq!(opts["appearances"].as_array().unwrap().len(), crate::config::Appearance::ALL.len());
     }
 }
