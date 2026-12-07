@@ -122,7 +122,7 @@ enum ViewerChromeStyle {
         switch tool {
         case "quality": return "slider.horizontal.3"
         case "keys": return "keyboard"
-        case "game": return active ? "gamecontroller.fill" : "gamecontroller"
+        case "files": return "folder"
         case "audio": return active ? "speaker.wave.2" : "speaker.slash"
         case "stats": return active ? "chart.bar.fill" : "chart.bar"
         case "fullscreen": return active ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
@@ -174,13 +174,14 @@ enum ViewerChromeStyle {
         switch tool {
         case "quality": return "quality"
         case "keys": return "keys"
+        case "files": return "files"
         case "more": return "full"
         default: return nil
         }
     }
 
     static func isHighlightToggle(_ tool: String) -> Bool {
-        tool == "game" || tool == "stats"
+        tool == "stats"
     }
 }
 
@@ -476,7 +477,7 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
     private static let toolbarId = NSToolbar.Identifier("uulan.viewer.toolbar")
     private static let statsItemId = NSToolbarItem.Identifier("uulan.viewer.stats")
     private static let displaysItemId = NSToolbarItem.Identifier("uulan.viewer.displays")
-    private static let defaultTools = ["quality", "keys", "game", "audio", "stats", "fullscreen", "more"]
+    private static let defaultTools = ["quality", "keys", "files", "audio", "stats", "fullscreen", "more"]
 
     let toolbar: NSToolbar
     private let statsField: NSTextField
@@ -509,7 +510,7 @@ final class ViewerToolbarController: NSObject, NSToolbarDelegate {
 
         // Pre-populate default toolbar buttons so the titlebar looks populated immediately.
         let placeholders: [(String, String)] = [
-            ("quality", "画质"), ("keys", "按键"), ("game", "游戏"),
+            ("quality", "画质"), ("keys", "按键"), ("files", "文件"),
             ("audio", "声音"), ("stats", "统计"), ("fullscreen", "全屏"), ("more", "更多"),
         ]
         for (name, label) in placeholders {

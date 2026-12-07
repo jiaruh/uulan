@@ -435,13 +435,13 @@ impl Ui {
                     let glyph = match t.tool {
                         Tool::Quality => 0xE7F4,
                         Tool::Keys => 0xE765,
-                        Tool::Game => 0xE7FC,
+                        Tool::Files => 0xE8B7,
                         Tool::Audio => if t.active { 0xE767 } else { 0xE74F },
                         Tool::Stats => 0xE9D9,
                         Tool::Fullscreen => if t.active { 0xE73F } else { 0xE740 },
                         Tool::More => 0xE712,
                     };
-                    let active = matches!(t.tool, Tool::Game | Tool::Stats) && t.active;
+                    let active = t.tool == Tool::Stats && t.active;
                     Item { btn: Btn::Tool(t.tool), glyph, label: t.label, active }
                 })
                 .collect()

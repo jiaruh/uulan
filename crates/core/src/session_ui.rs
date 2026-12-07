@@ -425,6 +425,8 @@ pub enum MenuKind {
     Quality,
     /// 按键 button.
     Keys,
+    /// 文件 button.
+    Files,
 }
 
 fn stream_items(st: &State, out: &mut Vec<Entry>) {
@@ -488,6 +490,29 @@ fn combo_items(st: &State, out: &mut Vec<Entry>) {
     }
 }
 
+/// 文件: send (the Mac panel picks files and folders alike), browse the other side's files and
+/// download some, take what is copied over there, stop what is under way.
+fn file_items(st: &State) -> Vec<Entry> {
+    let mut out = vec![Entry::cmd("发送文件…", Cmd::SendFiles, false)];
+    if st.viewer == Viewer::Windows {
+        out.push(Entry::cmd("发送文件夹…", Cmd::SendFolder, false));
+    }
+    out.push(Entry::cmd("从对方下载…", Cmd::BrowseFiles, false));
+    out.push(Entry::cmd("接收对方复制的文件", Cmd::PullFiles, false));
+    out.push(Entry::Separator);
+    let cancel = Entry::cmd("取消所有传输", Cmd::CancelFiles, false);
+    out.push(if st.transfers { cancel } else { cancel.disabled() });
+    out
+}
+
+fn chroma_444_entry(st: &State) -> Entry {
+    if st.hevc_444_available {
+        Entry::cmd("4:4:4 清晰文字（办公/代码）", Cmd::Chroma444, st.settings.chroma_444)
+    } else {
+        Entry::cmd("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）", Cmd::Chroma444, false).disabled()
+    }
+}
+
 pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
     let s = st.settings;
     let v = st.viewer;
@@ -502,6 +527,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             }
             out.push(Entry::cmd("刷新画面", Cmd::Refresh, false));
         }
+        MenuKind::Files => out = file_items(st),
         MenuKind::Keys => {
             combo_items(st, &mut out);
             if st.swap_applies() {
@@ -519,8 +545,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::cmd("隐私屏", Cmd::Privacy, st.privacy).with_icon(Icon::Privacy));
             out.push(Entry::cmd("游戏模式", Cmd::Game, st.game).with_icon(Icon::Game));
             out.push(Entry::Separator);
-            let files = vec![Entry::cmd("发送文件…", Cmd::SendFiles, false), Entry::cmd("接收对方复制的文件", Cmd::PullFiles, false)];
-            out.push(Entry::sub("文件", Icon::Files, files));
+            out.push(Entry::sub("文件", Icon::Files, file_items(st)));
             let mut combos = Vec::new();
             combo_items(st, &mut combos);
             out.push(Entry::sub("组合键", Icon::Keys, combos));
@@ -571,7 +596,8 @@ pub enum Tool {
     Quality,
     /// Opens the 按键 menu.
     Keys,
-    Game,
+    /// Opens the 文件 menu (game mode is in the full menu and on hotkey G).
+    Files,
     Audio,
     Stats,
     Fullscreen,
@@ -583,11 +609,10 @@ impl Tool {
     /// The command a click runs; None for the menu buttons.
     pub fn cmd(self) -> Option<Cmd> {
         match self {
-            Tool::Game => Some(Cmd::Game),
             Tool::Audio => Some(Cmd::Audio),
             Tool::Stats => Some(Cmd::Stats),
             Tool::Fullscreen => Some(Cmd::Fullscreen),
-            Tool::Quality | Tool::Keys | Tool::More => None,
+            Tool::Quality | Tool::Keys | Tool::Files | Tool::More => None,
         }
     }
 
@@ -595,6 +620,7 @@ impl Tool {
         match self {
             Tool::Quality => Some(MenuKind::Quality),
             Tool::Keys => Some(MenuKind::Keys),
+            Tool::Files => Some(MenuKind::Files),
             Tool::More => Some(MenuKind::Full),
             _ => None,
         }
@@ -604,7 +630,7 @@ impl Tool {
         match self {
             Tool::Quality => "quality",
             Tool::Keys => "keys",
-            Tool::Game => "game",
+            Tool::Files => "files",
             Tool::Audio => "audio",
             Tool::Stats => "stats",
             Tool::Fullscreen => "fullscreen",
@@ -629,7 +655,7 @@ pub fn toolbar(st: &State) -> Vec<ToolItem> {
     vec![
         t(Tool::Quality, "画质", false),
         t(Tool::Keys, "按键", false),
-        t(Tool::Game, "游戏", st.game),
+        t(Tool::Files, "文件", false),
         t(Tool::Audio, "声音", s.audio),
         t(Tool::Stats, "统计", s.show_stats),
         t(Tool::Fullscreen, if st.fullscreen { "退出全屏" } else { "全屏" }, st.fullscreen),
@@ -766,6 +792,7 @@ pub fn ui_json(st: &State) -> Value {
             "full": entries_json(&menu(MenuKind::Full, st)),
             "quality": entries_json(&menu(MenuKind::Quality, st)),
             "keys": entries_json(&menu(MenuKind::Keys, st)),
+            "files": entries_json(&menu(MenuKind::Files, st)),
         },
         "toolbar": tools,
         "displays": display_tabs(st)
@@ -820,7 +847,7 @@ mod tests {
         let s = Settings::default();
         let st = stream(OS_WINDOWS, 3);
         let mut all = Vec::new();
-        for k in [MenuKind::Full, MenuKind::Quality, MenuKind::Keys] {
+        for k in [MenuKind::Full, MenuKind::Quality, MenuKind::Keys, MenuKind::Files] {
             ids(&menu(k, &state(Viewer::Mac, &s, Some(&st))), &mut all);
             ids(&menu(k, &state(Viewer::Windows, &s, Some(&st))), &mut all);
         }
@@ -907,6 +934,39 @@ mod tests {
     }
 
     #[test]
+    fn file_menu() {
+        let s = Settings::default();
+        let st = stream(OS_WINDOWS, 1);
+        let files = |st: &State| -> Vec<(String, bool)> {
+            let m = menu(MenuKind::Full, st);
+            let items = m
+                .iter()
+                .find_map(|e| match e {
+                    Entry::Sub { label, items, .. } if label == "文件" => Some(items.clone()),
+                    _ => None,
+                })
+                .unwrap();
+            items
+                .into_iter()
+                .filter_map(|e| match e {
+                    Entry::Item { label, enabled, .. } => Some((label, enabled)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut w = state(Viewer::Windows, &s, Some(&st));
+        let names: Vec<_> = files(&w).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(names, ["发送文件…", "发送文件夹…", "从对方下载…", "接收对方复制的文件", "取消所有传输"]);
+        assert_eq!(files(&w)[4].1, false);
+        w.transfers = true;
+        assert_eq!(files(&w)[4].1, true);
+        let m = state(Viewer::Mac, &s, Some(&st));
+        let names: Vec<_> = files(&m).into_iter().map(|(l, _)| l).collect();
+        assert_eq!(names, ["发送文件…", "从对方下载…", "接收对方复制的文件", "取消所有传输"]);
+        assert_eq!(Cmd::from_id(Cmd::BrowseFiles.id()), Some(Cmd::BrowseFiles));
+    }
+
+    #[test]
     fn apply_says_when_to_reconnect() {
         let mut s = Settings::default();
         assert_eq!(apply(Cmd::Fps(60), &mut s, false), Some(true));
@@ -924,12 +984,17 @@ mod tests {
         let s = Settings::default();
         let mut st = state(Viewer::Mac, &s, None);
         let names: Vec<_> = toolbar(&st).iter().map(|t| t.label).collect();
-        assert_eq!(names, ["画质", "按键", "游戏", "声音", "统计", "全屏", "更多"]);
+        assert_eq!(names, ["画质", "按键", "文件", "声音", "统计", "全屏", "更多"]);
+        let files = toolbar(&st)[2];
+        assert_eq!((files.tool.menu(), files.tool.cmd()), (Some(MenuKind::Files), None));
+        assert_eq!(entries_json(&menu(MenuKind::Files, &st)), entries_json(&file_items(&st)));
         st.fullscreen = true;
         let names: Vec<_> = toolbar(&st).iter().map(|t| t.label).collect();
         assert_eq!(names[5], "退出全屏");
         let j = ui_json(&st);
         assert!(j.get("panel").is_none());
+        assert_eq!(j["menus"]["files"].as_array().unwrap().len(), file_items(&st).len());
+        assert_eq!(j["toolbar"][2]["tool"], "files");
         assert_eq!(j["combos"].as_array().unwrap().len(), MAC_COMBOS.len());
         assert!(j["displays"].as_array().unwrap().is_empty());
     }
