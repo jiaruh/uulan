@@ -1,7 +1,8 @@
 //! uulan for macOS: the shared GPUI main window on top of the Swift host and viewer
 //! (../host, linked as the static library UulanMac by build.rs; C interface in its FFI.swift).
 
-mod net_ffi;
+#[cfg(test)]
+mod viewer_files_test;
 
 use uulan_core::config::{Config, Settings};
 use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
@@ -116,7 +117,8 @@ static HOST_FILES: Mutex<Option<(u32, FileLink)>> = Mutex::new(None);
 static HOST_SHELF: std::sync::LazyLock<Arc<ClipShelf>> = std::sync::LazyLock::new(|| Arc::new(ClipShelf::default()));
 
 /// Swift (host session, off the main thread): files were copied on this Mac. Keeps them for the
-/// viewer and returns the Clipboard message to announce them (free with uulan_free_bytes).
+/// viewer and returns the Clipboard message to announce them (free with uulan_free_bytes, from
+/// uulan_mobile).
 #[no_mangle]
 pub unsafe extern "C" fn uulan_host_offer_files(paths_json: *const c_char, len: *mut usize) -> *mut u8 {
     let v: Value = serde_json::from_slice(CStr::from_ptr(paths_json).to_bytes()).unwrap_or(Value::Null);
@@ -131,13 +133,6 @@ pub unsafe extern "C" fn uulan_host_offer_files(paths_json: *const c_char, len: 
     let b = clip.encode().into_boxed_slice();
     *len = b.len();
     Box::into_raw(b) as *mut u8
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn uulan_free_bytes(p: *mut u8, len: usize) {
-    if !p.is_null() {
-        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)));
-    }
 }
 
 #[no_mangle]
@@ -219,12 +214,12 @@ pub unsafe extern "C" fn uulan_host_session_end(token: u32) {
 
 #[no_mangle]
 pub unsafe extern "C" fn uulan_host_files_list(token: u32, clip: u32) -> *mut c_char {
-    net_ffi::list_clip_json(host_file_link(token), clip)
+    cstr(&uulan_mobile::list_clip_json(host_file_link(token), clip)).into_raw()
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn uulan_host_files_fetch(token: u32, clip: u32) -> *mut c_char {
-    net_ffi::fetch_clip_json(host_file_link(token), clip, "the viewer")
+    cstr(&uulan_mobile::fetch_clip_json(host_file_link(token), clip, "the viewer")).into_raw()
 }
 
 #[no_mangle]
@@ -620,7 +615,7 @@ impl MacSession {
         if let Some((_, l)) = self.files.take() {
             l.close();
         }
-        net_ffi::set_viewer_link(self.id, None);
+        uulan_mobile::set_viewer_link(self.id, None);
         unsafe { ls_viewer_withdraw_files(self.id) };
         let token = v["token"].as_u64().unwrap_or(0) as u32;
         self.file_clip_bidir = v["file_clip_bidir"].as_bool().unwrap_or(false);
@@ -875,7 +870,7 @@ impl MacSession {
         let jobs = std::mem::take(&mut self.file_jobs);
         match r {
             Ok(link) if gen == self.conn_gen => {
-                net_ffi::set_viewer_link(self.id, Some(link.clone()));
+                uulan_mobile::set_viewer_link(self.id, Some(link.clone()));
                 for j in jobs {
                     self.run_file_job(&link, j);
                 }
@@ -906,7 +901,7 @@ impl MacSession {
                 PasteStart::Closed => self.toast("文件传输连接已断开"),
             },
             FileJob::Offer(clip, gen) => {
-                let mut obj = net_ffi::clip_json(&clip);
+                let mut obj = uulan_mobile::clip_json(&clip);
                 obj["gen"] = json!(gen);
                 let j = cstr(&obj.to_string());
                 unsafe { ls_viewer_offer_files(self.id, j.as_ptr()) };
@@ -1097,7 +1092,7 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 }
             }
             Ok(v) if v["event"] == "host_copied" => {
-                if let Some(clip) = net_ffi::clip_from_json(&v["clip"]) {
+                if let Some(clip) = uulan_mobile::clip_from_json(&v["clip"]) {
                     let gen = v["clip"]["gen"].as_u64().unwrap_or(0);
                     sess.on_host_copied(clip, gen);
                 }
@@ -1175,7 +1170,7 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         }
     }
     let _ = ACTIVE_VIEWER.compare_exchange(id, 0, Relaxed, Relaxed);
-    net_ffi::set_viewer_link(id, None);
+    uulan_mobile::set_viewer_link(id, None);
     if let Some((_, l)) = sess.files.take() {
         l.close();
     }

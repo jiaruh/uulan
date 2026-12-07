@@ -56,9 +56,12 @@
 - `crates/core`：协议、设置、设备发现、控制端的网络会话（Rust，两端共用）。
 - `crates/ui`：主窗口（设备、本机、设置）和托盘，用 GPUI 写，两端共用。
 - `client`：程序本体 `uulan`。Windows 的控制端在 `client/src/win`，被控端在 `client/src/host`。
+- `crates/mobile-ffi`：控制端连接的 C 接口（Android 还有 JNI），Mac 版和手机端共用。
 - `host`：Mac 的被控端和控制端窗口（Swift），编成静态库，由 `client/build.rs` 链进同一个程序。
-  Mac 控制端的连接也是 `crates/core` 那份，Swift 经 `client/src/mac/net_ffi.rs`（C 头文件
-  `host/Sources/CUulan/include/uulan.h`）调用，自己只管解码、显示、声音输出和键鼠采集。
+  Mac 控制端的连接也是 `crates/core` 那份，Swift 经 `crates/mobile-ffi`（C 头文件
+  `host/Sources/CUulan/include/uulan.h`）调用，自己只管解码、显示、声音输出和键鼠采集；和 iOS 共用的部分
+  （协议、解码、声音、重连）在 `host/Sources/UulanAppleCore`。
+- `mobile`：手机和平板的控制端，`mobile/android`（Kotlin）和 `mobile/ios`（SwiftUI）。
 - `installer`：Windows 安装包（NSIS）。
 
 协议见 [PROTOCOL.md](PROTOCOL.md)，会话窗口的界面约定见 [UI_SPEC.md](UI_SPEC.md)。

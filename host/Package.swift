@@ -13,7 +13,7 @@ let package = Package(
         .library(name: "UulanMac", type: .static, targets: ["UulanMac"]),
     ],
     targets: [
-        // The C interface of the Rust app's functions Swift calls (client/src/mac/net_ffi.rs).
+        // The C interface of the Rust functions Swift calls (crates/mobile-ffi, client/src/mac).
         .target(name: "CUulan", path: "Sources/CUulan"),
         .target(
             name: "UulanAppleCore",
