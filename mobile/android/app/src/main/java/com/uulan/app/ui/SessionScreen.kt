@@ -105,9 +105,16 @@ fun SessionScreen(
             .background(Color.Black),
     ) {
         val isLandscape = maxWidth > maxHeight
+        val railCollapsed = mobilePrefs.quickRailCollapsed
+        val setRailCollapsed: (Boolean) -> Unit = { collapsed ->
+            if (mobilePrefs.hapticFeedback) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            engine.updateMobilePrefs { it.copy(quickRailCollapsed = collapsed) }
+        }
+        // The picture moves aside for the open rail where there is room; the folded handle
+        // floats over it.
         val effectiveCoveredRightPx = when {
             showControlSidebar -> sidebarWidthPx
-            isLandscape -> railWidthPx
+            isLandscape && !railCollapsed -> railWidthPx
             else -> 0
         }
         val viewWidthPx = with(density) { maxWidth.toPx() }
@@ -247,7 +254,9 @@ fun SessionScreen(
         }
 
         if (!showControlSidebar) {
-            if (isLandscape) {
+            if (isLandscape && railCollapsed) {
+                QuickRailHandle(onExpand = { setRailCollapsed(false) })
+            } else if (isLandscape) {
                 RightQuickRail(
                     session = session,
                     keyboardBarOpen = showKeyboardBar,
@@ -261,6 +270,7 @@ fun SessionScreen(
                         engine.sendCombo(DisplaySwitcher.allWindowsCombo(session.info.hostOs))
                     },
                     onSwitchDisplay = switchDisplayBySwipe,
+                    onCollapse = { setRailCollapsed(true) },
                     onWidthChanged = { railWidthPx = it },
                 )
             } else {

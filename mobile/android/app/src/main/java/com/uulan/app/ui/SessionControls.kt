@@ -109,6 +109,8 @@ import kotlin.math.roundToInt
 
 private val HudDark = Color(0xCC12151E)
 private val HudBorder = Color(0x4DFFFFFF)
+/** The landscape quick rail and its folded tab: the picture shows through. */
+private val RailGlass = Color(0x8012151E)
 
 @Composable
 fun BoxScope.SessionStatsAndNotices(
@@ -216,29 +218,35 @@ fun BoxScope.RightQuickRail(
     onShowDesktop: () -> Unit,
     onShowAllWindows: () -> Unit,
     onSwitchDisplay: (Float) -> Unit,
+    onCollapse: () -> Unit,
     onWidthChanged: (Int) -> Unit,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
     val latestSwitchDisplay by rememberUpdatedState(onSwitchDisplay)
+    val shape = RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp)
     val displays = session.info.displays
     val displayCount = displays.size
     val currentDisplayIdx = displays.indexOfFirst { it.id == session.info.displayId }.coerceAtLeast(0)
 
+    // A see-through panel floating at the right edge (the picture shows through), folded into
+    // QuickRailHandle by its last button.
     Column(
         modifier = Modifier
             .align(Alignment.CenterEnd)
-            .width(72.dp)
-            .fillMaxHeight()
-            .background(Color.Black)
-            .onGloballyPositioned { coords ->
-                onWidthChanged(coords.size.width)
-            }
             .windowInsetsPadding(
                 WindowInsets.safeDrawing.only(
                     WindowInsetsSides.Top + WindowInsetsSides.Bottom,
                 ),
             )
+            .padding(vertical = 8.dp)
+            .width(68.dp)
+            .clip(shape)
+            .background(RailGlass)
+            .border(1.dp, HudBorder, shape)
+            .onGloballyPositioned { coords ->
+                onWidthChanged(coords.size.width)
+            }
             .pointerInput(displayCount) {
                 if (displayCount <= 1) return@pointerInput
                 val touchSlop = viewConfiguration.touchSlop
@@ -266,7 +274,7 @@ fun BoxScope.RightQuickRail(
                     }
                 }
             }
-            .padding(horizontal = 4.dp, vertical = 10.dp),
+            .padding(horizontal = 4.dp, vertical = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (displayCount > 1) {
@@ -304,10 +312,8 @@ fun BoxScope.RightQuickRail(
         }
 
         Column(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth(),
-            verticalArrangement = Arrangement.SpaceEvenly,
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             QuickRailButton(
@@ -346,7 +352,36 @@ fun BoxScope.RightQuickRail(
                     onShowAllWindows()
                 },
             )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(onClick = onCollapse)
+                    .padding(vertical = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(text = "收起 ›", color = Color(0xCCFFFFFF), fontSize = 11.sp, maxLines = 1)
+            }
         }
+    }
+}
+
+/** The landscape quick rail folded away: a small see-through tab on the right edge. */
+@Composable
+fun BoxScope.QuickRailHandle(onExpand: () -> Unit) {
+    val shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp)
+    Box(
+        modifier = Modifier
+            .align(Alignment.CenterEnd)
+            .width(24.dp)
+            .height(76.dp)
+            .clip(shape)
+            .background(RailGlass)
+            .border(1.dp, HudBorder, shape)
+            .clickable(onClick = onExpand),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text = "‹", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Medium)
     }
 }
 

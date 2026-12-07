@@ -10,15 +10,19 @@ struct SessionControlsOverlay: View {
     @State private var ballVerticalFraction: CGFloat = 0.42
     @State private var dragOffset: CGSize = .zero
 
-    private let railWidth: CGFloat = 72
+    private let railWidth: CGFloat = 68
+    /// Landscape: the quick rail is folded into a small tab on the right edge.
+    @AppStorage("quickRailCollapsed") private var railCollapsed = false
 
     var body: some View {
         GeometryReader { geo in
             let isLandscape = geo.size.width > geo.size.height
             let sidebarWidth = sidebarWidth(for: geo.size)
+            // The picture moves aside for the open rail where there is room; the folded tab
+            // floats over it.
             let effectiveCoveredRight: CGFloat = viewModel.showControlPanel
                 ? sidebarWidth
-                : (isLandscape ? railWidth : 0)
+                : (isLandscape && !railCollapsed ? railWidth + geo.safeAreaInsets.trailing : 0)
             let leftMarginPt = leftMarginWidth(
                 viewSize: geo.size,
                 streamSize: viewModel.streamSize,
@@ -118,19 +122,26 @@ struct SessionControlsOverlay: View {
                 .padding(.trailing, effectiveCoveredRight)
                 .padding(.bottom, max(geo.safeAreaInsets.bottom, 8) + 6)
 
-                // Landscape: 72pt black-margin quick rail (when sidebar collapsed)
+                // Landscape: see-through quick rail on the right edge, or its folded tab
                 // Portrait: edge-snapping floating ball (when sidebar collapsed)
                 if !viewModel.showControlPanel {
                     if isLandscape {
                         HStack(spacing: 0) {
                             Spacer()
-                            RightQuickRail(
-                                viewModel: viewModel,
-                                width: railWidth,
-                                topInset: max(geo.safeAreaInsets.top, 10),
-                                bottomInset: max(geo.safeAreaInsets.bottom, 10)
-                            )
+                            if railCollapsed {
+                                QuickRailHandle {
+                                    viewModel.triggerLightHaptic()
+                                    railCollapsed = false
+                                }
+                            } else {
+                                RightQuickRail(viewModel: viewModel, width: railWidth) {
+                                    viewModel.triggerLightHaptic()
+                                    railCollapsed = true
+                                }
+                            }
                         }
+                        .padding(.trailing, geo.safeAreaInsets.trailing)
+                        .padding(.vertical, max(geo.safeAreaInsets.top, geo.safeAreaInsets.bottom, 8))
                         .ignoresSafeArea()
                     } else {
                         floatingBall(in: geo)
@@ -273,11 +284,44 @@ struct SessionControlsOverlay: View {
 
 // MARK: - Landscape Right Quick Rail (Multi-Display Swipe + 4 Quick Actions)
 
+/// A rectangle rounded on its leading side only: a panel docked to the trailing edge.
+private struct LeadingRoundedShape: Shape {
+    var radius: CGFloat
+
+    func path(in rect: CGRect) -> Path {
+        Path(UIBezierPath(
+            roundedRect: rect,
+            byRoundingCorners: [.topLeft, .bottomLeft],
+            cornerRadii: CGSize(width: radius, height: radius)
+        ).cgPath)
+    }
+}
+
+/// The landscape quick rail folded away: a small see-through tab on the right edge.
+private struct QuickRailHandle: View {
+    let onExpand: () -> Void
+
+    var body: some View {
+        Button(action: onExpand) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 24, height: 76)
+                .background(Color.black.opacity(0.5), in: LeadingRoundedShape(radius: 12))
+                .overlay(LeadingRoundedShape(radius: 12).stroke(Color.white.opacity(0.18), lineWidth: 0.5))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("展开快捷栏")
+    }
+}
+
+/// A see-through panel on the right edge (the picture shows through), folded into
+/// QuickRailHandle by its last button.
 private struct RightQuickRail: View {
     @ObservedObject var viewModel: SessionViewModel
     let width: CGFloat
-    let topInset: CGFloat
-    let bottomInset: CGFloat
+    let onCollapse: () -> Void
 
     @State private var swipeTriggered = false
 
@@ -287,7 +331,7 @@ private struct RightQuickRail: View {
     }
 
     var body: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 2) {
             if displays.count > 1 {
                 Button {
                     viewModel.switchDisplayBySwipe(deltaY: -64)
@@ -309,8 +353,6 @@ private struct RightQuickRail: View {
                 .buttonStyle(.plain)
             }
 
-            Spacer(minLength: 0)
-
             railButton(
                 systemName: "slider.horizontal.3",
                 label: "操作",
@@ -319,8 +361,6 @@ private struct RightQuickRail: View {
                 viewModel.triggerLightHaptic()
                 viewModel.showControlPanel = true
             }
-
-            Spacer(minLength: 0)
 
             railButton(
                 systemName: "keyboard",
@@ -337,8 +377,6 @@ private struct RightQuickRail: View {
                 }
             }
 
-            Spacer(minLength: 0)
-
             railButton(
                 systemName: "desktopcomputer",
                 label: "显示桌面",
@@ -346,8 +384,6 @@ private struct RightQuickRail: View {
             ) {
                 viewModel.sendShowDesktop()
             }
-
-            Spacer(minLength: 0)
 
             railButton(
                 systemName: "rectangle.3.group",
@@ -357,14 +393,25 @@ private struct RightQuickRail: View {
                 viewModel.sendShowAllWindows()
             }
 
-            Spacer(minLength: 0)
+
+            Button(action: onCollapse) {
+                HStack(spacing: 2) {
+                    Text("收起")
+                    Image(systemName: "chevron.right")
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.8))
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .padding(.top, topInset)
-        .padding(.bottom, bottomInset)
+        .padding(.vertical, 6)
         .padding(.horizontal, 4)
         .frame(width: width)
-        .frame(maxHeight: .infinity)
-        .background(Color.black)
+        .background(Color.black.opacity(0.5), in: LeadingRoundedShape(radius: 16))
+        .overlay(LeadingRoundedShape(radius: 16).stroke(Color.white.opacity(0.18), lineWidth: 0.5))
         .contentShape(Rectangle())
         .highPriorityGesture(
             DragGesture(minimumDistance: 12)

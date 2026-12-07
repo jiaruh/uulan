@@ -12,6 +12,8 @@ data class MobileControlPrefs(
     val naturalScroll: Boolean = true,
     val hapticFeedback: Boolean = true,
     val keepScreenOn: Boolean = true,
+    /** Landscape: the quick rail is folded into a small handle on the right edge. */
+    val quickRailCollapsed: Boolean = false,
 )
 
 class MobilePrefsStore(context: Context) {
@@ -24,6 +26,7 @@ class MobilePrefsStore(context: Context) {
         naturalScroll = prefs.getBoolean(KEY_NATURAL_SCROLL, true),
         hapticFeedback = prefs.getBoolean(KEY_HAPTIC, true),
         keepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true),
+        quickRailCollapsed = prefs.getBoolean(KEY_QUICK_RAIL_COLLAPSED, false),
     )
 
     fun save(value: MobileControlPrefs) {
@@ -33,6 +36,7 @@ class MobilePrefsStore(context: Context) {
             .putBoolean(KEY_NATURAL_SCROLL, value.naturalScroll)
             .putBoolean(KEY_HAPTIC, value.hapticFeedback)
             .putBoolean(KEY_KEEP_SCREEN_ON, value.keepScreenOn)
+            .putBoolean(KEY_QUICK_RAIL_COLLAPSED, value.quickRailCollapsed)
             .apply()
     }
 
@@ -42,5 +46,6 @@ class MobilePrefsStore(context: Context) {
         private const val KEY_NATURAL_SCROLL = "natural_scroll"
         private const val KEY_HAPTIC = "haptic"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
+        private const val KEY_QUICK_RAIL_COLLAPSED = "quick_rail_collapsed"
     }
 }
