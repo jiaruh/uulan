@@ -33,6 +33,9 @@ pub const PRIVACY_ON: u8 = 1;
 pub const PRIVACY_UNSUPPORTED: u8 = 2;
 /// Client -> host: please send the files on your clipboard over the file connection.
 pub const T_FILE_PULL: u8 = 0x21;
+/// Host -> client: u8 1 = the lock screen, sign-in screen or a UAC prompt is up and this host
+/// can't capture it (it isn't the system service), 0 = the desktop is back.
+pub const T_SECURE_DESKTOP: u8 = 0x22;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 

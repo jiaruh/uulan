@@ -21,6 +21,10 @@ pub struct SessionRequest {
     pub bitrate_override: Option<u32>,
 }
 
+/// T_SECURE_DESKTOP: what the viewer shows while the host can't capture its lock screen.
+pub const SECURE_DESKTOP_NOTICE: &str =
+    "对方电脑锁屏了或弹出了 UAC 授权窗口，要在对方电脑上安装 uulan 系统服务才能看到和操作";
+
 /// Why the host closed the session (T_BYE).
 pub fn bye_message(code: u8) -> &'static str {
     match code {

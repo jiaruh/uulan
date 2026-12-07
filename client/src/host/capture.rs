@@ -10,7 +10,7 @@ use anyhow::{anyhow, Context, Result};
 use std::mem::ManuallyDrop;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -82,6 +82,19 @@ struct Vp {
     next: usize,
 }
 
+/// Desktop Duplication refused: the lock screen, the sign-in screen or a UAC prompt is up, and
+/// only a SYSTEM process (the system service) may capture that desktop.
+#[derive(Debug)]
+pub struct SecureDesktop;
+
+impl std::fmt::Display for SecureDesktop {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("the lock screen / UAC prompt is up: only the system service can capture it")
+    }
+}
+
+impl std::error::Error for SecureDesktop {}
+
 pub struct Capture {
     pub device: ID3D11Device,
     ctx: ID3D11DeviceContext,
@@ -102,6 +115,8 @@ pub struct Capture {
     pub native: (u32, u32),
     qpc_freq: i64,
     lost_logged: bool,
+    /// Capture is lost to the lock screen / a UAC prompt (SecureDesktop), not just paused.
+    pub secure_desktop: bool,
     /// For the log: how setup went ("device reused, duplication 40 ms").
     pub setup: String,
 }
@@ -138,10 +153,13 @@ impl Capture {
                 native: ((r.right - r.left) as u32, (r.bottom - r.top) as u32),
                 qpc_freq: freq.max(1),
                 lost_logged: false,
+                secure_desktop: false,
                 setup: String::new(),
             };
             super::desktop::follow();
-            c.duplicate().context("Desktop Duplication")?;
+            if let Err(e) = c.duplicate() {
+                return Err(if e.is::<SecureDesktop>() { e } else { e.context("Desktop Duplication") });
+            }
             c.setup = format!(
                 "device {} {} ms, duplication {} ms",
                 if reused { "reused" } else { "created" },
@@ -159,7 +177,14 @@ impl Capture {
                 .DuplicateOutput1(&self.device, 0, &[DXGI_FORMAT_B8G8R8A8_UNORM])
                 .or_else(|_| self.output.DuplicateOutput(&self.device)),
             Err(_) => self.output.DuplicateOutput(&self.device),
-        }?;
+        }
+        .map_err(|e| {
+            if e.code() == E_ACCESSDENIED && !super::system_mode() {
+                anyhow::Error::new(SecureDesktop)
+            } else {
+                e.into()
+            }
+        })?;
         let desc = dup.GetDesc();
         self.rotation = desc.Rotation;
         if let Ok(od) = self.output.GetDesc() {
@@ -182,6 +207,7 @@ impl Capture {
                 // The system host: the lock screen / UAC prompt is on another desktop.
                 super::desktop::follow();
                 if let Err(e) = self.duplicate() {
+                    self.secure_desktop = e.is::<SecureDesktop>();
                     if !self.lost_logged {
                         super::log(format!("capture unavailable, retrying: {e}"));
                         self.lost_logged = true;
@@ -191,6 +217,7 @@ impl Capture {
                 }
                 super::log("capture resumed");
                 self.lost_logged = false;
+                self.secure_desktop = false;
             }
             let dup = self.dup.clone().unwrap();
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();

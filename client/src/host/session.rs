@@ -344,7 +344,8 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         Ok(i) => i,
         Err(e) => {
             log(format!("failed to start: {e:#}"));
-            ack_error(&mut rd, 3);
+            // 4: the viewer says how to fix it (install the system service).
+            ack_error(&mut rd, if e.is::<super::capture::SecureDesktop>() { 4 } else { 3 });
             session.stop("start failed", 0);
             server.finished(&session);
             return;
@@ -785,9 +786,33 @@ fn video_loop(
             Some(_) => next_due.saturating_duration_since(Instant::now()).as_millis() as u32,
             None => 16,
         };
-        if let Some(t) = cap.acquire(timeout)? {
+        let got = cap.acquire(timeout)?;
+        if cap.secure_desktop != secure_desktop {
+            secure_desktop = cap.secure_desktop;
+            ctl.send(T_SECURE_DESKTOP, &[secure_desktop as u8]);
+            log(if secure_desktop {
+                "lock screen / UAC prompt up: the viewer can't see it without the system service"
+            } else {
+                "back on the desktop"
+            });
+        }
+        if let Some(t) = got {
             pending = Some(t);
             ctl.cap_frames.fetch_add(1, Relaxed);
+        } else if !cap.has_image() && !cold_snapshot_tried {
+            cold_snapshot_tried = true;
+            // GDI reads this thread's desktop: be on the input one (the lock screen, a UAC
+            // prompt) so the first picture is what the screen shows.
+            super::desktop::follow();
+            match cap.snapshot() {
+                Ok(Some(t)) => {
+                    pending = Some(t);
+                    ctl.cap_frames.fetch_add(1, Relaxed);
+                    log("capture: cold-start GDI snapshot captured");
+                }
+                Ok(None) => {}
+                Err(e) => log(format!("capture: cold-start GDI snapshot skipped: {e:#}")),
+            }
         }
         if ctl.keyframe.swap(false, Relaxed) {
             enc.request_keyframe();

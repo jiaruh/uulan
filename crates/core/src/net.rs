@@ -112,6 +112,8 @@ pub enum Event {
     Bye(u8),
     /// Privacy screen state on the host (PRIVACY_*).
     Privacy(u8),
+    /// The host shows its lock screen / a UAC prompt and can't capture it (T_SECURE_DESKTOP).
+    SecureDesktop(bool),
     Disconnected(String),
 }
 
@@ -855,6 +857,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         0 => {}
         1 => bail!("密码错误 (wrong password)"),
         2 => bail!("版本不匹配：请把被控端和控制端更新到同一版本 (protocol mismatch)"),
+        4 => bail!("{}", crate::session::SECURE_DESKTOP_NOTICE),
         _ => bail!("被控端无法开始采集/编码：检查它的屏幕录制权限，或显示器是否可用 (host failed to start capture)"),
     }
     let parse = || -> Option<SessionInfo> {

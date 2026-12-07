@@ -920,6 +920,8 @@ impl Ui {
                     // Live target_fps / target_kbps are already stored atomically on Stats by tcp-rx.
                 }
                 Event::Bye(code) => self.bye.set(Some(code)),
+                Event::SecureDesktop(true) => self.set_notice(crate::session::SECURE_DESKTOP_NOTICE),
+                Event::SecureDesktop(false) => {}
                 Event::Privacy(state) => {
                     let on = state == crate::proto::PRIVACY_ON;
                     let was = self.privacy.replace(on);
@@ -2007,6 +2009,11 @@ unsafe extern "system" fn video_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpara
     }
 }
 
+/// How long a notice stays up: 4 s, longer for a long one (about 7 characters a second).
+fn notice_time(text: &str) -> Duration {
+    Duration::from_millis((text.chars().count() as u64 * 150).clamp(4_000, 12_000))
+}
+
 fn track_leave(hwnd: HWND, nonclient: bool) {
     let mut tme = TRACKMOUSEEVENT {
         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -2230,7 +2237,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
-                let expired = ui.notice.borrow().as_ref().is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(4));
+                let expired = ui.notice.borrow().as_ref().is_some_and(|(n, t)| t.elapsed() > notice_time(n));
                 if expired && !ui.pending.get() {
                     ui.clear_notice();
                 }

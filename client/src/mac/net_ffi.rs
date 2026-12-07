@@ -67,6 +67,8 @@ const EV_CLIPBOARD: u32 = 3;
 const EV_PRIVACY: u32 = 4;
 const EV_STREAM_SIZE: u32 = 5;
 const EV_CLOSED: u32 = 6;
+const EV_CLIPBOARD_FILES: u32 = 7;
+const EV_NOTICE: u32 = 8;
 
 type FrameCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, id: u32, key: bool);
 type EventCb =
@@ -241,7 +243,10 @@ pub unsafe extern "C" fn uulan_net_start(
                         send(EV_CLOSED, 0, 0, 0, 0, 0, msg.as_bytes());
                         break;
                     }
-                    Event::StreamTargets { .. } => {}
+                    Event::SecureDesktop(true) => {
+                        send(EV_NOTICE, 0, 0, 0, 0, 0, uulan_core::session::SECURE_DESKTOP_NOTICE.as_bytes())
+                    }
+                    Event::SecureDesktop(false) | Event::StreamTargets { .. } => {}
                 }
             }
         });
