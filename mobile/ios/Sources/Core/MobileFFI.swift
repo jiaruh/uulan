@@ -1,0 +1,424 @@
+import Foundation
+import UulanAppleCore
+import UulanMobileFFI
+
+// MARK: - Discovered & Saved Config Models (matching uulan_mobile.h JSON)
+
+struct DiscoveredHost: Identifiable, Equatable, Codable {
+    var addr: String
+    var port: UInt16
+    var version: Int
+    var name: String
+    var os: UInt8
+    var via: String?
+    var macVia: String?
+    var displays: [DiscoveredDisplay]
+
+    var id: String { "\(addr):\(port)" }
+    var isWindows: Bool { os == P.osWindows }
+    var osLabel: String { isWindows ? "Windows" : "macOS" }
+
+    enum CodingKeys: String, CodingKey {
+        case addr, port, version, name, os, via
+        case macVia = "mac_via"
+        case displays
+    }
+
+    init(
+        addr: String,
+        port: UInt16 = 47800,
+        version: Int = 2,
+        name: String,
+        os: UInt8 = P.osMac,
+        via: String? = nil,
+        macVia: String? = nil,
+        displays: [DiscoveredDisplay] = []
+    ) {
+        self.addr = addr
+        self.port = port
+        self.version = version
+        self.name = name
+        self.os = os
+        self.via = via
+        self.macVia = macVia
+        self.displays = displays
+    }
+}
+
+struct DiscoveredDisplay: Identifiable, Equatable, Codable {
+    var id: UInt32
+    var width: Int
+    var height: Int
+    var main: Bool
+    var name: String
+}
+
+struct SavedHostEntry: Identifiable, Equatable, Codable {
+    var addr: String
+    var port: UInt16
+    var name: String
+    var password: String
+    var displayId: UInt32
+    var lastUsed: UInt64
+    var os: UInt8?
+
+    var id: String { "\(addr):\(port)" }
+    var isWindows: Bool { os == P.osWindows }
+
+    enum CodingKeys: String, CodingKey {
+        case addr, port, name, password
+        case displayId = "display_id"
+        case lastUsed = "last_used"
+        case os
+    }
+
+    init(
+        addr: String,
+        port: UInt16 = 47800,
+        name: String = "",
+        password: String = "",
+        displayId: UInt32 = 0,
+        lastUsed: UInt64 = 0,
+        os: UInt8? = nil
+    ) {
+        self.addr = addr
+        self.port = port
+        self.name = name
+        self.password = password
+        self.displayId = displayId
+        self.lastUsed = lastUsed
+        self.os = os
+    }
+}
+
+struct DesktopConfigSettings: Equatable, Codable {
+    var resolution: String = "R1440"
+    var fps: Int = 120
+    var quality: String = "Ultra"
+    var customMbps: Int = 80
+    var codec: String = "Auto"
+    var chroma444: Bool = false
+    var audio: Bool = true
+    var clipboard: Bool = true
+    var cursorInVideo: Bool = false
+    var swapCtrlCmd: Bool = true
+    var fullscreen: Bool = false
+    var vsync: Bool = false
+    var showStats: Bool = true
+    var showToolbar: Bool = true
+    var edgePos: Double = 0.5
+
+    enum CodingKeys: String, CodingKey {
+        case resolution, fps, quality
+        case customMbps = "custom_mbps"
+        case codec
+        case chroma444 = "chroma_444"
+        case audio, clipboard
+        case cursorInVideo = "cursor_in_video"
+        case swapCtrlCmd = "swap_ctrl_cmd"
+        case fullscreen, vsync
+        case showStats = "show_stats"
+        case showToolbar = "show_toolbar"
+        case edgePos = "edge_pos"
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? "R1440"
+        fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 120
+        quality = try c.decodeIfPresent(String.self, forKey: .quality) ?? "Ultra"
+        customMbps = try c.decodeIfPresent(Int.self, forKey: .customMbps) ?? 80
+        codec = try c.decodeIfPresent(String.self, forKey: .codec) ?? "Auto"
+        chroma444 = try c.decodeIfPresent(Bool.self, forKey: .chroma444) ?? false
+        audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? true
+        clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? true
+        cursorInVideo = try c.decodeIfPresent(Bool.self, forKey: .cursorInVideo) ?? false
+        swapCtrlCmd = try c.decodeIfPresent(Bool.self, forKey: .swapCtrlCmd) ?? true
+        fullscreen = try c.decodeIfPresent(Bool.self, forKey: .fullscreen) ?? false
+        vsync = try c.decodeIfPresent(Bool.self, forKey: .vsync) ?? false
+        showStats = try c.decodeIfPresent(Bool.self, forKey: .showStats) ?? true
+        showToolbar = try c.decodeIfPresent(Bool.self, forKey: .showToolbar) ?? true
+        edgePos = try c.decodeIfPresent(Double.self, forKey: .edgePos) ?? 0.5
+    }
+
+    var connectionSettings: UulanConnectionSettings {
+        var s = UulanConnectionSettings()
+        s.resolution = UulanResolution(rawValue: resolution) ?? .r1440
+        s.fps = fps
+        s.quality = UulanQuality(rawValue: quality) ?? .ultra
+        s.customMbps = customMbps
+        s.codec = UulanCodecPref(rawValue: codec) ?? .auto
+        s.chroma444 = chroma444
+        s.audio = audio
+        s.clipboard = clipboard
+        s.cursorInVideo = cursorInVideo
+        s.swapCtrlCmd = swapCtrlCmd
+        return s
+    }
+
+    mutating func apply(_ s: UulanConnectionSettings) {
+        resolution = s.resolution.rawValue
+        fps = s.fps
+        quality = s.quality.rawValue
+        customMbps = s.customMbps
+        codec = s.codec.rawValue
+        chroma444 = s.chroma444
+        audio = s.audio
+        clipboard = s.clipboard
+        cursorInVideo = s.cursorInVideo
+        swapCtrlCmd = s.swapCtrlCmd
+    }
+}
+
+struct DesktopHostConfig: Equatable, Codable {
+    var enabled: Bool = false
+    var password: String = ""
+    var port: UInt16 = 47800
+}
+
+struct DesktopUiConfig: Equatable, Codable {
+    var closeToTray: Bool = true
+    var hideDuringSession: Bool = true
+    var appearance: String = "System"
+
+    enum CodingKeys: String, CodingKey {
+        case closeToTray = "close_to_tray"
+        case hideDuringSession = "hide_during_session"
+        case appearance
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        closeToTray = try c.decodeIfPresent(Bool.self, forKey: .closeToTray) ?? true
+        hideDuringSession = try c.decodeIfPresent(Bool.self, forKey: .hideDuringSession) ?? true
+        appearance = try c.decodeIfPresent(String.self, forKey: .appearance) ?? "System"
+    }
+}
+
+struct UulanMobileConfig: Equatable, Codable {
+    var settings: DesktopConfigSettings = DesktopConfigSettings()
+    var hosts: [SavedHostEntry] = []
+    var host: DesktopHostConfig = DesktopHostConfig()
+    var ui: DesktopUiConfig = DesktopUiConfig()
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        settings = try c.decodeIfPresent(DesktopConfigSettings.self, forKey: .settings) ?? DesktopConfigSettings()
+        hosts = try c.decodeIfPresent([SavedHostEntry].self, forKey: .hosts) ?? []
+        host = try c.decodeIfPresent(DesktopHostConfig.self, forKey: .host) ?? DesktopHostConfig()
+        ui = try c.decodeIfPresent(DesktopUiConfig.self, forKey: .ui) ?? DesktopUiConfig()
+    }
+}
+
+// MARK: - Mobile FFI Bridge
+
+enum MobileBridge {
+    private static var initialized = false
+    private static let lock = NSLock()
+
+    static var downloadDirectoryURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return docs.appendingPathComponent("Downloads", isDirectory: true)
+    }
+
+    static var dataDirectoryURL: URL {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        return support.appendingPathComponent("uulan", isDirectory: true)
+    }
+
+    static func initialize() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !initialized else { return }
+        initialized = true
+
+        try? FileManager.default.createDirectory(at: dataDirectoryURL, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: downloadDirectoryURL, withIntermediateDirectories: true)
+
+        UulanViewerFFI.shared = makeViewerFFI()
+        uulan_mobile_init(dataDirectoryURL.path, downloadDirectoryURL.path)
+    }
+
+    private static func takeString(_ p: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let p else { return nil }
+        defer { uulan_free_string(p) }
+        return String(cString: p)
+    }
+
+    private static func makeViewerFFI() -> UulanViewerFFI {
+        UulanViewerFFI(
+            connect: { json in
+                var err: UnsafeMutablePointer<CChar>?
+                guard let h = uulan_net_connect(json, &err) else {
+                    return .failure(ViewerError(takeString(err) ?? "连接失败"))
+                }
+                return .success(h)
+            },
+            info: { h in takeString(uulan_net_info(h)) },
+            start: { h, ctx, onFrame, onEvent, onRelease in
+                uulan_net_start(h, ctx, onFrame, onEvent, onRelease)
+            },
+            close: { h in uulan_net_close(h) },
+            freeHandle: { h in uulan_net_free(h) },
+            key: { h, sc, down in uulan_net_key(h, sc, down) },
+            isPaste: { h, sc in uulan_net_is_paste(h, sc) },
+            mouseMove: { h, x, y in uulan_net_mouse_move(h, x, y) },
+            mouseRelative: { h, dx, dy in uulan_net_mouse_relative(h, dx, dy) },
+            mouseButton: { h, b, down, x, y, atCurrent in uulan_net_mouse_button(h, b, down, x, y, atCurrent) },
+            scroll: { h, dx, dy in uulan_net_scroll(h, dx, dy) },
+            releaseAll: { h in uulan_net_release_all(h) },
+            clipboard: { h, text in uulan_net_clipboard(h, text) },
+            clipboardFiles: { h, clipJson in uulan_net_clipboard_files(h, clipJson) },
+            withdrawClipboardFiles: { h in uulan_net_withdraw_clipboard_files(h) },
+            viewport: { h, w, hgt in uulan_net_viewport(h, w, hgt) },
+            visible: { h, vis in uulan_net_visible(h, vis) },
+            privacy: { h, on in uulan_net_privacy(h, on) },
+            filePull: { h in uulan_net_file_pull(h) },
+            requestKeyframe: { h, throttled in uulan_net_request_keyframe(h, throttled) },
+            stats: { h in
+                var frames: UInt64 = 0, bytes: UInt64 = 0, rtt: UInt64 = 0
+                uulan_net_stats(h, &frames, &bytes, &rtt)
+                return ViewerStats(frames: Int(frames), bytes: Int(bytes), rttUs: rtt)
+            },
+            audioFormat: { h in
+                var rate: UInt32 = 0, ch: UInt16 = 0
+                return uulan_net_audio_format(h, &rate, &ch) ? (Int(rate), Int(ch)) : nil
+            },
+            audioPop: { h, out, n, prebufferMs in
+                uulan_net_audio_pop(h, out, n, prebufferMs)
+            },
+            clipDecode: { bytes in
+                bytes.withUnsafeBufferPointer { buf in
+                    takeString(uulan_clip_decode(buf.baseAddress, buf.count))
+                }
+            },
+            offerViewerFiles: { viewerId, json in
+                takeString(uulan_viewer_offer_files(viewerId, json))
+            },
+            clearViewerFiles: { viewerId in
+                uulan_viewer_clear_files(viewerId)
+            },
+            connectViewerFileLink: { viewerId, host, port, token in
+                var err: UnsafeMutablePointer<CChar>?
+                guard uulan_viewer_file_connect(viewerId, host, port, token, &err) else {
+                    return .failure(ViewerError(takeString(err) ?? "无法建立文件连接"))
+                }
+                return .success(())
+            },
+            closeViewerFileLink: { viewerId in
+                uulan_viewer_file_close(viewerId)
+            },
+            fetchViewerClip: { viewerId, clip in
+                takeString(uulan_files_fetch(viewerId, clip))
+            },
+            listViewerClip: { viewerId, clip in
+                takeString(uulan_files_list_clip(viewerId, clip))
+            }
+        )
+    }
+
+    // MARK: - Config & Discovery
+
+    static func loadConfig() -> UulanMobileConfig {
+        initialize()
+        guard let text = takeString(uulan_mobile_config_load()),
+              let data = text.data(using: .utf8),
+              let cfg = try? JSONDecoder().decode(UulanMobileConfig.self, from: data)
+        else { return UulanMobileConfig() }
+        return cfg
+    }
+
+    @discardableResult
+    static func saveConfig(_ config: UulanMobileConfig) -> Bool {
+        initialize()
+        guard let data = try? JSONEncoder().encode(config),
+              let json = String(data: data, encoding: .utf8)
+        else { return false }
+        return uulan_mobile_config_save(json)
+    }
+
+    static func discover(port: UInt16 = 47800, saved: [SavedHostEntry] = [], timeoutMs: UInt32 = 800) -> [DiscoveredHost] {
+        initialize()
+        let savedPairs = saved.map { ["addr": $0.addr, "port": Int($0.port)] as [String: Any] }
+        let savedJson: String? = (try? JSONSerialization.data(withJSONObject: savedPairs)).flatMap { String(data: $0, encoding: .utf8) }
+        let raw: String?
+        if let savedJson {
+            raw = savedJson.withCString { ptr in takeString(uulan_mobile_discover(port, ptr, timeoutMs)) }
+        } else {
+            raw = takeString(uulan_mobile_discover(port, nil, timeoutMs))
+        }
+        guard let raw, let data = raw.data(using: .utf8),
+              let hosts = try? JSONDecoder().decode([DiscoveredHost].self, from: data)
+        else { return [] }
+        return hosts
+    }
+
+    static func combos(hostOS: UInt8) -> [UulanRemoteCombo] {
+        initialize()
+        if let raw = takeString(uulan_mobile_combos(hostOS)),
+           let arr = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? [[String: Any]] {
+            let parsed = arr.compactMap { o -> UulanRemoteCombo? in
+                guard let idx = (o["index"] as? NSNumber)?.intValue,
+                      let label = o["label"] as? String,
+                      let keys = o["keys"] as? String,
+                      let scs = o["scancodes"] as? [NSNumber] else { return nil }
+                return UulanRemoteCombo(id: idx, label: label, keys: keys, scancodes: scs.map(\.uint16Value))
+            }
+            if !parsed.isEmpty { return parsed }
+        }
+        return UulanRemoteCombos.combos(forHostOS: hostOS)
+    }
+
+    // MARK: - File Connection & Transfers
+
+    static func bindViewer(viewerId: UInt64, sessionHandle: OpaquePointer?) {
+        guard let sessionHandle else { return }
+        uulan_viewer_bind_net(viewerId, sessionHandle)
+    }
+
+    static func listDirectory(viewerId: UInt64, path: String, hidden: Bool = false) -> RemoteDirectoryListing? {
+        guard let raw = path.withCString({ takeString(uulan_files_list_dir(viewerId, $0, hidden)) }) else {
+            return nil
+        }
+        return RemoteDirectoryListing.parse(json: raw)
+    }
+
+    static func downloadFiles(viewerId: UInt64, paths: [String]) -> Bool {
+        guard !paths.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: paths),
+              let json = String(data: data, encoding: .utf8)
+        else { return false }
+        return json.withCString { uulan_files_download(viewerId, $0) }
+    }
+
+    static func sendFiles(viewerId: UInt64, paths: [String]) -> Bool {
+        guard !paths.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: paths),
+              let json = String(data: data, encoding: .utf8)
+        else { return false }
+        return json.withCString { uulan_files_send(viewerId, $0) }
+    }
+
+    static func cancelRecv(viewerId: UInt64) -> Bool {
+        uulan_files_cancel_recv(viewerId)
+    }
+
+    static func cancelAll(viewerId: UInt64) -> Bool {
+        uulan_files_cancel_all(viewerId)
+    }
+
+    static func transferStatus(viewerId: UInt64) -> [TransferRowModel] {
+        guard let json = takeString(uulan_files_transfer_status(viewerId)),
+              let rows = TransferRowModel.parseArray(json: json)
+        else { return [] }
+        return rows
+    }
+}

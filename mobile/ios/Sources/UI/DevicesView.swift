@@ -1,0 +1,408 @@
+import SwiftUI
+import UulanAppleCore
+
+private struct ConnectTarget: Identifiable {
+    let id = UUID()
+    let title: String
+    let address: String
+    let port: UInt16
+    let os: UInt8?
+    let displays: [DiscoveredDisplay]
+    let savedPassword: String
+}
+
+struct DevicesView: View {
+    @ObservedObject var appState: AppState
+
+    @State private var manualAddress = ""
+    @State private var manualPassword = ""
+    @State private var rememberManualPassword = true
+    @State private var showManualPassword = false
+    @State private var selectedTarget: ConnectTarget?
+
+    private var currentPreset: ConnectionPreset? {
+        let s = appState.connectionSettings
+        if s.resolution == .r1080 && s.fps == 60 && s.quality == .high && s.codec == .h264 && !s.chroma444 {
+            return .officeSmooth
+        }
+        if s.resolution == .r1440 && s.fps == 120 && s.quality == .ultra && s.codec == .auto && !s.chroma444 {
+            return .balanced120
+        }
+        if s.resolution == .r1440 && s.fps == 90 && s.quality == .original && s.codec == .auto && s.chroma444 {
+            return .crispText444
+        }
+        return nil
+    }
+
+    var body: some View {
+        List {
+            manualConnectSection
+            presetsSection
+            discoveredSection
+            if !appState.config.hosts.isEmpty {
+                recentHostsSection
+            }
+        }
+        .navigationTitle("设备")
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    appState.refreshDiscovery()
+                } label: {
+                    if appState.isDiscovering {
+                        ProgressView()
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .disabled(appState.isDiscovering)
+            }
+        }
+        .refreshable {
+            appState.refreshDiscovery()
+        }
+        .onAppear {
+            if appState.discoveredHosts.isEmpty {
+                appState.refreshDiscovery()
+            }
+            if manualAddress.isEmpty, let first = appState.config.hosts.first {
+                manualAddress = first.port == 47800 ? first.addr : "\(first.addr):\(first.port)"
+                if !first.password.isEmpty {
+                    manualPassword = first.password
+                }
+            }
+        }
+        .sheet(item: $selectedTarget) { target in
+            ConnectSheet(appState: appState, target: target)
+        }
+    }
+
+    private var manualConnectSection: some View {
+        Section {
+            HStack {
+                Image(systemName: "network")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22)
+                TextField("IP 地址或 IP:端口（默认 47800）", text: $manualAddress)
+                    .keyboardType(.URL)
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onChange(of: manualAddress) { newValue in
+                        if let parsed = AppState.parseAddress(newValue),
+                           let saved = appState.savedHost(addr: parsed.host, port: parsed.port),
+                           !saved.password.isEmpty {
+                            manualPassword = saved.password
+                        }
+                    }
+            }
+
+            HStack {
+                Image(systemName: "key")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22)
+                Group {
+                    if showManualPassword {
+                        TextField("连接密码", text: $manualPassword)
+                    } else {
+                        SecureField("连接密码", text: $manualPassword)
+                    }
+                }
+                .autocorrectionDisabled()
+                .textInputAutocapitalization(.never)
+
+                Button {
+                    showManualPassword.toggle()
+                } label: {
+                    Image(systemName: showManualPassword ? "eye.slash" : "eye")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+
+            Toggle("记住密码", isOn: $rememberManualPassword)
+
+            Button {
+                appState.connect(
+                    rawAddress: manualAddress,
+                    password: manualPassword,
+                    rememberPassword: rememberManualPassword
+                )
+            } label: {
+                Label("直连设备", systemImage: "play.fill")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(
+                manualAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    || manualPassword.isEmpty
+                    || appState.isConnecting
+            )
+        } header: {
+            Text("手动直连")
+        } footer: {
+            Text("仅限可信局域网直连，不经过中转服务器。")
+        }
+    }
+
+    private var presetsSection: some View {
+        Section("连接预设") {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 10) {
+                    ForEach(ConnectionPreset.allCases) { preset in
+                        let selected = currentPreset == preset
+                        Button {
+                            var next = appState.connectionSettings
+                            preset.apply(to: &next)
+                            appState.connectionSettings = next
+                        } label: {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(preset.title)
+                                    .font(.subheadline.weight(.semibold))
+                                Text(preset.subtitle)
+                                    .font(.caption2)
+                                    .foregroundStyle(selected ? .white.opacity(0.85) : .secondary)
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                selected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
+                                in: RoundedRectangle(cornerRadius: 10)
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 10)
+                                    .stroke(selected ? Color.clear : Color.secondary.opacity(0.2), lineWidth: 1)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+            .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
+        }
+    }
+
+    private var discoveredSection: some View {
+        Section {
+            if appState.discoveredHosts.isEmpty {
+                HStack(spacing: 10) {
+                    if appState.isDiscovering {
+                        ProgressView()
+                        Text("正在搜索局域网设备…")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Image(systemName: "wifi")
+                            .foregroundStyle(.secondary)
+                        Text("未发现局域网设备，请确认被控端已打开「允许被控」")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 6)
+            } else {
+                ForEach(appState.discoveredHosts) { host in
+                    let saved = appState.savedHost(addr: host.addr, port: host.port)
+                    Button {
+                        selectedTarget = ConnectTarget(
+                            title: host.name.isEmpty ? host.addr : host.name,
+                            address: host.addr,
+                            port: host.port,
+                            os: host.os,
+                            displays: host.displays,
+                            savedPassword: saved?.password ?? ""
+                        )
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: host.isWindows ? "pc" : "desktopcomputer")
+                                .font(.title2)
+                                .foregroundStyle(Color.accentColor)
+                                .frame(width: 32)
+
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text(host.name.isEmpty ? host.addr : host.name)
+                                        .font(.headline)
+                                        .foregroundStyle(.primary)
+                                    if saved != nil && !(saved?.password.isEmpty ?? true) {
+                                        Text("已记密码")
+                                            .font(.caption2)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.accentColor.opacity(0.14), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                                Text("\(host.osLabel) · \(host.port == 47800 ? host.addr : "\(host.addr):\(host.port)")")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                if let mainDisp = host.displays.first(where: { $0.main }) ?? host.displays.first {
+                                    Text("\(mainDisp.width)×\(mainDisp.height)\(host.displays.count > 1 ? " 等 \(host.displays.count) 块屏" : "")")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+        } header: {
+            Text("局域网发现（UDP 47802）")
+        }
+    }
+
+    private var recentHostsSection: some View {
+        Section("最近连接") {
+            ForEach(appState.config.hosts) { item in
+                Button {
+                    if !item.password.isEmpty {
+                        appState.connect(
+                            rawAddress: "\(item.addr):\(item.port)",
+                            password: item.password,
+                            displayId: item.displayId,
+                            rememberPassword: true
+                        )
+                    } else {
+                        selectedTarget = ConnectTarget(
+                            title: item.name.isEmpty ? item.addr : item.name,
+                            address: item.addr,
+                            port: item.port,
+                            os: item.os,
+                            displays: [],
+                            savedPassword: ""
+                        )
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: item.isWindows ? "pc" : "desktopcomputer")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 28)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.name.isEmpty ? item.addr : item.name)
+                                .foregroundStyle(.primary)
+                            Text(item.port == 47800 ? item.addr : "\(item.addr):\(item.port)")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if !item.password.isEmpty {
+                            Text("一键直连")
+                                .font(.caption)
+                                .foregroundStyle(Color.accentColor)
+                        } else {
+                            Text("需输密码")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                .swipeActions(edge: .trailing) {
+                    Button(role: .destructive) {
+                        appState.forgetHost(item)
+                    } label: {
+                        Label("删除", systemImage: "trash")
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct ConnectSheet: View {
+    @ObservedObject var appState: AppState
+    let target: ConnectTarget
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var password: String
+    @State private var rememberPassword = true
+    @State private var selectedDisplayId: UInt32
+    @State private var settings: UulanConnectionSettings
+
+    init(appState: AppState, target: ConnectTarget) {
+        self.appState = appState
+        self.target = target
+        self._password = State(initialValue: target.savedPassword)
+        let mainId = target.displays.first(where: { $0.main })?.id ?? target.displays.first?.id ?? 0
+        self._selectedDisplayId = State(initialValue: mainId)
+        self._settings = State(initialValue: appState.connectionSettings)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("目标设备") {
+                    LabeledContent("名称", value: target.title)
+                    LabeledContent("地址", value: target.port == 47800 ? target.address : "\(target.address):\(target.port)")
+                    if target.displays.count > 1 {
+                        Picker("显示器", selection: $selectedDisplayId) {
+                            ForEach(target.displays) { d in
+                                Text("\(d.name.isEmpty ? "显示器 \(d.id)" : d.name) (\(d.width)×\(d.height))")
+                                    .tag(d.id)
+                            }
+                        }
+                    }
+                }
+
+                Section("认证") {
+                    SecureField("请输入被控端密码", text: $password)
+                        .autocorrectionDisabled()
+                        .textInputAutocapitalization(.never)
+                    Toggle("记住密码", isOn: $rememberPassword)
+                }
+
+                Section("本次连接画质") {
+                    Picker("分辨率", selection: $settings.resolution) {
+                        ForEach(UulanResolution.allCases) { r in
+                            Text(r.label).tag(r)
+                        }
+                    }
+                    Picker("帧率", selection: $settings.fps) {
+                        ForEach(UulanConnectionSettings.fpsChoices, id: \.self) { f in
+                            Text("\(f) fps").tag(f)
+                        }
+                    }
+                    Picker("画质", selection: $settings.quality) {
+                        ForEach(UulanQuality.allCases) { q in
+                            Text(q.label).tag(q)
+                        }
+                    }
+                    Picker("编码", selection: $settings.codec) {
+                        ForEach(UulanCodecPref.allCases) { c in
+                            Text(c.label).tag(c)
+                        }
+                    }
+                    Toggle("声音", isOn: $settings.audio)
+                    Toggle("剪贴板同步", isOn: $settings.clipboard)
+                }
+            }
+            .navigationTitle("连接到 \(target.title)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("连接") {
+                        let disp = target.displays.first(where: { $0.id == selectedDisplayId })
+                        let native = disp.map { ($0.width, $0.height) }
+                        dismiss()
+                        appState.connect(
+                            rawAddress: "\(target.address):\(target.port)",
+                            password: password,
+                            displayId: selectedDisplayId,
+                            nativeSize: native,
+                            rememberPassword: rememberPassword,
+                            overrideSettings: settings
+                        )
+                    }
+                    .disabled(password.isEmpty)
+                }
+            }
+        }
+    }
+}

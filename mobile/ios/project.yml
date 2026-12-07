@@ -1,0 +1,63 @@
+name: UulanIOS
+options:
+  bundleIdPrefix: io.github.jizizr
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+packages:
+  UulanHost:
+    path: ../../host
+
+targets:
+  UulanIOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Sources
+    dependencies:
+      - package: UulanHost
+        product: UulanAppleCore
+      - framework: Frameworks/UulanMobileFFI.xcframework
+        embed: false
+      - sdk: AVFoundation.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: VideoToolbox.framework
+      - sdk: UniformTypeIdentifiers.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.jizizr.uulan
+        PRODUCT_NAME: UulanIOS
+        DISPLAY_NAME: uulan
+        # The iOS app's version, released on its own (independent of the desktop apps and of
+        # Android): bump MARKETING_VERSION, commit, push the tag ios-v<version>
+        # (.github/workflows/ios.yml checks that they match). tools/package-ios-ipa.sh sets the
+        # build number to major * 10000 + minor * 100 + patch.
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.9"
+        INFOPLIST_FILE: Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SUPPORTS_MACCATALYST: NO
+        ENABLE_BITCODE: NO
+        CODE_SIGN_IDENTITY: ""
+        CODE_SIGNING_REQUIRED: NO
+        CODE_SIGNING_ALLOWED: NO
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Frameworks"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lresolv"
+schemes:
+  UulanIOS:
+    build:
+      targets:
+        UulanIOS: all
+    run:
+      config: Debug

@@ -1,0 +1,763 @@
+import Combine
+import CoreGraphics
+import Foundation
+import SwiftUI
+import UIKit
+import UulanAppleCore
+
+struct RemoteCursorShape {
+    let hotX: Int
+    let hotY: Int
+    let image: CGImage
+}
+
+struct MobileStatsSnapshot {
+    var width: Int = 0
+    var height: Int = 0
+    var codecLabel: String = ""
+    var fps: Int = 0
+    var rttMs: Int = 0
+    var mbps: Double = 0.0
+}
+
+@MainActor
+final class SessionViewModel: ObservableObject {
+    @Published private(set) var info: ViewerInfo
+    @Published var settings: UulanConnectionSettings
+    @Published var mobilePrefs: MobileControlPrefs {
+        didSet {
+            UIApplication.shared.isIdleTimerDisabled = mobilePrefs.keepScreenAwake && !isClosed
+            onMobilePrefsChanged(mobilePrefs)
+        }
+    }
+    @Published var inputMode: TouchInputMode
+    @Published var showStats: Bool {
+        didSet { onSettingsChanged(settings, showStats) }
+    }
+    @Published private(set) var statsText: String = ""
+    @Published private(set) var statsSnapshot = MobileStatsSnapshot()
+    @Published private(set) var elapsedSeconds: Int = 0
+    @Published private(set) var isReconnecting = false
+    @Published var coveredRightPoints: CGFloat = 0
+    @Published private(set) var privacyState: UInt8 = P.privacyOff
+    @Published private(set) var toastMessage: String?
+    @Published private(set) var transferRows: [TransferRowModel] = []
+    @Published private(set) var streamSize: CGSize
+    @Published var zoomScale: CGFloat = 1.0
+
+    @Published var showControlPanel = false
+    @Published var showKeyboard = false
+    @Published var showModifierBar = false
+    @Published var stickyModifiers: Set<UInt16> = []
+    @Published var showRemoteFilesSheet = false
+    @Published var showDocumentPicker = false
+    @Published var browsePath: String = ""
+
+    /// Callback invoked whenever the remote cursor shape or selection updates.
+    var onCursorUpdated: ((RemoteCursorShape?, CGSize) -> Void)?
+    /// Callback invoked to reset zoom/pan on the video view.
+    var onResetZoom: (() -> Void)?
+
+    let renderer: VideoRenderer
+    private(set) var session: ViewerSession
+    private let reconnectCoordinator: ViewerReconnectCoordinator
+    private var audio: AudioPlayer?
+
+    let viewerId: UInt64
+    private static var nextViewerId: UInt64 = 1
+    private var fileLinkToken: UInt32 = 0
+    private let fileQueue = DispatchQueue(label: "uulan.ios.files", qos: .userInitiated)
+
+    private var cursorShapes: [UInt32: RemoteCursorShape] = [:]
+    private var cursorId: UInt32?
+    private var privacyDesired = false
+    private var isClosed = false
+    private var statsTimer: Timer?
+    private var toastTimer: Timer?
+    private var lastStats = (time: Clock.nowUs(), bytes: 0, frames: 0)
+    private var lastViewport: (Int, Int) = (0, 0)
+    private var currentViewportPixels: (Int, Int) = (0, 0)
+
+    private var pasteboardObserver: NSObjectProtocol?
+    private var foregroundObserver: NSObjectProtocol?
+    private var backgroundObserver: NSObjectProtocol?
+    private var lastPasteboardChangeCount: Int = UIPasteboard.general.changeCount
+    private var lastAppliedRemoteText: String?
+
+    private let onSettingsChanged: (UulanConnectionSettings, Bool) -> Void
+    private let onMobilePrefsChanged: (MobileControlPrefs) -> Void
+    private let onClosed: (String?) -> Void
+    private var closeReason: String?
+
+    var swapCmdCtrl: Bool {
+        settings.swapCtrlCmd && info.hostOS == P.osWindows
+    }
+
+    init(
+        session: ViewerSession,
+        initialSettings: UulanConnectionSettings,
+        mobilePrefs: MobileControlPrefs,
+        showStats: Bool,
+        onSettingsChanged: @escaping (UulanConnectionSettings, Bool) -> Void,
+        onMobilePrefsChanged: @escaping (MobileControlPrefs) -> Void,
+        onClosed: @escaping (String?) -> Void
+    ) {
+        self.session = session
+        self.info = session.info
+        self.settings = initialSettings
+        self.mobilePrefs = mobilePrefs
+        self.inputMode = mobilePrefs.defaultInputMode
+        self.showStats = showStats
+        self.streamSize = CGSize(width: max(session.info.width, 16), height: max(session.info.height, 9))
+        self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
+        self.onSettingsChanged = onSettingsChanged
+        self.onMobilePrefsChanged = onMobilePrefsChanged
+        self.onClosed = onClosed
+
+        Self.nextViewerId &+= 1
+        self.viewerId = Self.nextViewerId
+
+        self.renderer = VideoRenderer(hevc: session.info.hevc, chroma444: session.info.chroma444) { [weak session] in
+            session?.requestKeyframeThrottled()
+        }
+
+        setupObservers()
+        wireSession(session)
+        session.start()
+        MobileBridge.bindViewer(viewerId: viewerId, sessionHandle: session.rawHandle)
+        if session.info.fileBrowse || session.info.fileClip {
+            ensureFileLinkAsync()
+        }
+        startStatsTimer()
+        UIApplication.shared.isIdleTimerDisabled = mobilePrefs.keepScreenAwake
+    }
+
+    deinit {
+        if let o = pasteboardObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = foregroundObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = backgroundObserver { NotificationCenter.default.removeObserver(o) }
+        statsTimer?.invalidate()
+        toastTimer?.invalidate()
+    }
+
+    // MARK: - Session Lifecycle
+
+    private func setupObservers() {
+        let nc = NotificationCenter.default
+        pasteboardObserver = nc.addObserver(forName: UIPasteboard.changedNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.syncLocalClipboardIfChanged() }
+        }
+        foregroundObserver = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isClosed else { return }
+                self.session.visibility(true)
+                self.session.requestKeyframeThrottled()
+                self.syncLocalClipboardIfChanged()
+            }
+        }
+        backgroundObserver = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isClosed else { return }
+                self.releaseStickyModifiersAndAllKeys()
+                self.session.visibility(false)
+            }
+        }
+    }
+
+    private func wireSession(_ s: ViewerSession) {
+        s.onFrame = { [renderer] f in renderer.push(f) }
+        if s.info.audio {
+            let player = AudioPlayer(session: s)
+            if player.start() {
+                audio = player
+            }
+        }
+        s.onEvent = { [weak self, weak s] ev in
+            DispatchQueue.main.async {
+                guard let self, let s, self.session === s, !self.isClosed else { return }
+                self.handleEvent(ev)
+            }
+        }
+    }
+
+    private func detachCurrentSession() {
+        let old = session
+        old.onFrame = nil
+        old.onEvent = nil
+        releaseStickyModifiersAndAllKeys()
+        audio?.stop()
+        audio = nil
+        let vid = viewerId
+        fileLinkToken = 0
+        fileQueue.async { ViewerSession.closeViewerFileLink(viewerId: vid) }
+        old.close()
+    }
+
+    private func attachNewSession(_ next: ViewerSession) {
+        session = next
+        info = next.info
+        renderer.reset(hevc: next.info.hevc, chroma444: next.info.chroma444) { [weak next] in
+            next?.requestKeyframeThrottled()
+        }
+        streamSize = CGSize(width: max(next.info.width, 16), height: max(next.info.height, 9))
+        cursorShapes.removeAll()
+        cursorId = nil
+        onCursorUpdated?(nil, streamSize)
+        lastViewport = (0, 0)
+        lastStats = (Clock.nowUs(), 0, 0)
+        privacyState = P.privacyOff
+
+        wireSession(next)
+        next.start()
+        let vid = viewerId
+        // Holds the session until the bind has run: fileQueue may still be busy with a long
+        // fetch, and a session freed in the meantime left a dangling handle here.
+        fileQueue.async { [next] in
+            MobileBridge.bindViewer(viewerId: vid, sessionHandle: next.rawHandle)
+        }
+        if next.info.fileBrowse || next.info.fileClip {
+            ensureFileLinkAsync()
+        }
+        if privacyDesired {
+            next.privacy(true)
+        }
+        if currentViewportPixels.0 > 0, currentViewportPixels.1 > 0 {
+            updateViewportPixels(width: currentViewportPixels.0, height: currentViewportPixels.1)
+        }
+    }
+
+    func disconnect(reason: String? = nil) {
+        guard !isClosed else { return }
+        isClosed = true
+        closeReason = reason
+        reconnectCoordinator.cancel()
+        statsTimer?.invalidate()
+        statsTimer = nil
+        toastTimer?.invalidate()
+        toastTimer = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+        detachCurrentSession()
+        onClosed(closeReason)
+    }
+
+    // MARK: - Events
+
+    private func handleEvent(_ ev: ViewerEvent) {
+        switch ev {
+        case let .cursorShape(id, hx, hy, w, h, bgra):
+            if let img = Self.cursorImage(w: w, h: h, bgra: bgra) {
+                cursorShapes[id] = RemoteCursorShape(hotX: hx, hotY: hy, image: img)
+                cursorId = id
+                onCursorUpdated?(cursorShapes[id], streamSize)
+            }
+        case let .cursorSet(id):
+            cursorId = id
+            onCursorUpdated?(cursorShapes[id], streamSize)
+        case let .clipboard(text):
+            applyRemoteClipboard(text)
+        case let .clipboardFiles(json):
+            if let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+               let label = obj["label"] as? String, !label.isEmpty {
+                showToast("对方复制了\(label)，可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
+            }
+        case let .privacy(state):
+            privacyState = state
+            switch state {
+            case P.privacyOn:
+                privacyDesired = true
+                showToast("隐私屏已开启")
+            case P.privacyOff:
+                privacyDesired = false
+                showToast("隐私屏已关闭")
+            case P.privacyUnsupported:
+                privacyDesired = false
+                showToast("对方设备不支持隐私屏")
+            default:
+                break
+            }
+        case let .notice(text):
+            showToast(text, duration: min(max(Double(text.count) * 0.15, 3.5), 10.0))
+        case let .streamSize(w, h, _):
+            streamSize = CGSize(width: max(w, 1), height: max(h, 1))
+            if let id = cursorId {
+                onCursorUpdated?(cursorShapes[id], streamSize)
+            } else {
+                onCursorUpdated?(nil, streamSize)
+            }
+        case let .transfer(json):
+            if let rows = TransferRowModel.parseArray(json: json) {
+                transferRows = rows
+            }
+        case let .closed(reason):
+            disconnect(reason: reason)
+        }
+    }
+
+    private static func cursorImage(w: Int, h: Int, bgra: [UInt8]) -> CGImage? {
+        guard w > 0, h > 0, bgra.count == w * h * 4,
+              let provider = CGDataProvider(data: Data(bgra) as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.first.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+        return CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+
+    func currentCursor() -> RemoteCursorShape? {
+        cursorId.flatMap { cursorShapes[$0] }
+    }
+
+    // MARK: - Viewport & Stats
+
+    func updateViewportPixels(width: Int, height: Int) {
+        guard !isClosed, width >= 64, height >= 64 else { return }
+        currentViewportPixels = (width, height)
+        let next = (width, height)
+        guard next != lastViewport else { return }
+        lastViewport = next
+        session.viewport(width, height)
+    }
+
+    private func startStatsTimer() {
+        lastStats = (Clock.nowUs(), 0, 0)
+        statsTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshStats() }
+        }
+    }
+
+    private func refreshStats() {
+        guard !isClosed else { return }
+        elapsedSeconds += 1
+        let st = session.stats()
+        let now = Clock.nowUs()
+        let dt = max(Double(now &- lastStats.time) / 1e6, 0.001)
+        let fps = Double(max(0, st.frames - lastStats.frames)) / dt
+        let mbps = Double(max(0, st.bytes - lastStats.bytes)) * 8 / dt / 1e6
+        lastStats = (now, st.bytes, st.frames)
+        _ = renderer.takeShown()
+
+        let w = Int(streamSize.width)
+        let h = Int(streamSize.height)
+        statsSnapshot = MobileStatsSnapshot(
+            width: w,
+            height: h,
+            codecLabel: ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444),
+            fps: Int(fps.rounded()),
+            rttMs: Int(st.rttUs / 1000),
+            mbps: mbps
+        )
+
+        statsText = ViewerStatsFormatter.format(
+            width: w,
+            height: h,
+            hevc: info.hevc,
+            chroma444: info.chroma444,
+            fps: fps,
+            rttUs: st.rttUs,
+            mbps: mbps
+        )
+    }
+
+    func formatElapsedDuration() -> String {
+        let sec = max(0, elapsedSeconds)
+        let h = sec / 3600
+        let m = (sec % 3600) / 60
+        let s = sec % 60
+        return String(format: "%02d:%02d:%02d", h, m, s)
+    }
+
+    // MARK: - Stream Settings & In-Place Reconnect
+
+    func applySettings(
+        _ newSettings: UulanConnectionSettings,
+        displayId: UInt32? = nil,
+        pendingToast: String = "正在应用新设置…",
+        doneToast: String? = nil
+    ) {
+        guard !isClosed else { return }
+        var effective = newSettings
+        if !hevc444Supported() {
+            effective.chroma444 = false
+        }
+        settings = effective
+        onSettingsChanged(effective, showStats)
+        let targetDisplay = displayId ?? info.displayId
+        let native = info.displays.first(where: { $0.id == targetDisplay }).map { ($0.width, $0.height) }
+            ?? (info.width > 0 && info.height > 0 ? (info.width, info.height) : nil)
+        let newParams = effective.toViewerParams(
+            host: session.params.host,
+            port: session.params.port,
+            password: session.params.password,
+            displayId: targetDisplay,
+            nativeSize: native
+        )
+        isReconnecting = true
+        showToast(pendingToast, duration: 6.0)
+        let vp: (width: Int, height: Int)? = currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
+        reconnectCoordinator.reconnect(
+            to: newParams,
+            viewport: vp,
+            detachCurrent: { [weak self] in self?.detachCurrentSession() },
+            attachSession: { [weak self] next in self?.attachNewSession(next) },
+            onReconnected: { [weak self] newInfo in
+                self?.isReconnecting = false
+                self?.showToast(doneToast ?? "已切换到 \(newInfo.width)×\(newInfo.height) @ \(newInfo.fps) fps")
+            },
+            onRollbackSucceeded: { [weak self] _ in
+                self?.isReconnecting = false
+                self?.showToast("新设置无法生效，已恢复原设置", duration: 4.0)
+            },
+            onFatalFailure: { [weak self] errMsg in
+                self?.isReconnecting = false
+                self?.disconnect(reason: "新设置无法生效且恢复连接失败：\(errMsg)")
+            }
+        )
+    }
+
+    func switchDisplay(to displayId: UInt32) {
+        guard displayId != info.displayId, !isReconnecting else { return }
+        let idx = info.displays.firstIndex(where: { $0.id == displayId })
+        let d = idx.map { info.displays[$0] }
+        let label: String
+        if let d, let idx {
+            label = d.name.isEmpty ? "显示屏 \(idx + 1)" : "显示屏 \(idx + 1) (\(d.name))"
+        } else {
+            label = "显示屏 \(displayId)"
+        }
+        applySettings(
+            settings,
+            displayId: displayId,
+            pendingToast: "正在切换到 \(label)…",
+            doneToast: "已切换到 \(label)"
+        )
+    }
+
+    func switchDisplayBySwipe(deltaY: CGFloat, threshold: CGFloat = 48) {
+        let displays = info.displays
+        guard displays.count > 1, !isReconnecting, abs(deltaY) >= threshold else { return }
+        let curIdx = displays.firstIndex(where: { $0.id == info.displayId }) ?? 0
+        let nextIdx = deltaY < 0
+            ? (curIdx + 1) % displays.count
+            : (curIdx - 1 + displays.count) % displays.count
+        let target = displays[nextIdx]
+        triggerMediumHaptic()
+        switchDisplay(to: target.id)
+    }
+
+    func sendShowDesktop() {
+        let codes: [UInt16] = info.hostOS == P.osWindows
+            ? [UulanScancode.lWin, UulanScancode.d]
+            : [UulanScancode.lWin, UulanScancode.f3]
+        sendKeySequence(codes)
+    }
+
+    func sendShowAllWindows() {
+        let codes: [UInt16] = info.hostOS == P.osWindows
+            ? [UulanScancode.lWin, UulanScancode.tab]
+            : [UulanScancode.lCtrl, UulanScancode.up]
+        sendKeySequence(codes)
+    }
+
+    private func sendKeySequence(_ scancodes: [UInt16]) {
+        guard !isClosed, !scancodes.isEmpty else { return }
+        releaseStickyModifiersAndAllKeys()
+        for sc in scancodes {
+            session.key(sc, down: true)
+        }
+        for sc in scancodes.reversed() {
+            session.key(sc, down: false)
+        }
+        triggerLightHaptic()
+    }
+
+    func toggleAudio() {
+        var next = settings
+        next.audio.toggle()
+        applySettings(next)
+    }
+
+    func toggleClipboard() {
+        var next = settings
+        next.clipboard.toggle()
+        applySettings(next)
+    }
+
+    func toggleCursorInVideo() {
+        var next = settings
+        next.cursorInVideo.toggle()
+        applySettings(next)
+    }
+
+    func toggleChroma444() {
+        var next = settings
+        next.chroma444.toggle()
+        applySettings(next)
+    }
+
+    func toggleSwapCmdCtrl() {
+        settings.swapCtrlCmd.toggle()
+        onSettingsChanged(settings, showStats)
+        releaseStickyModifiersAndAllKeys()
+    }
+
+    func togglePrivacy() {
+        let target = privacyState != P.privacyOn
+        privacyDesired = target
+        session.privacy(target)
+    }
+
+    func requestKeyframe() {
+        session.requestKeyframe()
+        showToast("已刷新画面")
+    }
+
+    // MARK: - Keyboard, Combos & Modifiers
+
+    func sendCombo(_ combo: UulanRemoteCombo) {
+        guard !isClosed, !combo.scancodes.isEmpty else { return }
+        releaseStickyModifiersAndAllKeys()
+        for sc in combo.scancodes {
+            session.key(sc, down: true)
+        }
+        for sc in combo.scancodes.reversed() {
+            session.key(sc, down: false)
+        }
+        triggerLightHaptic()
+    }
+
+    func toggleStickyModifier(_ scancode: UInt16) {
+        if stickyModifiers.contains(scancode) {
+            stickyModifiers.remove(scancode)
+            session.key(scancode, down: false)
+        } else {
+            stickyModifiers.insert(scancode)
+            session.key(scancode, down: true)
+        }
+        triggerLightHaptic()
+    }
+
+    func sendSpecialKey(_ scancode: UInt16) {
+        let mapped = swapCmdCtrl ? UulanScancode.swapCmdCtrl(scancode) : scancode
+        session.key(mapped, down: true)
+        session.key(mapped, down: false)
+        releaseStickyModifiers()
+        triggerLightHaptic()
+    }
+
+    func sendSoftCharacter(_ ch: Character) {
+        guard let (sc, needsShift) = UulanScancode.fromCharacter(ch) else {
+            // Non-ASCII (e.g. Chinese IME committed text): sync via clipboard + paste fallback or direct clipboard notice.
+            return
+        }
+        let shifted = needsShift && !stickyModifiers.contains(UulanScancode.lShift) && !stickyModifiers.contains(UulanScancode.rShift)
+        if shifted {
+            session.key(UulanScancode.lShift, down: true)
+        }
+        session.key(sc, down: true)
+        session.key(sc, down: false)
+        if shifted {
+            session.key(UulanScancode.lShift, down: false)
+        }
+        releaseStickyModifiers()
+    }
+
+    func sendCommittedText(_ text: String) {
+        guard !text.isEmpty else { return }
+        if text.allSatisfy({ UulanScancode.fromCharacter($0) != nil }) {
+            for ch in text {
+                sendSoftCharacter(ch)
+            }
+            return
+        }
+        // CJK / emoji text from iOS IME: push to remote clipboard and paste!
+        guard settings.clipboard && info.clipboard else {
+            showToast("请先开启剪贴板同步以输入中文/符号")
+            return
+        }
+        lastAppliedRemoteText = text
+        session.clipboard(text)
+        let mod = info.hostOS == P.osMac ? UulanScancode.lWin : UulanScancode.lCtrl
+        session.key(mod, down: true)
+        session.key(UulanScancode.v, down: true)
+        session.key(UulanScancode.v, down: false)
+        session.key(mod, down: false)
+    }
+
+    func releaseStickyModifiers() {
+        guard !stickyModifiers.isEmpty else { return }
+        for sc in stickyModifiers {
+            session.key(sc, down: false)
+        }
+        stickyModifiers.removeAll()
+    }
+
+    func releaseStickyModifiersAndAllKeys() {
+        releaseStickyModifiers()
+        session.releaseAll()
+    }
+
+    // MARK: - Clipboard
+
+    private func syncLocalClipboardIfChanged() {
+        guard !isClosed, settings.clipboard, info.clipboard else { return }
+        let pb = UIPasteboard.general
+        guard pb.changeCount != lastPasteboardChangeCount else { return }
+        lastPasteboardChangeCount = pb.changeCount
+        guard let text = pb.string, !text.isEmpty else { return }
+        if text == lastAppliedRemoteText { return }
+        lastAppliedRemoteText = text
+        session.clipboard(text)
+    }
+
+    private func applyRemoteClipboard(_ text: String) {
+        guard settings.clipboard else { return }
+        lastAppliedRemoteText = text
+        UIPasteboard.general.string = text
+        lastPasteboardChangeCount = UIPasteboard.general.changeCount
+    }
+
+    func sendClipboardNow() {
+        guard settings.clipboard, info.clipboard else {
+            showToast("剪贴板同步未开启")
+            return
+        }
+        guard let text = UIPasteboard.general.string, !text.isEmpty else {
+            showToast("本机剪贴板为空")
+            return
+        }
+        lastAppliedRemoteText = text
+        session.clipboard(text)
+        showToast("已发送本机文本剪贴板")
+    }
+
+    // MARK: - File Transfers
+
+    private func ensureFileLinkAsync(completion: ((Bool) -> Void)? = nil) {
+        let host = info.peerIP.isEmpty ? session.params.host : info.peerIP
+        let port = session.params.port
+        let token = info.token
+        let vid = viewerId
+        if fileLinkToken == token && token != 0 {
+            completion?(true)
+            return
+        }
+        fileQueue.async { [weak self] in
+            do {
+                try ViewerSession.connectViewerFileLink(viewerId: vid, host: host, port: port, token: token)
+                DispatchQueue.main.async {
+                    self?.fileLinkToken = token
+                    completion?(true)
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    completion?(false)
+                }
+            }
+        }
+    }
+
+    func openRemoteFilesBrowser() {
+        guard info.fileBrowse else {
+            showToast("对方的 uulan 版本较旧，不能浏览它的文件；请先更新对方，或在对方电脑上复制文件后用「接收对方复制的文件」", duration: 5.0)
+            return
+        }
+        ensureFileLinkAsync { [weak self] ok in
+            guard let self else { return }
+            if ok {
+                self.showControlPanel = false
+                self.showRemoteFilesSheet = true
+            } else {
+                self.showToast("无法建立文件传输连接")
+            }
+        }
+    }
+
+    func sendPickedFileURLs(_ urls: [URL]) {
+        guard !urls.isEmpty else { return }
+        ensureFileLinkAsync { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.showToast("无法建立文件传输连接")
+                return
+            }
+            let paths = urls.map(\.path)
+            let vid = self.viewerId
+            self.fileQueue.async {
+                let sent = MobileBridge.sendFiles(viewerId: vid, paths: paths)
+                DispatchQueue.main.async {
+                    if sent {
+                        let name = urls.first?.lastPathComponent ?? "文件"
+                        let label = urls.count == 1 ? "「\(name)」" : "「\(name)」等 \(urls.count) 项"
+                        self.showToast("正在发送\(label)…")
+                    } else {
+                        self.showToast("发送失败：文件连接未就绪")
+                    }
+                }
+            }
+        }
+    }
+
+    func pullRemoteCopiedFiles() {
+        ensureFileLinkAsync { [weak self] ok in
+            guard let self else { return }
+            guard ok else {
+                self.showToast("无法建立文件传输连接")
+                return
+            }
+            self.session.filePull()
+            self.showToast("正在请求对方发送复制的文件…")
+        }
+    }
+
+    func cancelTransfer(dir: String) {
+        let vid = viewerId
+        fileQueue.async {
+            if dir == "recv" {
+                _ = MobileBridge.cancelRecv(viewerId: vid)
+            } else {
+                _ = MobileBridge.cancelAll(viewerId: vid)
+            }
+        }
+    }
+
+    func cancelAllTransfers() {
+        let vid = viewerId
+        fileQueue.async {
+            _ = MobileBridge.cancelAll(viewerId: vid)
+        }
+    }
+
+    // MARK: - Helpers
+
+    func showToast(_ message: String, duration: TimeInterval? = nil) {
+        toastTimer?.invalidate()
+        toastMessage = message
+        let secs = duration ?? (message.hasSuffix("…") ? 6.0 : 2.2)
+        toastTimer = Timer.scheduledTimer(withTimeInterval: secs, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                self?.toastMessage = nil
+            }
+        }
+    }
+
+    func triggerLightHaptic() {
+        guard mobilePrefs.hapticFeedback else { return }
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+    }
+
+    func triggerMediumHaptic() {
+        guard mobilePrefs.hapticFeedback else { return }
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.impactOccurred()
+    }
+}
