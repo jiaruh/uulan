@@ -4,6 +4,10 @@
 
 #[path = "chrome.rs"]
 mod chrome;
+#[path = "place.rs"]
+mod place;
+#[path = "xfer.rs"]
+mod xfer;
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
@@ -167,6 +171,8 @@ struct Ui {
     stats_short: RefCell<String>,
     stats_long: RefCell<String>,
     notice: RefCell<Option<(String, Instant)>>,
+    /// Where the window was when it closed (remembered per host in the settings).
+    place: place::Memory,
 }
 
 thread_local! {
@@ -182,6 +188,28 @@ pub struct Handle {
     video_wnd: HWND,
     hinst: HINSTANCE,
     cleaned: bool,
+    /// Shown maximized (it was when this host's last session closed).
+    maximize: bool,
+}
+
+/// Outer size of a window that wasn't placed before, on a monitor with this work area and DPI:
+/// the video at 1:1 under the title bar if it fits, else 90% of the work area.
+fn default_size(video: (u32, u32), work: &RECT, dpi: u32) -> (i32, i32) {
+    let (ww, wh) = ((work.right - work.left).max(0) as u32, (work.bottom - work.top).max(0) as u32);
+    let th = (TITLE_H * dpi as f32 / 96.0).round() as u32;
+    let max = ((ww as f32 * 0.9) as u32, ((wh as f32 * 0.9) as u32).saturating_sub(th));
+    let (cw, ch) = if video.0 <= max.0 && video.1 <= max.1 {
+        video
+    } else {
+        let r = fit(max, video);
+        ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+    };
+    let mut rc = RECT { left: 0, top: 0, right: cw as i32, bottom: (ch + th) as i32 };
+    unsafe {
+        let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
+    }
+    // No caption or top frame: the client starts at the window's top edge.
+    (rc.right - rc.left, rc.bottom)
 }
 
 fn register_classes(hinst: HINSTANCE) -> bool {
@@ -260,6 +288,19 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
         }
         let arrow = LoadCursorW(None, IDC_ARROW)?;
         let video = (client.info.width, client.info.height);
+        // On the monitor, at the spot and size the window had when this host's (else the last)
+        // session closed; centered on the primary monitor at the default size if there is none
+        // or that monitor is gone. Created right there, so it starts with that monitor's DPI.
+        let place = place::Memory::new(&cfg.req.addr, cfg.req.port);
+        let start = place::start(&cfg.req.settings.window_places, place.host(), |work, dpi| default_size(video, work, dpi));
+        let (x, y, w, h) = start.as_ref().map_or((CW_USEDEFAULT, CW_USEDEFAULT, 800, 600), |s| {
+            (s.rect.left, s.rect.top, s.rect.right - s.rect.left, s.rect.bottom - s.rect.top)
+        });
+        let maximize = start.as_ref().is_some_and(|s| s.maximized);
+        super::log_crumb(&format!(
+            "window_place {x},{y} {w}x{h} dpi={} max={maximize}",
+            start.as_ref().map_or(0, |s| s.dpi)
+        ));
         // WS_OVERLAPPEDWINDOW keeps the resize frame, snap and shadow; the caption itself is
         // removed in WM_NCCALCSIZE and drawn by us (with the toolbar in it).
         let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
@@ -268,10 +309,10 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             VIEW_CLASS,
             &HSTRING::from(format!("uulan — {}", client.info.host_name)),
             style,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            800,
-            600,
+            x,
+            y,
+            w,
+            h,
             None,
             None,
             hinst,
@@ -384,30 +425,20 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             stats_short: RefCell::new(String::new()),
             stats_long: RefCell::new(String::new()),
             notice: RefCell::new(None),
+            place,
         });
         UI.with(|u| *u.borrow_mut() = Some(ui.clone()));
 
-        // Initial size: the video at 1:1 under the title bar if it fits, else 90% of the work area.
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let work = mi.rcWork;
-        let (ww, wh) = ((work.right - work.left) as u32, (work.bottom - work.top) as u32);
-        let th = (TITLE_H * scale).round() as u32;
-        let max = ((ww as f32 * 0.9) as u32, ((wh as f32 * 0.9) as u32).saturating_sub(th));
-        let (cw, ch) = if video.0 <= max.0 && video.1 <= max.1 {
-            video
-        } else {
-            let r = fit(max, video);
-            ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
-        };
-        let mut rc = RECT { left: 0, top: 0, right: cw as i32, bottom: (ch + th) as i32 };
-        let _ = AdjustWindowRectExForDpi(&mut rc, WS_OVERLAPPEDWINDOW, false, WINDOW_EX_STYLE(0), dpi);
-        // No caption or top frame: the client starts at the window's top edge.
-        let (w, h) = (rc.right - rc.left, rc.bottom);
-        let x = work.left + ((ww as i32 - w) / 2).max(0);
-        let y = work.top + ((wh as i32 - h) / 2).max(0);
-        let _ = SetWindowPos(hwnd, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        // Same place and size; drops the system caption now that wndproc sees the Ui.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
         ui.layout();
         let (cw, ch) = ui.client_size();
         ui.shared.set_size(cw, ch);
@@ -415,7 +446,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
         SetTimer(hwnd, 1, 1000, None);
         SetTimer(hwnd, 2, 200, None);
         ui.install(client, 1);
-        Ok(Handle { hwnd, video_wnd, hinst, cleaned: false })
+        Ok(Handle { hwnd, video_wnd, hinst, cleaned: false, maximize })
     }
 }
 
@@ -434,7 +465,7 @@ impl Handle {
     pub fn show_and_hook(&self) -> Result<()> {
         let ui = ui().expect("ui state");
         unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = ShowWindow(self.hwnd, if self.maximize { SW_SHOWMAXIMIZED } else { SW_SHOW });
             if ui.req.borrow().settings.fullscreen {
                 ui.toggle_fullscreen();
             }
@@ -470,12 +501,13 @@ impl Handle {
             c.input.release_all();
         }
         let r = ui.req.borrow();
-        let out = Outcome {
+        let mut out = Outcome {
             settings: r.settings.clone(),
             display_id: r.display_id,
             error: ui.shared.fatal.lock().unwrap().take(),
         };
         drop(r);
+        ui.place.save(&mut out.settings);
         UI.with(|u| *u.borrow_mut() = None);
         Some(out)
     }
@@ -1985,6 +2017,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             ui.shared.quit.store(true, Relaxed);
+            // Remembered for this host's next session (the window still exists here).
+            let fs = ui.saved.take();
+            ui.place.capture(hwnd, fs.as_ref().map(|(_, wp)| wp));
+            ui.saved.set(fs);
             if ui.clip_listening.get() {
                 clipboard::listen(hwnd, false);
             }

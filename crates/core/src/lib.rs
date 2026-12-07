@@ -8,6 +8,7 @@ pub mod discovery;
 pub mod files;
 pub mod headless;
 pub mod net;
+pub mod placement;
 pub mod proto;
 pub mod session;
 pub mod session_ui;

@@ -137,6 +137,8 @@ pub struct Settings {
     pub show_toolbar: bool,
     /// Fullscreen edge tab position along the top edge (0 = left, 1 = right).
     pub edge_pos: f32,
+    /// Windows: where the session window was when it closed, per host, newest first.
+    pub window_places: Vec<crate::placement::WindowPlace>,
 }
 
 impl Default for Settings {
@@ -156,6 +158,7 @@ impl Default for Settings {
             show_stats: true,
             show_toolbar: true,
             edge_pos: 0.5,
+            window_places: Vec::new(),
         }
     }
 }
