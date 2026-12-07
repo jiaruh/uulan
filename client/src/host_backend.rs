@@ -107,6 +107,7 @@ impl uulan_ui::HostBackend for WinHost {
         vec![uulan_ui::Permission {
             name: "锁屏和 UAC 弹窗（系统服务）",
             granted: current,
+            required: false,
             hint,
             action: if state.is_some() { "更新服务" } else { "安装服务" },
             done: "已安装",

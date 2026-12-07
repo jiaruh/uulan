@@ -232,6 +232,10 @@ impl AppState {
         if self.cfg.host.enabled {
             self.host_start(cx);
         }
+        self.watch_permissions(cx);
+        if self.permission_needed() {
+            self.page = Page::Host;
+        }
         if let Some(req) = launch.connect {
             self.start_session(req, true, cx);
         }
@@ -423,6 +427,47 @@ impl AppState {
         self.platform.host.clone()
     }
 
+    /// 允许被控 is on but a system permission it needs (macOS: Screen Recording, Accessibility)
+    /// is missing: other devices can connect but see nothing, or can't type and click. The app
+    /// then opens its window on 本机, which asks for them (also when started in the menu bar).
+    pub fn permission_needed(&self) -> bool {
+        self.cfg.host.enabled && self.host().is_some_and(|h| h.permissions().iter().any(|p| p.required && !p.granted))
+    }
+
+    /// Redraws when a permission is granted or taken away in System Settings, so 本机 updates
+    /// without being reopened.
+    fn watch_permissions(&self, cx: &mut Context<Self>) {
+        let Some(h) = self.host() else { return };
+        if !h.permissions().iter().any(|p| p.required) {
+            return;
+        }
+        let granted = move || h.permissions().iter().map(|p| p.granted).collect::<Vec<_>>();
+        let mut last = granted();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let now = granted();
+                if now != last {
+                    last = now;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// macOS: quits and starts uulan again. Screen Recording only applies to a newly started
+    /// process, so this is the last step after allowing it.
+    #[cfg(target_os = "macos")]
+    pub fn relaunch(&mut self, cx: &mut Context<Self>) {
+        match crate::mac::spawn_relaunch() {
+            Ok(()) => self.quit(cx),
+            Err(e) => self.set_message(true, format!("无法重新打开 uulan：{e}")),
+        }
+    }
+
     fn host_start(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.host() else { return };
         if self.cfg.host.password.is_empty() {
@@ -455,6 +500,12 @@ impl AppState {
         if on {
             self.host_start(cx);
             self.cfg.host.enabled = self.host_on;
+            // Turned on from the menu bar while a permission is missing: show what to allow.
+            if self.permission_needed() {
+                self.page = Page::Host;
+                let state = cx.entity();
+                cx.defer(move |cx| crate::view::open_main_window(&state, cx));
+            }
         } else {
             if let Some(h) = self.host() {
                 h.stop();

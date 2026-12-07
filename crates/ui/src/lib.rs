@@ -49,6 +49,10 @@ pub struct Platform {
 pub struct Permission {
     pub name: &'static str,
     pub granted: bool,
+    /// Hosting doesn't work without it (macOS: Screen Recording, Accessibility). When one is
+    /// missing with 允许被控 on, the app opens on 本机 to ask for it, even in the menu bar.
+    /// Windows' system service is optional (only for the lock screen and UAC prompts).
+    pub required: bool,
     /// Shown while not granted: what doesn't work without it.
     pub hint: &'static str,
     /// The button that fixes it ("打开系统设置").
@@ -134,7 +138,9 @@ pub fn run(platform: Platform, mut launch: Launch) {
         state.update(cx, |s, cx| s.startup(launch, cx));
         #[cfg(target_os = "macos")]
         mac::install(&state, cx);
-        if !background {
+        // Also when started in the menu bar (login, after an update) if 允许被控 lacks a
+        // permission: nobody can control this computer until it is allowed.
+        if !background || state.read(cx).permission_needed() {
             view::open_main_window(&state, cx);
         }
         #[cfg(any(windows, target_os = "macos"))]

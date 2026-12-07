@@ -132,6 +132,7 @@ impl uulan_ui::HostBackend for FakeHost {
             uulan_ui::Permission {
                 name: "屏幕录制",
                 granted: true,
+                required: true,
                 hint: "未允许：对方看不到这台 Mac 的画面",
                 action: "打开系统设置",
                 done: "已允许",
@@ -139,6 +140,7 @@ impl uulan_ui::HostBackend for FakeHost {
             uulan_ui::Permission {
                 name: "辅助功能",
                 granted: false,
+                required: true,
                 hint: "未允许：对方的键盘和鼠标操作无效",
                 action: "打开系统设置",
                 done: "已允许",

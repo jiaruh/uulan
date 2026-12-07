@@ -802,9 +802,84 @@ impl MainView {
                         this.state.update(cx, |s, cx| s.host_new_password(cx));
                     })),
             );
+        // 允许被控 is on but the system hasn't given uulan what hosting needs (macOS: Screen
+        // Recording, Accessibility): the permissions come first on the page, as the thing to do.
+        let needs_perm = on && perms.iter().any(|p| p.required && !p.granted);
+        let perm_block = (!perms.is_empty()).then(|| {
+            let mut g = group(&theme);
+            if needs_perm {
+                g = g.border_color(theme.warning).child(
+                    v_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_1()
+                        .child(status_item(theme.warning, "还差系统权限：其他设备现在还控制不了这台电脑".into()))
+                        .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(target_os = "macos") {
+                            "点「打开系统设置」，在列表里找到 uulan，把开关打开。打开「屏幕录制」后，要重新打开 uulan 才生效。"
+                        } else {
+                            "点下面的按钮允许。"
+                        })),
+                );
+            }
+            for (i, p) in perms.iter().enumerate() {
+                let state: AnyElement = if p.granted {
+                    div().text_sm().text_color(theme.success).child(format!("✓ {}", p.done)).into_any_element()
+                } else {
+                    Button::new(("perm-open", i))
+                        .outline()
+                        .small()
+                        .label(p.action)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(h) = this.state.read(cx).platform.host.clone() {
+                                h.open_permission_settings(i);
+                            }
+                        }))
+                        .into_any_element()
+                };
+                let desc = (!p.granted).then(|| SharedString::from(p.hint));
+                g = g.child(setting_row(p.name, desc, state, i == 0 && !needs_perm, &theme));
+            }
+            #[cfg(target_os = "macos")]
+            if needs_perm {
+                g = g.child(
+                    h_flex()
+                        .px_4()
+                        .py_3()
+                        .gap_6()
+                        .justify_between()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(div().text_sm().text_color(theme.muted_foreground).child("都打开以后："))
+                        .child(
+                            Button::new("perm-relaunch")
+                                .primary()
+                                .small()
+                                .label("重新打开 uulan")
+                                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.relaunch(cx)))),
+                        ),
+                );
+            }
+            v_flex()
+                .gap_2()
+                .child(section("系统权限", &theme))
+                .child(g)
+                .when(cfg!(target_os = "macos"), |c| {
+                    c.child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "权限给的是启动 uulan 的程序：从终端启动时是「终端」。改了屏幕录制权限要重新打开 uulan 才生效。",
+                    ))
+                })
+                .when(cfg!(windows), |c| {
+                    c.child(div().text_sm().text_color(theme.muted_foreground).child(
+                        "系统服务以 SYSTEM 身份在这台电脑上运行被控端，安装时 Windows 会请求管理员授权；装好后 uulan 会自动重启一次。",
+                    ))
+                })
+                .into_any_element()
+        });
+        let (perm_top, perm_bottom) = if needs_perm { (perm_block, None) } else { (None, perm_block) };
         v_flex()
             .gap_5()
             .child(page_header("本机", "让其他设备控制这台电脑", None, &theme))
+            .children(perm_top)
             .child(
                 group(&theme)
                     .child(setting_row(
@@ -843,43 +918,7 @@ impl MainView {
                         .child(info_row("密码", pw_row, false, &theme)),
                 ),
             )
-            .when(!perms.is_empty(), |page| {
-                let mut g = group(&theme);
-                for (i, p) in perms.iter().enumerate() {
-                    let state: AnyElement = if p.granted {
-                        div().text_sm().text_color(theme.success).child(format!("✓ {}", p.done)).into_any_element()
-                    } else {
-                        Button::new(("perm-open", i))
-                            .outline()
-                            .small()
-                            .label(p.action)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(h) = this.state.read(cx).platform.host.clone() {
-                                    h.open_permission_settings(i);
-                                }
-                            }))
-                            .into_any_element()
-                    };
-                    let desc = (!p.granted).then(|| SharedString::from(p.hint));
-                    g = g.child(setting_row(p.name, desc, state, i == 0, &theme));
-                }
-                page.child(
-                    v_flex()
-                        .gap_2()
-                        .child(section("系统权限", &theme))
-                        .child(g)
-                        .when(cfg!(target_os = "macos"), |c| {
-                            c.child(div().text_sm().text_color(theme.muted_foreground).child(
-                                "权限给的是启动 uulan 的程序：从终端启动时是「终端」。改了屏幕录制权限要重新打开 uulan 才生效。",
-                            ))
-                        })
-                        .when(cfg!(windows), |c| {
-                            c.child(div().text_sm().text_color(theme.muted_foreground).child(
-                                "系统服务以 SYSTEM 身份在这台电脑上运行被控端，安装时 Windows 会请求管理员授权；装好后 uulan 会自动重启一次。",
-                            ))
-                        }),
-                )
-            })
+            .children(perm_bottom)
             .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(windows) {
                 "第一次开启时 Windows 防火墙可能会询问是否允许 uulan 访问网络，请勾选「专用网络」并允许。"
             } else {

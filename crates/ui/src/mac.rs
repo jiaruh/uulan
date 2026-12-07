@@ -146,3 +146,23 @@ fn set_menus(in_session: bool, cx: &mut App) {
         Menu::new("窗口").items([MenuItem::action("最小化", Minimize), MenuItem::action("关闭窗口", CloseWindow)]),
     ]);
 }
+
+/// Starts uulan again once this process has exited: the bundle through Launch Services (a bare
+/// binary run from Terminal is started directly).
+pub fn spawn_relaunch() -> std::io::Result<()> {
+    use std::process::{Command, Stdio};
+    let exe = std::env::current_exe()?;
+    // …/uulan.app/Contents/MacOS/uulan
+    let bundle = exe.ancestors().nth(3).filter(|p| p.extension().is_some_and(|e| e == "app"));
+    let start = if bundle.is_some() { "exec /usr/bin/open \"$1\"" } else { "exec \"$1\"" };
+    Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("while /bin/kill -0 \"$0\" 2>/dev/null; do sleep 0.2; done; {start}"))
+        .arg(std::process::id().to_string())
+        .arg(bundle.unwrap_or(&exe))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
