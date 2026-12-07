@@ -26,6 +26,7 @@ use crate::session::{bye_message, SessionCtl, SessionRequest};
 use uulan_core::session_ui::{self, Action, Cmd, Entry, Icon, MenuKind, Tool, Viewer};
 use anyhow::{anyhow, Result};
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Sender;
@@ -161,6 +162,8 @@ struct Ui {
     /// What waits for the file connection to open.
     file_jobs: RefCell<Vec<FileJob>>,
     files_connecting: Cell<bool>,
+    /// The transfer bar (file batches under way).
+    xfer: xfer::Xfer,
     /// Window is minimized; the host has been told to slow down.
     minimized: Cell<bool>,
     menu_open: Cell<bool>,
@@ -416,6 +419,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             files: RefCell::new(None),
             file_jobs: RefCell::new(Vec::new()),
             files_connecting: Cell::new(false),
+            xfer: Default::default(),
             minimized: Cell::new(false),
             menu_open: Cell::new(false),
             clip_seq: Cell::new(clipboard::sequence()),
@@ -885,7 +889,11 @@ impl Ui {
                 s2.file_events.lock().unwrap().push_back(e);
                 post(hwnd, WM_APP_FILE_EVENTS, 0);
             });
-            let r = FileLink::connect(addr, token, Arc::new(|| shell::downloads(None)), ev).map_err(|e| format!("{e:#}"));
+            let dest: crate::files::DestFn = Arc::new(|p| match p {
+                crate::files::Purpose::Save => shell::downloads(None),
+                p => crate::files::default_dest(p),
+            });
+            let r = FileLink::connect(addr, token, dest, ev).map_err(|e| format!("{e:#}"));
             *shared.files_link.lock().unwrap() = Some((gen, r));
             post(hwnd, WM_APP_FILES, 0);
         });
@@ -934,10 +942,15 @@ impl Ui {
     fn on_file_events(&self) {
         let evs: Vec<FileEvent> = self.shared.file_events.lock().unwrap().drain(..).collect();
         for e in evs {
-            if let Some(m) = e.message() {
+            if let Some(line) = e.log_line() {
+                super::log_crumb(&line);
+            }
+            // Batches under way show in the transfer bar, the rest (done, failed, ...) as notices.
+            self.xfer_event(&e);
+            if let Some(m) = e.message().filter(|_| !e.is_progress()) {
                 self.set_notice(&m);
             }
-            if let FileEvent::Done { dir: Dir::Recv, items, .. } = &e {
+            if let FileEvent::Done { dir: Dir::Recv, purpose: Purpose::Save, items, .. } = &e {
                 // In fullscreen Explorer would cover the session; the notice says where they are.
                 if let (Some(p), false) = (items.first(), self.fullscreen()) {
                     shell::reveal(p);
@@ -946,10 +959,14 @@ impl Ui {
         }
     }
 
-    fn pick_and_send(&self) {
+    fn pick_and_send(&self, folders: bool) {
         self.menu_open.set(true); // keys typed in the dialog stay local
         self.focus_lost();
-        let paths = shell::pick_files(self.hwnd, "选择要发送到对方电脑的文件");
+        let paths = if folders {
+            shell::pick_folders(self.hwnd, "选择要发送到对方电脑的文件夹")
+        } else {
+            shell::pick_files(self.hwnd, "选择要发送到对方电脑的文件")
+        };
         self.menu_open.set(false);
         if !paths.is_empty() {
             self.file_job(FileJob::Send(paths));
@@ -1309,6 +1326,7 @@ impl Ui {
         self.invalidate_title();
         self.update_edge();
         self.update_toast();
+        self.update_xfer();
     }
 
     // ---- menu -------------------------------------------------------------------
@@ -1331,6 +1349,7 @@ impl Ui {
             fullscreen: self.fullscreen(),
             game: self.game.get(),
             privacy: self.privacy.get(),
+            transfers: self.transfers_active(),
         };
         f(&st)
     }
@@ -1442,8 +1461,11 @@ impl Ui {
                     i.request_keyframe();
                 }
             }
-            Cmd::SendFiles => self.pick_and_send(),
+            Cmd::SendFiles => self.pick_and_send(false),
+            Cmd::SendFolder => self.pick_and_send(true),
             Cmd::PullFiles => self.file_job(FileJob::Pull),
+            Cmd::BrowseFiles => self.browse_files(),
+            Cmd::CancelFiles => self.cancel_files(None),
             Cmd::Privacy => {
                 if let Some(i) = self.input() {
                     let on = !self.privacy.get();

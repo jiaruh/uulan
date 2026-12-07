@@ -872,3 +872,158 @@ final class ToastView: NSView {
         hideTimer?.invalidate()
     }
 }
+
+// MARK: - Transfer Bar
+
+/// The file batches under way (UI_SPEC 文件互传): a dark panel at the bottom of the video, one row
+/// per direction with its title and a 取消 button, a progress bar (indeterminate while the files
+/// are listed) and the size / speed / time left. The rows come from Rust (files::Transfers).
+/// It takes the mouse over itself only; nothing on it reaches the remote computer.
+final class TransferBarView: NSView {
+    struct Row {
+        let dir: String
+        let title: String
+        let detail: String
+        /// 0...1; nil while the files are being listed.
+        let fraction: Double?
+        let cancelling: Bool
+    }
+
+    private static let maxWidth: CGFloat = 460
+    private static let minWidth: CGFloat = 240
+    private static let padX: CGFloat = 14
+    private static let padY: CGFloat = 10
+    fileprivate static let rowH: CGFloat = 54
+    private static let rowGap: CGFloat = 8
+    private static let bottomGap: CGFloat = 18
+
+    /// The 取消 button of a row was pressed ("send" / "recv").
+    var onCancel: ((String) -> Void)?
+    private var rows: [TransferRowView] = []
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        appearance = NSAppearance(named: .darkAqua)
+        layer?.backgroundColor = NSColor(white: 0.08, alpha: 0.9).cgColor
+        layer?.borderColor = NSColor(white: 1.0, alpha: 0.16).cgColor
+        layer?.borderWidth = 0.5
+        layer?.cornerRadius = 12
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ new: [Row]) {
+        while rows.count < new.count {
+            let v = TransferRowView()
+            v.onCancel = { [weak self] dir in self?.onCancel?(dir) }
+            addSubview(v)
+            rows.append(v)
+        }
+        while rows.count > new.count {
+            rows.removeLast().removeFromSuperview()
+        }
+        for (v, r) in zip(rows, new) { v.set(r) }
+        isHidden = new.isEmpty
+        layoutInSuperview()
+    }
+
+    /// Whether `p` (in the superview's coordinates) is on the bar.
+    func covers(_ p: NSPoint) -> Bool { !isHidden && frame.contains(p) }
+
+    func layoutInSuperview() {
+        guard let parent = superview, !rows.isEmpty else { return }
+        let n = CGFloat(rows.count)
+        let w = max(Self.minWidth, min(Self.maxWidth, parent.bounds.width - 32))
+        let h = Self.padY * 2 + n * Self.rowH + (n - 1) * Self.rowGap
+        frame = NSRect(x: ((parent.bounds.width - w) / 2).rounded(), y: Self.bottomGap, width: w, height: h)
+        for (k, v) in rows.enumerated() {
+            let top = h - Self.padY - CGFloat(k) * (Self.rowH + Self.rowGap)
+            v.frame = NSRect(x: Self.padX, y: top - Self.rowH, width: w - 2 * Self.padX, height: Self.rowH)
+        }
+    }
+
+    override var acceptsFirstResponder: Bool { false }
+    override func resetCursorRects() { addCursorRect(bounds, cursor: .arrow) }
+
+    // Absorb the mouse over the bar so nothing bubbles up to ViewerView -> remote computer.
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseMoved(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+    override func rightMouseDragged(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func otherMouseUp(with event: NSEvent) {}
+    override func otherMouseDragged(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
+}
+
+private final class TransferRowView: NSView {
+    private let title = NSTextField(labelWithString: "")
+    private let detail = NSTextField(labelWithString: "")
+    private let bar = NSProgressIndicator()
+    private let button = NSButton(title: "取消", target: nil, action: nil)
+    private var dir = "send"
+    var onCancel: ((String) -> Void)?
+
+    init() {
+        super.init(frame: .zero)
+        title.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        title.textColor = .white
+        title.lineBreakMode = .byTruncatingMiddle
+        detail.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        detail.textColor = NSColor(white: 1.0, alpha: 0.62)
+        detail.lineBreakMode = .byTruncatingTail
+        bar.style = .bar
+        bar.controlSize = .small
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.isIndeterminate = false
+        button.bezelStyle = .rounded
+        button.controlSize = .small
+        // Keys stay with the session view.
+        button.refusesFirstResponder = true
+        button.target = self
+        button.action = #selector(cancelPressed)
+        for v in [title, detail, bar, button] as [NSView] { addSubview(v) }
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(_ r: TransferBarView.Row) {
+        dir = r.dir
+        title.stringValue = r.title
+        detail.stringValue = r.detail
+        if let f = r.fraction {
+            if bar.isIndeterminate {
+                bar.stopAnimation(nil)
+                bar.isIndeterminate = false
+            }
+            bar.doubleValue = max(0, min(1, f))
+        } else if !bar.isIndeterminate {
+            bar.isIndeterminate = true
+            bar.startAnimation(nil)
+        }
+        button.isEnabled = !r.cancelling
+        needsLayout = true
+    }
+
+    override func layout() {
+        super.layout()
+        let w = bounds.width, h = bounds.height
+        button.sizeToFit()
+        let bw = max(56, button.frame.width)
+        button.frame = NSRect(x: w - bw, y: h - 24, width: bw, height: 24)
+        title.frame = NSRect(x: 0, y: h - 21, width: max(0, w - bw - 10), height: 18)
+        bar.frame = NSRect(x: 0, y: 17, width: w, height: 12)
+        detail.frame = NSRect(x: 0, y: 0, width: w, height: 16)
+    }
+
+    @objc private func cancelPressed() {
+        button.isEnabled = false
+        onCancel?(dir)
+    }
+}

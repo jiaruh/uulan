@@ -385,20 +385,38 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
         log(format!("file connection from {ip} refused: no such session"));
         return FileLink::reject(stream);
     };
-    let ev: EventFn = Arc::new(|e: FileEvent| match &e {
-        FileEvent::Progress { done, .. } if *done > 0 => {}
-        FileEvent::Closed(why) => log(format!("file connection closed ({why})")),
-        FileEvent::Done { dir: Dir::Recv, items, .. } => {
-            log(format!("files: {}", e.message().unwrap_or_default()));
-            if let Some(p) = items.first() {
-                super::reveal(p);
-            }
+    let weak = Arc::downgrade(&s);
+    let ev: EventFn = Arc::new(move |e: FileEvent| {
+        if let Some(line) = e.log_line() {
+            log(line);
         }
-        _ => log(format!("files: {}", e.message().unwrap_or_default())),
+        match e {
+            FileEvent::Done { dir: Dir::Recv, purpose: Purpose::Save, items, .. } => {
+                if let Some(p) = items.first() {
+                    super::reveal(p);
+                }
+            }
+            // Files the viewer pasted: onto the clipboard, then Ctrl+V where the focus is.
+            FileEvent::Paste(items) => {
+                let Some(s) = weak.upgrade() else { return };
+                let (cb, inj) = (s.clipboard.lock().unwrap().clone(), s.input.lock().unwrap().clone());
+                match (cb, inj) {
+                    (Some(cb), Some(inj)) => cb.paste_files(items, Box::new(move || inj.paste())),
+                    _ => log("paste: clipboard sync is off"),
+                }
+            }
+            _ => {}
+        }
     });
-    match FileLink::accept(stream, Arc::new(super::user_downloads), ev) {
+    let dest: crate::files::DestFn = Arc::new(|p| match p {
+        Purpose::Save => super::user_downloads(),
+        _ => super::user_stage(),
+    });
+    match FileLink::accept(stream, dest, ev) {
         Ok(link) => {
             log(format!("file connection from {ip}"));
+            link.set_shelf(s.shelf.clone());
+            link.set_browse(super::browse());
             if let Some(old) = s.files.lock().unwrap().replace(link) {
                 old.close();
             }

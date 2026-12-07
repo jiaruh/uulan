@@ -7,8 +7,8 @@ use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard};
 use windows::Win32::UI::Shell::{
-    DragFinish, DragQueryFileW, FileOpenDialog, FOLDERID_Downloads, IFileOpenDialog, SHGetKnownFolderPath,
-    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, HDROP, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
+    DragFinish, DragQueryFileW, FileOpenDialog, FOLDERID_Downloads, FOLDERID_LocalAppData, IFileOpenDialog, SHGetKnownFolderPath,
+    FOS_ALLOWMULTISELECT, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS, HDROP, KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 
 const CF_HDROP: u32 = 15;
@@ -95,13 +95,23 @@ pub fn accept_drops(hwnd: HWND) {
 
 /// The file picker (several files at once). Empty when cancelled.
 pub fn pick_files(owner: HWND, title: &str) -> Vec<PathBuf> {
+    pick(owner, title, false)
+}
+
+/// The folder picker (several at once); empty when cancelled.
+pub fn pick_folders(owner: HWND, title: &str) -> Vec<PathBuf> {
+    pick(owner, title, true)
+}
+
+fn pick(owner: HWND, title: &str, folders: bool) -> Vec<PathBuf> {
     unsafe {
         let _com = super::ComGuard::init_sta();
         let Ok(dlg) = CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) else {
             return Vec::new();
         };
         if let Ok(o) = dlg.GetOptions() {
-            let _ = dlg.SetOptions(o | FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+            let kind = if folders { FOS_PICKFOLDERS } else { FOS_FILEMUSTEXIST };
+            let _ = dlg.SetOptions(o | FOS_ALLOWMULTISELECT | kind | FOS_FORCEFILESYSTEM);
         }
         let _ = dlg.SetTitle(&HSTRING::from(title));
         if dlg.Show(owner).is_err() {

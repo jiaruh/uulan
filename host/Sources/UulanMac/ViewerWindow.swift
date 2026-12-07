@@ -50,6 +50,7 @@ final class ViewerView: NSView {
     let statsLayer = CATextLayer()
     let edgeChrome = EdgeChromeView(frame: .zero)
     let toastView = ToastView(frame: .zero)
+    let transferBar = TransferBarView(frame: .zero)
     var streamSize = CGSize(width: 16, height: 9) {
         didSet { window?.invalidateCursorRects(for: self) }
     }
@@ -79,6 +80,7 @@ final class ViewerView: NSView {
         edgeChrome.isHidden = true
         addSubview(edgeChrome)
         addSubview(toastView)
+        addSubview(transferBar)
         registerForDraggedTypes([.fileURL])
     }
 
@@ -123,6 +125,7 @@ final class ViewerView: NSView {
         CATransaction.commit()
         edgeChrome.layoutInSuperview()
         toastView.layoutInSuperview()
+        transferBar.layoutInSuperview()
     }
 
     /// Where the picture is drawn (aspect fit).
@@ -236,6 +239,21 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     var onPrivacy: ((UInt8) -> Void)?
     /// Files / folders to send (dropped on the window or picked in the panel).
     var onFiles: (([String]) -> Void)?
+    /// 取消 on a row of the transfer bar ("send" / "recv").
+    var onFileCancel: ((String) -> Void)?
+    /// The host's paste key while files copied here are on the pasteboard: the paths and the
+    /// pasteboard's change count (the same copy pasted again is pasted from what was sent).
+    var onPasteFiles: (([String], Int) -> Void)?
+    /// Files were copied on the host (the clip object of UULAN_EV_CLIPBOARD_FILES).
+    var onHostCopied: (([String: Any]) -> Void)?
+    /// Plain text arrived from the host (cancels any pending FileJob::Offer in MacSession).
+    var onHostText: (() -> Void)?
+    /// Ensures the viewer's file connection is open so the host can list/fetch local clipboard files.
+    var onEnsureFileLink: (() -> Void)?
+    /// The Rust session's handle for this window (uulan_files_fetch takes it).
+    var viewerId: UInt64 = 0
+    /// The host folder 从对方下载… showed last ("" its top level).
+    private var browsePath = ""
 
     private var closeReason: String?
     private let startFullscreen: Bool
@@ -281,6 +299,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         toolbarController.onMenu = { [weak self] kind, anchor in self?.popupMenu(kind: kind, anchor: anchor) }
 
         view.edgeChrome.onMenu = { [weak self] kind, anchor in self?.popupMenu(kind: kind, anchor: anchor) }
+        view.transferBar.onCancel = { [weak self] dir in self?.onFileCancel?(dir) }
         view.edgeChrome.onEdgePosChanged = { [weak self] pos in
             guard let self else { return }
             self.edgePos = pos
@@ -341,6 +360,21 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func showToast(_ text: String) {
         guard !closed else { return }
         view.toastView.show(text)
+    }
+
+    /// The batches under way (files::Transfers::to_json from Rust) for the transfer bar.
+    func setTransfers(json: String) {
+        guard !closed,
+              let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]]
+        else { return }
+        let rows = arr.map { r in
+            TransferBarView.Row(dir: r["dir"] as? String ?? "send",
+                                title: r["title"] as? String ?? "",
+                                detail: r["detail"] as? String ?? "",
+                                fraction: (r["fraction"] as? NSNumber)?.doubleValue,
+                                cancelling: (r["cancelling"] as? NSNumber)?.boolValue ?? false)
+        }
+        view.transferBar.update(rows)
     }
 
     func filesChosen(_ paths: [String]) {
@@ -678,8 +712,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         view.cursor = c
         let p = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
         if window.isKeyWindow && view.videoRect.contains(p) {
-            // Don't override arrow cursor when hovering over the fullscreen edge chrome.
-            if view.edgeChrome.isHidden || !view.edgeChrome.frame.contains(p) {
+            // Don't override arrow cursor when hovering over the fullscreen edge chrome or the transfer bar.
+            if (view.edgeChrome.isHidden || !view.edgeChrome.frame.contains(p)) && !view.transferBar.covers(p) {
                 c.set()
             }
         }
@@ -774,7 +808,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             if dx != 0 || dy != 0 { session.mouseRelative(dx: dx, dy: dy) }
             return
         }
-        if !view.edgeChrome.isHidden && view.edgeChrome.frame.contains(view.convert(e.locationInWindow, from: nil)) {
+        let p = view.convert(e.locationInWindow, from: nil)
+        if (!view.edgeChrome.isHidden && view.edgeChrome.frame.contains(p)) || view.transferBar.covers(p) {
             return
         }
         let (x, y) = view.remotePoint(e)
@@ -921,6 +956,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         applyCursor()
         view.edgeChrome.layoutInSuperview()
         view.toastView.layoutInSuperview()
+        view.transferBar.layoutInSuperview()
     }
 
     func windowDidChangeBackingProperties(_ notification: Notification) {
@@ -953,6 +989,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func windowWillClose(_ notification: Notification) {
         guard !closed else { return }
         closed = true
+        if let s = window.attachedSheet { window.endSheet(s) }
         reconnectGen &+= 1
         unlockMouse()
         if let m = monitor { NSEvent.removeMonitor(m) }

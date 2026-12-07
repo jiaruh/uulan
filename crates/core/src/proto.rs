@@ -63,9 +63,10 @@ pub const FILE_BEGIN: u8 = 0x42;
 pub const FILE_DATA: u8 = 0x43;
 /// The open file is complete.
 pub const FILE_END: u8 = 0x44;
-/// u32 batch id, u8 status (0 complete, 1 cancelled / failed).
+/// u32 batch id, u8 status (FILE_END_*), then optionally str16 why (status 1: what went wrong).
 pub const FILE_BATCH_END: u8 = 0x45;
-/// Receiver -> sender: u32 batch id, stop sending it.
+/// Receiver -> sender: u32 batch id, stop sending it; then optionally u8 reason (FILE_CANCEL_*)
+/// and str16 why (reason 0: what went wrong). Old senders read only the batch id.
 pub const FILE_CANCEL: u8 = 0x46;
 /// UTF-8 text to show the person on the other side (e.g. "nothing copied").
 pub const FILE_NOTICE: u8 = 0x47;
@@ -132,6 +133,14 @@ impl Writer {
         }
         self.u8(n as u8).bytes(&s.as_bytes()[..n])
     }
+    /// u16 length + UTF-8 (truncated to 65535 bytes on a char boundary).
+    pub fn str16(&mut self, s: &str) -> &mut Self {
+        let mut n = s.len().min(u16::MAX as usize);
+        while !s.is_char_boundary(n) {
+            n -= 1;
+        }
+        self.u16(n as u16).bytes(&s.as_bytes()[..n])
+    }
     pub fn udp_header(&mut self, ty: u8, flags: u8, token: u32) -> &mut Self {
         self.u16(MAGIC).u8(ty).u8(flags).u32(token)
     }
@@ -172,6 +181,11 @@ impl<'a> Reader<'a> {
     /// u8 length + UTF-8.
     pub fn str8(&mut self) -> Option<String> {
         let n = self.u8()? as usize;
+        Some(String::from_utf8_lossy(self.take(n)?).into_owned())
+    }
+    /// u16 length + UTF-8.
+    pub fn str16(&mut self) -> Option<String> {
+        let n = self.u16()? as usize;
         Some(String::from_utf8_lossy(self.take(n)?).into_owned())
     }
     pub fn rest(&mut self) -> &'a [u8] {

@@ -94,7 +94,10 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                     Some(m) => eprintln!("files: {m}"),
                     None => eprintln!("files: {e:?}"),
                 });
-                match crate::files::FileLink::connect(client.info.addr, client.info.token, std::sync::Arc::new(move || dest.clone()), ev) {
+                match crate::files::FileLink::connect(client.info.addr, client.info.token, std::sync::Arc::new(move |p| match p {
+                    crate::files::Purpose::Save => dest.clone(),
+                    p => crate::files::default_dest(p),
+                }), ev) {
                     Ok(link) => {
                         if let Some(v) = send {
                             link.send(v.split(';').map(std::path::PathBuf::from).collect());

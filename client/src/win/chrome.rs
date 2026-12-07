@@ -14,7 +14,7 @@ const FAB: f32 = 34.0;
 const FAB_TOP: f32 = 6.0;
 const FAB_RADIUS: f32 = 10.0;
 
-const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+pub(super) const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF(r as u32 | (g as u32) << 8 | (b as u32) << 16)
 }
 const CLOSE_HOVER: COLORREF = rgb(196, 43, 28);
@@ -298,13 +298,13 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-unsafe fn fill(hdc: HDC, rc: &RECT, c: COLORREF) {
+pub(super) unsafe fn fill(hdc: HDC, rc: &RECT, c: COLORREF) {
     let b = CreateSolidBrush(c);
     FillRect(hdc, rc, b);
     let _ = DeleteObject(b);
 }
 
-unsafe fn round_fill(hdc: HDC, rc: &RECT, r: i32, c: COLORREF) {
+pub(super) unsafe fn round_fill(hdc: HDC, rc: &RECT, r: i32, c: COLORREF) {
     let b = CreateSolidBrush(c);
     let ob = SelectObject(hdc, b);
     let op = SelectObject(hdc, GetStockObject(NULL_PEN));
@@ -314,7 +314,7 @@ unsafe fn round_fill(hdc: HDC, rc: &RECT, r: i32, c: COLORREF) {
     let _ = DeleteObject(b);
 }
 
-unsafe fn round_frame(hdc: HDC, rc: &RECT, r: i32, fill_c: COLORREF, border: COLORREF) {
+pub(super) unsafe fn round_frame(hdc: HDC, rc: &RECT, r: i32, fill_c: COLORREF, border: COLORREF) {
     let b = CreateSolidBrush(fill_c);
     let pen = CreatePen(PS_SOLID, 1, border);
     let ob = SelectObject(hdc, b);
@@ -326,7 +326,7 @@ unsafe fn round_frame(hdc: HDC, rc: &RECT, r: i32, fill_c: COLORREF, border: COL
     let _ = DeleteObject(b);
 }
 
-unsafe fn text(hdc: HDC, s: &str, rc: &RECT, color: COLORREF, flags: DRAW_TEXT_FORMAT) {
+pub(super) unsafe fn text(hdc: HDC, s: &str, rc: &RECT, color: COLORREF, flags: DRAW_TEXT_FORMAT) {
     // An empty Vec's pointer is dangling (0x2) and DrawTextW reads it even for length 0.
     if s.is_empty() {
         return;
@@ -337,12 +337,12 @@ unsafe fn text(hdc: HDC, s: &str, rc: &RECT, color: COLORREF, flags: DRAW_TEXT_F
     DrawTextW(hdc, &mut w, &mut r, flags | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
 }
 
-fn inside(rc: &RECT, x: i32, y: i32) -> bool {
+pub(super) fn inside(rc: &RECT, x: i32, y: i32) -> bool {
     x >= rc.left && x < rc.right && y >= rc.top && y < rc.bottom
 }
 
 /// Double-buffered paint of a whole window.
-unsafe fn paint_buffered(hwnd: HWND, height: Option<i32>, f: impl FnOnce(HDC, RECT)) {
+pub(super) unsafe fn paint_buffered(hwnd: HWND, height: Option<i32>, f: impl FnOnce(HDC, RECT)) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
@@ -412,7 +412,7 @@ impl Ui {
         }
     }
 
-    fn text_width(&self, s: &str) -> i32 {
+    pub(super) fn text_width(&self, s: &str) -> i32 {
         if s.is_empty() {
             return 0;
         }

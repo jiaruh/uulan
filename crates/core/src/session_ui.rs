@@ -52,6 +52,14 @@ pub enum Cmd {
     SendFiles,
     /// Have the host send the files copied on it.
     PullFiles,
+    /// Stop the file transfers under way, both directions.
+    CancelFiles,
+    /// Pick folders and send them to the host (Windows: its picker does files or folders).
+    SendFolder,
+    /// Browse the host's files and download what is picked.
+    BrowseFiles,
+    /// Toggle optional 4:4:4 chroma subsampling (requires reconnect).
+    Chroma444,
 }
 
 const ID_DISPLAY: u32 = 1000;
@@ -82,6 +90,10 @@ impl Cmd {
             Cmd::Privacy => 1509,
             Cmd::SendFiles => 1510,
             Cmd::PullFiles => 1511,
+            Cmd::CancelFiles => 1512,
+            Cmd::SendFolder => 1513,
+            Cmd::BrowseFiles => 1514,
+            Cmd::Chroma444 => 1515,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -109,6 +121,10 @@ impl Cmd {
             1509 => Cmd::Privacy,
             1510 => Cmd::SendFiles,
             1511 => Cmd::PullFiles,
+            1512 => Cmd::CancelFiles,
+            1513 => Cmd::SendFolder,
+            1514 => Cmd::BrowseFiles,
+            1515 => Cmd::Chroma444,
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -269,6 +285,8 @@ pub struct State<'a> {
     pub game: bool,
     /// The host confirmed its privacy screen is on.
     pub privacy: bool,
+    /// Files are being sent or received (取消所有传输 can be used).
+    pub transfers: bool,
 }
 
 impl State<'_> {

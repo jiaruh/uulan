@@ -38,7 +38,11 @@ extern "C" {
     fn ls_viewer_set_ui(id: u64, ui_json: *const c_char);
     fn ls_viewer_reconnect(id: u64, params_json: *const c_char);
     fn ls_viewer_toast(id: u64, text: *const c_char);
+    fn ls_viewer_transfers(id: u64, rows_json: *const c_char);
     fn ls_viewer_send_combo(id: u64, scancodes_json: *const c_char);
+    fn ls_viewer_offer_files(id: u64, clip_json: *const c_char);
+    fn ls_viewer_withdraw_files(id: u64);
+    fn ls_host_paste_files(paths_json: *const c_char);
 }
 
 /// Takes ownership of a string returned by the Swift side.
@@ -328,6 +332,10 @@ struct MacSession {
     files_connecting: bool,
     /// The file connection being opened hands its result over here (with its generation).
     files_slot: Arc<Mutex<Option<(u64, Result<FileLink, String>)>>>,
+    /// Events of the file connection, taken in on this thread ("file_events").
+    file_events: Arc<Mutex<VecDeque<FileEvent>>>,
+    /// The batches under way, shown in the window's transfer bar.
+    transfers: Transfers,
     req: SessionRequest,
     good: SessionRequest,
     good_game: bool,
@@ -357,6 +365,8 @@ impl MacSession {
             file_jobs: Vec::new(),
             files_connecting: false,
             files_slot: Arc::new(Mutex::new(None)),
+            file_events: Arc::new(Mutex::new(VecDeque::new())),
+            transfers: Transfers::default(),
             req,
             good,
             good_game: false,
@@ -379,6 +389,7 @@ impl MacSession {
             fullscreen: self.fullscreen,
             game: self.game,
             privacy: self.privacy,
+            transfers: self.transfers_active(),
         };
         let j = cstr(&session_ui::ui_json(&st).to_string());
         unsafe { ls_viewer_set_ui(self.id, j.as_ptr()) };
@@ -590,8 +601,11 @@ impl MacSession {
                 self.toast(if on { "正在开启隐私屏…" } else { "正在关闭隐私屏…" });
                 self.viewer_cmd(if on { "privacy_on" } else { "privacy_off" });
             }
-            Cmd::SendFiles => self.viewer_cmd("pick_files"),
+            // The Mac panel picks files and folders alike.
+            Cmd::SendFiles | Cmd::SendFolder => self.viewer_cmd("pick_files"),
             Cmd::PullFiles => self.file_job(FileJob::Pull),
+            Cmd::BrowseFiles => self.browse_files(),
+            Cmd::CancelFiles => self.cancel_files(None),
             Cmd::Disconnect => unsafe { ls_viewer_close(self.id) },
             Cmd::Refresh => self.viewer_cmd("refresh"),
             Cmd::Combo(k) => {
@@ -636,22 +650,40 @@ impl MacSession {
         if std::mem::replace(&mut self.files_connecting, true) {
             return;
         }
+        self.connect_file_link(addr, token);
+    }
+
+    fn connect_file_link(&mut self, addr: SocketAddr, token: u32) {
         let (tx, slot, gen) = (self.tx.clone(), self.files_slot.clone(), self.conn_gen);
+        let queue = self.file_events.clone();
         let _ = std::thread::Builder::new().name("files-connect".into()).spawn(move || {
             let etx = std::sync::Mutex::new(tx.clone());
             let ev: EventFn = Arc::new(move |e: FileEvent| {
-                let reveal = match &e {
-                    FileEvent::Done { dir: Dir::Recv, items, .. } => items.first().map(|p| p.to_string_lossy().into_owned()),
-                    _ => None,
-                };
-                if let Some(text) = e.message() {
-                    let _ = etx.lock().unwrap().send(json!({ "event": "file_msg", "text": text, "reveal": reveal }));
-                }
+                queue.lock().unwrap().push_back(e);
+                let _ = etx.lock().unwrap().send(json!({ "event": "file_events" }));
             });
-            let r = FileLink::connect(addr, token, Arc::new(files::default_downloads), ev).map_err(|e| format!("{e:#}"));
+            let r = FileLink::connect(addr, token, Arc::new(files::default_dest), ev).map_err(|e| format!("{e:#}"));
             *slot.lock().unwrap() = Some((gen, r));
             let _ = tx.send(json!({ "event": "files_link" }));
         });
+    }
+
+    /// Runs `job` on the file connection, opening it first if need be (off this thread).
+    fn file_job(&mut self, job: FileJob) {
+        let Some((addr, token)) = self.file_target else {
+            return self.toast("未连接，无法传输文件");
+        };
+        if let Some((g, link)) = &self.files {
+            if *g == self.conn_gen && !link.is_closed() {
+                let link = link.clone();
+                return self.run_file_job(&link, job);
+            }
+        }
+        self.file_jobs.push(job);
+        if std::mem::replace(&mut self.files_connecting, true) {
+            return;
+        }
+        self.connect_file_link(addr, token);
     }
 
     fn on_files_link(&mut self) {
@@ -691,13 +723,119 @@ impl MacSession {
         }
     }
 
-    fn on_file_msg(&mut self, v: &Value) {
-        if let Some(t) = v["text"].as_str() {
-            self.toast(t);
+    /// 从对方下载…: needs a host that answers FILE_DIR.
+    fn browse_files(&mut self) {
+        if self.file_browse {
+            self.file_job(FileJob::Browse);
+        } else {
+            self.toast("对方的 uulan 版本较旧，不能浏览它的文件；请先更新对方，或在对方电脑上复制文件后用「接收对方复制的文件」");
         }
-        // In fullscreen Finder would come up over the session; the toast says where they are.
-        if let (Some(p), false) = (v["reveal"].as_str(), self.fullscreen) {
-            reveal(std::path::Path::new(p));
+    }
+
+    /// Files were copied on the host: offered on this Mac's pasteboard (fetched when pasted),
+    /// unless too big to wait for in Finder.
+    fn on_host_copied(&mut self, clip: ClipFiles, gen: u64) {
+        // Drop any older queued Offer so it cannot run after a newer announcement/withdrawal.
+        self.file_jobs.retain(|j| !matches!(j, FileJob::Offer(..)));
+        if clip.tops.is_empty() {
+            unsafe { ls_viewer_withdraw_files(self.id) };
+            return;
+        }
+        match clip.total {
+            Some(t) if t > MAC_PASTE_LIMIT => {
+                unsafe { ls_viewer_withdraw_files(self.id) };
+                let size = files::size(t);
+                self.toast(&format!(
+                    "对方复制的{}（{size}）超过直接粘贴上限（1 GB），请用「文件 › 接收对方复制的文件」或「从对方下载…」",
+                    clip.label()
+                ));
+            }
+            Some(t) => {
+                if t > (256 << 20) {
+                    let size = files::size(t);
+                    self.toast(&format!(
+                        "对方复制了{}（{size}），直接粘贴时将按需传输",
+                        clip.label()
+                    ));
+                }
+                self.file_job(FileJob::Offer(clip, gen));
+            }
+            None => {
+                self.toast(&format!(
+                    "对方复制了{}（文件较多），直接粘贴时将按需传输",
+                    clip.label()
+                ));
+                self.file_job(FileJob::Offer(clip, gen));
+            }
+        }
+    }
+
+    /// File connection events: batches under way go to the transfer bar, the rest (done,
+    /// failed, cancelled, notices) to toasts.
+    fn on_file_events(&mut self) {
+        let evs: Vec<FileEvent> = self.file_events.lock().unwrap().drain(..).collect();
+        let was = self.transfers_active();
+        let mut changed = false;
+        for e in evs {
+            if let Some(line) = e.log_line() {
+                eprintln!("{line}");
+            }
+            changed |= self.transfers.apply(&e);
+            if let Some(m) = e.message().filter(|_| !e.is_progress()) {
+                self.toast(&m);
+            }
+            // In fullscreen Finder would come up over the session; the toast says where they are.
+            if let (FileEvent::Done { dir: Dir::Recv, purpose: Purpose::Save, items, .. }, false) = (&e, self.fullscreen) {
+                if let Some(p) = items.first() {
+                    reveal(p);
+                }
+            }
+        }
+        if changed {
+            self.push_transfers();
+        }
+        if self.transfers_active() != was {
+            self.push_ui(); // 取消所有传输 is enabled only with something under way
+        }
+    }
+
+    fn transfers_active(&self) -> bool {
+        self.transfers.is_active() || self.file_jobs.iter().any(|j| matches!(j, FileJob::Send(_) | FileJob::Paste(..)))
+    }
+
+    fn push_transfers(&self) {
+        let j = cstr(&self.transfers.to_json().to_string());
+        unsafe { ls_viewer_transfers(self.id, j.as_ptr()) };
+    }
+
+    /// 取消 on a row of the transfer bar (`Some(dir)`), or 取消所有传输 (None).
+    fn cancel_files(&mut self, dir: Option<Dir>) {
+        let was = self.transfers_active();
+        let mut any = false;
+        if dir != Some(Dir::Recv) {
+            // Still waiting for the file connection to open.
+            let n = self.file_jobs.len();
+            self.file_jobs.retain(|j| !matches!(j, FileJob::Send(_) | FileJob::Paste(..)));
+            any |= self.file_jobs.len() != n;
+        }
+        let dirs = match dir {
+            Some(d) => vec![d],
+            None => vec![Dir::Send, Dir::Recv],
+        };
+        if let Some((_, link)) = self.files.as_ref().filter(|(_, l)| !l.is_closed()) {
+            for d in dirs {
+                if link.cancel(d) {
+                    any = true;
+                    self.transfers.set_cancelling(d);
+                }
+            }
+        }
+        if !any {
+            self.toast("没有正在进行的文件传输");
+        }
+        self.push_transfers();
+        if self.transfers_active() != was {
+            self.push_ui();
         }
     }
 }

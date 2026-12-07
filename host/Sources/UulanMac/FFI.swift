@@ -237,7 +237,8 @@ private func resolveViewer(_ id: UInt64) -> ViewerController? {
 /// Connects (in the background) and opens a viewer window. Params JSON: host, port, password,
 /// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, swap_ctrl_cmd,
 /// show_stats, fullscreen, show_toolbar, edge_pos. Events: connected, reconnected,
-/// reconnect_failed, cmd, edge_pos, window_state, then exactly one closed. Any thread.
+/// reconnect_failed, cmd, edge_pos, window_state, privacy, files, file_cancel, paste_files,
+/// host_copied, then exactly one closed. Any thread.
 @_cdecl("ls_viewer_open")
 public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, _ ctx: UnsafeMutableRawPointer?) -> UInt64 {
     viewerIdLock.lock()
@@ -285,6 +286,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
                                      showToolbar: showToolbar, edgePos: edgePos)
             // Register controller BEFORE emitting "connected" so immediate ls_viewer_set_ui finds it.
             slot.controller = c
+            c.viewerId = id
             c.onCommand = { cmdId in
                 slot.emitEvent(["event": "cmd", "id": Int(cmdId)])
             }
@@ -305,6 +307,21 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             c.onFiles = { paths in
                 slot.emitEvent(["event": "files", "paths": paths])
+            }
+            c.onFileCancel = { dir in
+                slot.emitEvent(["event": "file_cancel", "dir": dir])
+            }
+            c.onPasteFiles = { paths, key in
+                slot.emitEvent(["event": "paste_files", "paths": paths, "key": key])
+            }
+            c.onHostCopied = { clip in
+                slot.emitEvent(["event": "host_copied", "clip": clip])
+            }
+            c.onHostText = {
+                slot.emitEvent(["event": "host_text"])
+            }
+            c.onEnsureFileLink = {
+                slot.emitEvent(["event": "ensure_file_link"])
             }
             c.onClosed = { [weak c] reason in
                 viewerSlots[id] = nil
@@ -349,6 +366,35 @@ public func ls_viewer_toast(_ id: UInt64, _ text: UnsafePointer<CChar>) {
     let s = String(cString: text)
     onMain {
         resolveViewer(id)?.showToast(s)
+    }
+}
+
+/// The transfer bar's rows (files::Transfers::to_json): the file batches under way.
+@_cdecl("ls_viewer_transfers")
+public func ls_viewer_transfers(_ id: UInt64, _ rows_json: UnsafePointer<CChar>) {
+    let s = String(cString: rows_json)
+    onMain {
+        resolveViewer(id)?.setTransfers(json: s)
+    }
+}
+
+/// Files copied on the host (clip JSON as in UULAN_EV_CLIPBOARD_FILES), with the file connection
+/// ready to fetch them: offered on this Mac's pasteboard.
+@_cdecl("ls_viewer_offer_files")
+public func ls_viewer_offer_files(_ id: UInt64, _ clip_json: UnsafePointer<CChar>) {
+    let s = String(cString: clip_json)
+    onMain {
+        guard id != 0 else { return }
+        resolveViewer(id)?.offerFiles(json: s)
+    }
+}
+
+/// The host's copied files can no longer be pasted here: off the pasteboard, if still on it.
+@_cdecl("ls_viewer_withdraw_files")
+public func ls_viewer_withdraw_files(_ id: UInt64) {
+    onMain {
+        guard id != 0 else { return }
+        resolveViewer(id)?.withdrawFiles()
     }
 }
 
