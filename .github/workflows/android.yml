@@ -1,0 +1,115 @@
+name: android
+
+# The Android app is released on its own, with android-v<version> tags
+# (mobile/android/version.properties); the desktop apps keep their v* tags. Pushes and pull
+# requests build and test it when its code or the shared Rust code changes (path filters don't
+# apply to tags).
+on:
+  push:
+    branches: [main]
+    tags: ["android-v*"]
+    paths:
+      - "mobile/android/**"
+      - "crates/core/**"
+      - "crates/mobile-ffi/**"
+      - "Cargo.lock"
+      - "tools/build-android*.sh"
+      - "tools/package-android.sh"
+      - ".github/workflows/android.yml"
+  pull_request:
+    paths:
+      - "mobile/android/**"
+      - "crates/core/**"
+      - "crates/mobile-ffi/**"
+      - "Cargo.lock"
+      - "tools/build-android*.sh"
+      - "tools/package-android.sh"
+      - ".github/workflows/android.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  android:
+    name: Android APK + tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The whole history with tags: the release notes list the commits since the previous tag.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        run: |
+          version=$(sed -n 's/^versionName=//p' mobile/android/version.properties | tr -d '[:space:]')
+          if [ "android-v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME but mobile/android/version.properties says $version"
+            exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      # The Rust library (tools/build-android-ffi.sh, with the runner's NDK), unit tests, debug APK.
+      - name: Tests and debug APK
+        run: tools/build-android.sh
+
+      # Signed with uulan's Android release key (the ANDROID_KEYSTORE* secrets; the original is
+      # ~/uulan-android-release.jks on the maintainer's Mac). Android installs an update only over
+      # an app signed with the same key, so a release without it fails instead of shipping an APK
+      # nobody can update to.
+      - name: Signed release APK
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          UULAN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          UULAN_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          UULAN_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::no ANDROID_KEYSTORE secret: a release must be signed with the uulan release key"
+            exit 1
+          fi
+          export UULAN_ANDROID_KEYSTORE="$RUNNER_TEMP/uulan-release.jks"
+          printf '%s' "$KEYSTORE" | base64 --decode > "$UULAN_ANDROID_KEYSTORE"
+          tools/package-android.sh --skip-ffi
+          rm -f "$UULAN_ANDROID_KEYSTORE"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-android
+          path: |
+            mobile/android/app/build/outputs/apk/debug/app-debug.apk
+            dist/uulan-android-*.apk
+          if-no-files-found: error
+
+      # Not marked "Latest": that stays the desktop release, which the README's links point to.
+      - name: GitHub release
+        if: startsWith(github.ref, 'refs/tags/android-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#android-v}
+          tools/release-notes.sh "$GITHUB_REF_NAME" > notes.md && cat notes.md
+          cd dist
+          sha256sum "uulan-android-$version.apk" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "uulan Android $version" \
+            --latest=false --notes-file ../notes.md "uulan-android-$version.apk" SHA256SUMS

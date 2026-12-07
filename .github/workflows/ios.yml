@@ -1,0 +1,100 @@
+name: ios
+
+# The iOS app is released on its own, with ios-v<version> tags (MARKETING_VERSION in
+# mobile/ios/project.yml); the desktop apps keep their v* tags. Unsigned: there is no Apple
+# developer account, people sign the IPA with their own Apple ID (AltStore, SideStore,
+# Sideloadly) or install it with TrollStore. Pushes and pull requests build it when its code or
+# the shared code changes (path filters don't apply to tags).
+on:
+  push:
+    branches: [main]
+    tags: ["ios-v*"]
+    paths:
+      - "mobile/ios/**"
+      - "crates/core/**"
+      - "crates/mobile-ffi/**"
+      - "host/Sources/UulanAppleCore/**"
+      - "host/Package.swift"
+      - "Cargo.lock"
+      - "tools/build-ios*.sh"
+      - "tools/package-ios-ipa.sh"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "mobile/ios/**"
+      - "crates/core/**"
+      - "crates/mobile-ffi/**"
+      - "host/Sources/UulanAppleCore/**"
+      - "host/Package.swift"
+      - "Cargo.lock"
+      - "tools/build-ios*.sh"
+      - "tools/package-ios-ipa.sh"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ios:
+    name: iOS app (unsigned IPA)
+    runs-on: xcode-27
+    permissions:
+      contents: write
+    steps:
+      # The whole history with tags: the release notes list the commits since the previous tag.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        run: |
+          version=$(sed -n 's/^ *MARKETING_VERSION: *"\{0,1\}\([0-9][0-9.]*\)"\{0,1\} *$/\1/p' mobile/ios/project.yml | head -1)
+          if [ "ios-v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::tag $GITHUB_REF_NAME but mobile/ios/project.yml says $version"
+            exit 1
+          fi
+
+      # The same Xcode as the desktop build (build.yml).
+      - name: Xcode 27.2
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app
+          xcodebuild -version
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios-xcode27.2
+
+      - name: XcodeGen
+        run: command -v xcodegen >/dev/null || brew install xcodegen
+
+      # The Rust library (tools/build-ios-ffi.sh), then the app archived for devices, unsigned.
+      - name: Unsigned IPA
+        run: tools/package-ios-ipa.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: uulan-ios
+          path: dist/uulan-ios-*-unsigned.ipa
+          if-no-files-found: error
+
+      # Not marked "Latest": that stays the desktop release, which the README's links point to.
+      - name: GitHub release
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=${GITHUB_REF_NAME#ios-v}
+          tools/release-notes.sh "$GITHUB_REF_NAME" > notes.md && cat notes.md
+          cd dist
+          shasum -a 256 "uulan-ios-$version-unsigned.ipa" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "uulan iOS $version" \
+            --latest=false --notes-file ../notes.md "uulan-ios-$version-unsigned.ipa" SHA256SUMS

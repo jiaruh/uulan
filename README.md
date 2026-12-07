@@ -235,6 +235,12 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
 
 Windows 的两个文件都没有代码签名，SmartScreen 提示时点「更多信息 → 仍要运行」。
 
+手机和平板版（控制端，用来连电脑）单独发布，在 Releases 里找 `uulan Android` / `uulan iOS` 开头的版本：
+
+- `uulan-android-<版本>.apk`：Android 8.0 及以上。第一次安装要允许「安装未知应用」；以后直接装新版 APK 覆盖更新。
+- `uulan-ios-<版本>-unsigned.ipa`：iOS / iPadOS 16 及以上，没有签名：用 AltStore、SideStore 或 Sideloadly 加自己的
+  Apple ID 安装（免费 Apple ID 签的 7 天后要续签），或者用 TrollStore 安装。
+
 ### 被控端
 
 1. 打开 uulan，到「本机」页打开「允许被控」，页面上会显示设备名、IP 和密码。
@@ -368,6 +374,24 @@ GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](htt
 只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe`。
 安装包的图标 `installer/uulan.ico` 由 `installer/make-ico.py` 从 Mac 版图标生成。
 
+### Android 和 iOS
+
+手机端是控制端，界面分别用 Kotlin（Jetpack Compose）和 SwiftUI 写，连接、协议和文件传输用和桌面端同一份 Rust 代码
+（`crates/core`，C 接口在 `crates/mobile-ffi`，Mac 版也链接它）。
+
+```bash
+tools/build-android.sh        # Rust 库（NDK）、单元测试、debug APK；要 Android SDK 和 NDK、JDK 17+
+tools/package-android.sh      # 正式签名的 dist/uulan-android-<版本>.apk
+tools/build-ios.sh            # Rust 库、模拟器构建；要 Xcode 和 XcodeGen（brew install xcodegen）
+tools/package-ios-ipa.sh      # 未签名的 dist/uulan-ios-<版本>-unsigned.ipa
+```
+
+Android 每个版本都要用同一把签名密钥，否则装过的人没法覆盖更新：密钥是 `~/uulan-android-release.jks`，
+密码在 `~/uulan-android-release.properties`（Gradle 自动读，也可以放 `mobile/android/keystore.properties`），
+CI 用仓库 Secrets `ANDROID_KEYSTORE`（jks 的 base64）、`ANDROID_KEYSTORE_PASSWORD`、`ANDROID_KEY_ALIAS`、
+`ANDROID_KEY_PASSWORD`。这两个文件要另外备份：丢了就只能换包名重新发布。`tools/package-android.sh` 会核对 APK
+的证书是不是这把密钥的。iOS 没有 Apple 开发者账号，只发未签名的 IPA。
+
 ### 测试和 CI
 
 ```bash
@@ -396,10 +420,23 @@ Mac 控制端每 10 秒在 `~/Library/Logs/uulan/host.log` 写一行 `viewer:`�
 文件传输（包括复制粘贴）开始、完成（用时、平均速度）、取消、失败各写一行 `files:`：Mac 在 `host.log`，
 Windows 控制端在 `%APPDATA%\uulan\client.log`，被控端在 `host.log`（系统服务在 `system-host.log`）。
 
-`.github/workflows/build.yml` 在每次推送和 PR 时分别在 macOS 和 Windows 上跑测试、打包；
-推送 `v*` 标签（要和 `client/Cargo.toml` 里的版本一致）时把 Mac 安装包和 zip、Windows 安装包和免安装版发布到 Releases。
-发布说明由 `tools/release-notes.sh` 按上一个标签以来的提交生成：提交标题写成 `feat: …`（功能）、`fix: …`（修复）、
-`docs:` / `ci:` / `refactor:` 等（其他），用使用者看得懂的中文写；改版本号的提交写 `chore(release): …`，不进说明。
+桌面端、Android、iOS 在同一个仓库里，但各自发版，版本号和节奏互不牵连：
+
+| | 版本号在 | 发布标签 | CI |
+|---|---|---|---|
+| 桌面（Mac、Windows） | `client/Cargo.toml` | `v0.4.1` | `.github/workflows/build.yml` |
+| Android | `mobile/android/version.properties` | `android-v0.1.0` | `.github/workflows/android.yml` |
+| iOS | `mobile/ios/project.yml` 的 `MARKETING_VERSION` | `ios-v0.1.0` | `.github/workflows/ios.yml` |
+
+每次推送和 PR 只跑改动涉及的那几个：只改手机端不跑桌面的，手机端在自己的代码或共用的 Rust 代码（`crates/core`、
+`crates/mobile-ffi`，iOS 还有 `host/Sources/UulanAppleCore`）变了时才跑。推送标签（要和对应的版本号一致）时打包并发布
+到 Releases：桌面版是 Mac 安装包和 zip、Windows 安装包和免安装版，标为 Latest（README 里的下载链接指向它）；手机版是
+APK 或未签名 IPA，不标 Latest。改了共用协议的话，手机端新版本要能连旧的桌面端，反过来也一样（新功能靠握手里的能力标记协商）。
+
+发布说明由 `tools/release-notes.sh <标签>` 按同一个 App 上一个标签以来、改到它的提交生成：只改手机端的提交不进桌面版说明，
+手机端只收自己目录和共用 Rust 代码的提交；`fix(android): …` 这样写了别的平台的 scope 也会被排除。提交标题写成 `feat: …`
+（功能）、`fix: …`（修复）、`docs:` / `ci:` / `refactor:` 等（其他），用使用者看得懂的中文写；改版本号的提交写
+`chore(release): …`，不进说明。
 
 ## 限制和已知问题
 

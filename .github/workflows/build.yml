@@ -1,10 +1,29 @@
 name: build
 
+# The desktop apps (Mac, Windows), released with v* tags. The phone apps have workflows and tags
+# of their own (android.yml, ios.yml): changes only to them don't run this one (path filters
+# don't apply to tags).
 on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore:
+      - "mobile/**"
+      - "tools/build-android*.sh"
+      - "tools/build-ios*.sh"
+      - "tools/package-android.sh"
+      - "tools/package-ios-ipa.sh"
+      - ".github/workflows/android.yml"
+      - ".github/workflows/ios.yml"
   pull_request:
+    paths-ignore:
+      - "mobile/**"
+      - "tools/build-android*.sh"
+      - "tools/build-ios*.sh"
+      - "tools/package-android.sh"
+      - "tools/package-ios-ipa.sh"
+      - ".github/workflows/android.yml"
+      - ".github/workflows/ios.yml"
   workflow_dispatch:
 
 concurrency:
@@ -161,4 +180,4 @@ jobs:
           files="uulan-macos-arm64.pkg uulan-macos-arm64.zip uulan-windows-x64-setup.exe uulan-windows-x64.exe"
           sha256sum $files > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --notes-file ../notes.md $files SHA256SUMS
+            --latest --notes-file ../notes.md $files SHA256SUMS
