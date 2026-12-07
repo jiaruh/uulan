@@ -339,11 +339,13 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 tools/package-mac.sh
 ```
 
-产出 `dist/uulan.app` 和裸二进制 `dist/uulan`。脚本会用钥匙串里第一个 Apple Development 或 Developer ID 证书签名，
-也可以用 `UULAN_SIGN_ID` 指定。签名固定时，更新后不用重新授权屏幕录制和辅助功能；没有证书时退回 ad-hoc 签名，
-每次更新都要重新授权。发布版由 CI 用 uulan 自己的自签名证书「uulan Release Signing」签名，证书在仓库的 Secrets
-`MACOS_SIGN_P12`（p12 的 base64）和 `MACOS_SIGN_P12_PASSWORD` 里；打 tag 发布时没有它会直接失败，免得发出签名
-变了的版本（那样所有用户更新后都要重新授权）。这张证书要一直用下去，换了证书等于换了签名。
+产出 `dist/uulan.app` 和裸二进制 `dist/uulan`。macOS 的屏幕录制、辅助功能权限认的是 bundle id 加签名证书，
+所以发布版和本机编译的开发版用同一张证书：uulan 自己的自签名证书「uulan Release Signing」。CI 从仓库的 Secrets
+`MACOS_SIGN_P12`（p12 的 base64）和 `MACOS_SIGN_P12_PASSWORD` 取它；本机有 `local/signing/uulan-signing.p12`
+（同一张证书，不进 git，密码在旁边的 `p12-password`）时脚本自动用它，导入 `target/` 下单独的钥匙串（不碰登录钥匙串）。
+这样发布版和开发版共用一份授权，互相替换不用重新允许。都没有时依次退回 `UULAN_SIGN_ID` 指定的、钥匙串里第一个
+Apple Development / Developer ID 证书、ad-hoc 签名（每次更新都要重新授权）。打 tag 发布时没有这张证书会直接失败，
+免得发出签名变了的版本（那样所有用户更新后都要重新授权）。这张证书要一直用下去，换了证书等于换了签名。
 
 ```bash
 tools/package-mac-pkg.sh

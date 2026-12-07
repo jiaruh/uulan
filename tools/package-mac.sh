@@ -4,13 +4,19 @@
 #   tools/package-mac.sh              build (release), package, sign
 #   tools/package-mac.sh --no-build   package what target/release already has
 #
-# $UULAN_BUNDLE_ID overrides the bundle id (io.github.jizizr.uulan): macOS ties the Screen Recording /
-# Accessibility grants to it, so a build that should keep an earlier build's grants needs that id.
+# macOS ties the Screen Recording / Accessibility grants to the bundle id and the signing
+# certificate. Releases are signed with uulan's own certificate ("uulan Release Signing", the
+# MACOS_SIGN_P12 repository secret), so a build signed with it here, under the same bundle id,
+# shares the released app's grants: allowed once, kept by every release and dev build.
 #
-# Signing: $UULAN_SIGN_ID (identity name or SHA-1) if set, else the first "Apple Development"
-# or "Developer ID Application" identity in the keychain, else ad-hoc. macOS keeps the Screen
-# Recording / Accessibility grants across updates only for a real identity: an ad-hoc signature
-# changes with every build, and the app has to be allowed again after each one.
+# Signing, the first that is there:
+#   $UULAN_SIGN_ID (identity name or SHA-1; CI sets it after importing the secret)
+#   $UULAN_SIGN_P12, by default local/signing/uulan-signing.p12 (the same certificate; password
+#     in p12-password next to it), imported into a keychain of its own under target/ (not the
+#     login keychain, and not added to the keychain search list)
+#   the first "Apple Development" or "Developer ID Application" identity in the keychain
+#   ad-hoc: changes with every build, so the app has to be allowed again after each one
+# $UULAN_BUNDLE_ID overrides the bundle id (io.github.jizizr.uulan).
 set -eu
 ROOT=${0:A:h:h}
 DIST=$ROOT/dist
@@ -38,12 +44,34 @@ if [[ -n ${UULAN_BUNDLE_ID:-} ]]; then
 fi
 
 id=${UULAN_SIGN_ID:-}
+kc_args=()
+p12=${UULAN_SIGN_P12:-$ROOT/local/signing/uulan-signing.p12}
+if [[ -z $id && -f $p12 ]]; then
+  kc=$ROOT/target/uulan-signing.keychain-db
+  kpw_file=$ROOT/target/uulan-signing.keychain-pw
+  if [[ ! -f $kc || ! -f $kpw_file || $p12 -nt $kc ]]; then
+    search=("${(@f)$(security list-keychains -d user | tr -d ' "')}")
+    rm -f $kc
+    mkdir -p ${kc:h}
+    (umask 077; openssl rand -hex 16 > $kpw_file)
+    security create-keychain -p "$(<$kpw_file)" $kc
+    security list-keychains -d user -s $search  # keep it out of the search list
+    security set-keychain-settings $kc          # no auto-lock
+    security unlock-keychain -p "$(<$kpw_file)" $kc
+    security import $p12 -k $kc -P "$(<${p12:h}/p12-password)" -T /usr/bin/codesign >/dev/null
+    security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$(<$kpw_file)" $kc >/dev/null
+  fi
+  security unlock-keychain -p "$(<$kpw_file)" $kc
+  id=$(security find-identity -p codesigning $kc | awk '/"uulan Release Signing"/ {print $2; exit}')
+  [[ -n $id ]] || { echo "no \"uulan Release Signing\" identity in $p12"; exit 1; }
+  kc_args=(--keychain $kc)
+fi
 if [[ -z $id ]]; then
   id=$(security find-identity -v -p codesigning | awk '/"(Apple Development|Developer ID Application):/ {print $2; exit}')
 fi
 if [[ -n $id ]]; then
-  codesign --force --sign "$id" --timestamp=none $tmp
-  how="signed ($(codesign -dvv $tmp 2>&1 | sed -n 's/^Authority=\([^:]*\):.*/\1/p' | head -1))"
+  codesign --force --sign "$id" $kc_args --timestamp=none $tmp
+  how="signed ($(codesign -dvv $tmp 2>&1 | sed -n 's/^Authority=\([^:]*\).*/\1/p' | head -1))"
 else
   codesign --force --sign - $tmp
   how="ad-hoc signed: Screen Recording / Accessibility must be allowed again after each update"
