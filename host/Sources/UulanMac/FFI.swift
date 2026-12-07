@@ -74,6 +74,9 @@ public func ls_interface_kinds() -> UnsafeMutablePointer<CChar>? {
 @_cdecl("ls_hevc_decode_supported")
 public func ls_hevc_decode_supported() -> Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
 
+@_cdecl("ls_hevc_444_supported")
+public func ls_hevc_444_supported() -> Bool { hevc444Supported() }
+
 // MARK: permissions
 
 /// Bit 0: Screen Recording, bit 1: Accessibility.
@@ -215,6 +218,7 @@ private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
     p.hevc = bool("hevc", false)
     p.audio = bool("audio", true)
     p.clipboard = bool("clipboard", true)
+    p.chroma444 = bool("chroma_444", false)
     p.displayId = UInt32(clamping: int("display_id", 0))
     p.cursorInVideo = bool("cursor_in_video", false)
     return p
@@ -232,8 +236,11 @@ private func infoEventPayload(_ event: String, _ i: ViewerInfo) -> [String: Any]
         "fps": i.fps,
         "kbps": i.kbps,
         "hevc": i.hevc,
+        "chroma_444": i.chroma444,
         "token": Int(i.token),
         "peer_ip": i.peerIP,
+        "file_clip_bidir": i.fileClipBidir,
+        "file_browse": i.fileBrowse,
     ]
 }
 

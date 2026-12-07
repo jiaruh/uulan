@@ -345,6 +345,231 @@ private final class SelfTest {
         return finish()
     }
 
+    private func runHevc444Test(host _: MacHost, hevc: Bool) {
+        guard hevc && hevc444Supported() else {
+            note("HEVC 4:4:4：本机硬件不支持 HEVC 4:4:4，跳过")
+            return
+        }
+        var e: ViewerSession?
+        do {
+            e = try ViewerSession.connect(params(hevc: true, chroma444: true))
+        } catch {
+            check(false, "HEVC 4:4:4 会话连接", "\(error)")
+            return
+        }
+        guard let se = e else { return }
+        let i = se.info
+        check(i.hevc && i.chroma444, "HEVC 4:4:4 协商", "hevc=\(i.hevc) chroma444=\(i.chroma444)")
+
+        let pe = Probe(hevc: true, chroma444: true)
+        pe.attach(se)
+        se.start()
+        defer {
+            se.close()
+            _ = wait(3) { self.hostHasSession == false }
+        }
+        let gotFrame = wait(5) { pe.read { $0.firstFrameUs != 0 } }
+        let decoded = wait(3) { pe.decoder.snapshot().decoded > 0 }
+        let snap = pe.decoder.snapshot()
+        let fmt444 = snap.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+        check(gotFrame && decoded && snap.errors == 0 && snap.w == i.width && snap.h == i.height && fmt444,
+              "HEVC 4:4:4 硬编硬解出帧",
+              "\(snap.w)×\(snap.h)，解码 \(snap.decoded) 帧，失败 \(snap.errors) 次，4:4:4=\(fmt444)")
+    }
+
+    private func runBidirFileClipTest(host: MacHost, hevc: Bool) {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("uulan-selftest-clip-\(UUID().uuidString)")
+        let srcDir = workDir.appendingPathComponent("src")
+        let subDir = srcDir.appendingPathComponent("测试目录/空子目录")
+        try? fm.createDirectory(at: subDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let fileA = srcDir.appendingPathComponent("中文文件.txt")
+        let fileB = srcDir.appendingPathComponent("测试目录/nested.bin")
+        let fileEmpty = srcDir.appendingPathComponent("empty.bin")
+        let dataA = Data("你好 uulan 双向文件剪贴板！".utf8)
+        let dataB = Data((0..<(64 * 1024)).map { UInt8($0 & 0xFF) })
+        let dataEmpty = Data()
+        try? dataA.write(to: fileA)
+        try? dataB.write(to: fileB)
+        try? dataEmpty.write(to: fileEmpty)
+
+        var hostClips: [(UInt32, [String: Any])] = []
+        let clipLock = NSLock()
+        host.server.onFileConnection = { fd, token in
+            _ = uulan_host_file_accept(fd, token)
+        }
+        host.server.onSessionEnd = { token in
+            uulan_host_session_end(token)
+        }
+        host.server.onClipboardFiles = { token, clip in
+            clipLock.lock()
+            hostClips.append((token, clip))
+            clipLock.unlock()
+        }
+        defer {
+            host.server.onFileConnection = nil
+            host.server.onSessionEnd = nil
+            host.server.onClipboardFiles = nil
+        }
+
+        var d: ViewerSession?
+        do {
+            d = try ViewerSession.connect(params(hevc: hevc, clipboard: true))
+        } catch {
+            check(false, "双向剪贴板会话连接", "\(error)")
+            return
+        }
+        guard let sd = d else { return }
+        let pd = Probe(hevc: hevc)
+        pd.attach(sd)
+        sd.start()
+        defer {
+            sd.close()
+            _ = wait(3) { self.hostHasSession == false }
+        }
+        guard wait(5, { pd.read { $0.firstFrameUs != 0 } && self.hostHasSession == true }) else {
+            check(false, "双向剪贴板会话就绪", "5 s 内未就绪")
+            return
+        }
+        check(sd.info.clipboard && sd.info.fileClip && sd.info.fileClipBidir,
+              "双向文件剪贴板能力协商",
+              "fileClip=\(sd.info.fileClip) fileClipBidir=\(sd.info.fileClipBidir)")
+
+        let viewerId: UInt64 = 9001
+        do {
+            try ViewerSession.connectViewerFileLink(viewerId: viewerId, host: "127.0.0.1", port: port, token: sd.info.token)
+        } catch {
+            check(false, "文件连接建立", "\(error)")
+            return
+        }
+        defer {
+            ViewerSession.closeViewerFileLink(viewerId: viewerId)
+            uulan_host_session_end(sd.info.token)
+        }
+
+        let srcPaths = [fileA.path, fileEmpty.path, srcDir.appendingPathComponent("测试目录").path]
+
+        // 1. C -> H: Viewer offers local files -> Host decodes, lists, fetches, verifies contents.
+        if let c2hJson = ViewerSession.offerViewerFiles(viewerId: viewerId, paths: srcPaths),
+           let c2hObj = (try? JSONSerialization.jsonObject(with: Data(c2hJson.utf8))) as? [String: Any],
+           let c2hId = (c2hObj["id"] as? NSNumber)?.uint32Value {
+            sd.clipboardFiles(c2hJson)
+            let gotHostAnnounce = wait(3) {
+                clipLock.lock(); defer { clipLock.unlock() }
+                return hostClips.contains { $0.0 == sd.info.token && (($0.1["id"] as? NSNumber)?.uint32Value == c2hId) }
+            }
+            check(gotHostAnnounce, "C→H 文件通告到达被控端", "clip \(c2hId)")
+
+            if case let .success(entries) = ViewerSession.listHostClip(token: sd.info.token, clip: c2hId) {
+                let rels = Set(entries.compactMap { $0["rel"] as? String })
+                let hasAll = rels.contains("中文文件.txt") && rels.contains("empty.bin") &&
+                    rels.contains("测试目录/nested.bin") && rels.contains("测试目录/空子目录")
+                check(hasAll, "C→H 被控端列出文件清单", "共 \(entries.count) 项")
+            } else {
+                check(false, "C→H 被控端列出文件清单", "listHostClip 失败")
+            }
+
+            if case let .success(fetched) = ViewerSession.fetchHostClip(token: sd.info.token, clip: c2hId), fetched.count == 3 {
+                let f0 = try? Data(contentsOf: URL(fileURLWithPath: fetched[0]))
+                let f1 = try? Data(contentsOf: URL(fileURLWithPath: fetched[1]))
+                let f2 = try? Data(contentsOf: URL(fileURLWithPath: fetched[2]).appendingPathComponent("nested.bin"))
+                var isDir: ObjCBool = false
+                let emptyDirOk = fm.fileExists(atPath: URL(fileURLWithPath: fetched[2]).appendingPathComponent("空子目录").path, isDirectory: &isDir) && isDir.boolValue
+                check(f0 == dataA && f1 == dataEmpty && f2 == dataB && emptyDirOk,
+                      "C→H 拉取文件与目录内容一致",
+                      "返回 \(fetched.count) 个顶层项")
+            } else {
+                check(false, "C→H 拉取文件与目录内容一致", "fetchHostClip 失败")
+            }
+        } else {
+            check(false, "C→H 登记控制端 ClipShelf", "offerViewerFiles 返回空")
+        }
+
+        // 2. H -> C: Host announces files -> Viewer receives ClipboardFiles, lists, fetches, verifies contents.
+        host.server.announceClipboardFiles(srcPaths)
+        let gotViewerAnnounce = wait(3) { !pd.read { $0.clipFiles }.isEmpty }
+        if gotViewerAnnounce,
+           let h2cJson = pd.read({ $0.clipFiles.last }),
+           let h2cObj = (try? JSONSerialization.jsonObject(with: Data(h2cJson.utf8))) as? [String: Any],
+           let h2cId = (h2cObj["id"] as? NSNumber)?.uint32Value {
+            check(true, "H→C 文件通告到达控制端", "clip \(h2cId)")
+
+            if case let .success(entries) = ViewerSession.listViewerClip(viewerId: viewerId, clip: h2cId) {
+                let rels = Set(entries.compactMap { $0["rel"] as? String })
+                let hasAll = rels.contains("中文文件.txt") && rels.contains("empty.bin") &&
+                    rels.contains("测试目录/nested.bin") && rels.contains("测试目录/空子目录")
+                check(hasAll, "H→C 控制端列出文件清单", "共 \(entries.count) 项")
+            } else {
+                check(false, "H→C 控制端列出文件清单", "listViewerClip 失败")
+            }
+
+            // 3. Isolated NSPasteboard: RemoteClipFilesOffer + ClipboardSync anti-loopback + 2nd paste cache.
+            let isoPb = NSPasteboard.withUniqueName()
+            defer { isoPb.releaseGlobally() }
+            var syncLoopCount = 0
+            var fetchCount = 0
+            let cbSync = ClipboardSync(
+                pasteboard: isoPb,
+                send: { _ in syncLoopCount += 1 },
+                sendFiles: { _ in syncLoopCount += 1 }
+            )
+            let tops = h2cObj["tops"] as? [[Any]] ?? []
+            let offer = RemoteClipFilesOffer(
+                clipId: h2cId,
+                count: tops.count,
+                fetcher: { cid in
+                    fetchCount += 1
+                    return ViewerSession.fetchViewerClip(viewerId: viewerId, clip: cid)
+                },
+                onError: { _ in }
+            )
+            DispatchQueue.main.sync {
+                cbSync.start()
+                isoPb.clearContents()
+                isoPb.writeObjects(offer.items)
+                cbSync.markOwn(stagedFiles: true)
+                cbSync.checkNow()
+            }
+            check(syncLoopCount == 0 && fetchCount == 0,
+                  "剪贴板延迟承诺与防回环",
+                  "通告回环=\(syncLoopCount) 提前拉取=\(fetchCount)")
+
+            // First paste triggers fetch; second paste hits cache without re-fetching.
+            var paste1: [URL] = []
+            var paste2: [URL] = []
+            DispatchQueue.main.sync {
+                paste1 = (isoPb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+                paste2 = (isoPb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL]) ?? []
+            }
+            let pastedA = paste1.first.flatMap { try? Data(contentsOf: $0) }
+            let pastedB = paste1.count >= 3 ? (try? Data(contentsOf: paste1[2].appendingPathComponent("nested.bin"))) : nil
+            check(paste1.count == 3 && paste1.map(\.path) == paste2.map(\.path) && fetchCount == 1 && pastedA == dataA && pastedB == dataB,
+                  "H→C 剪贴板拉取与二次粘贴命中缓存",
+                  "第1次 \(paste1.count) 项，第2次 \(paste2.count) 项，实际拉取次数 \(fetchCount)")
+
+            DispatchQueue.main.sync {
+                cbSync.stop()
+            }
+            let cleared = (isoPb.pasteboardItems ?? []).isEmpty
+            check(cleared, "会话结束自动撤回剪贴板承诺")
+        } else {
+            check(false, "H→C 文件通告到达控制端", "3 s 内未收到 ClipboardFiles")
+        }
+
+        // 4. Explicit withdrawal C->H.
+        let beforeWithdraw = hostClips.count
+        sd.withdrawClipboardFiles()
+        let gotWithdraw = wait(3) {
+            clipLock.lock(); defer { clipLock.unlock() }
+            return hostClips.dropFirst(beforeWithdraw).contains {
+                $0.0 == sd.info.token && (($0.1["tops"] as? [[Any]])?.isEmpty == true)
+            }
+        }
+        check(gotWithdraw, "C→H 撤回剪贴板承诺")
+    }
+
     /// Wall-clock ms of session A's streaming phase.
     private var streamMs: (from: Int64, to: Int64) = (0, 0)
 
@@ -395,7 +620,9 @@ private final class Probe {
     var closed: [String] = []
     let decoder: SelfTestDecoder
 
-    init(hevc: Bool) { decoder = SelfTestDecoder(hevc: hevc) }
+    init(hevc: Bool, chroma444: Bool = false) {
+        decoder = SelfTestDecoder(hevc: hevc, chroma444: chroma444)
+    }
 
     func read<T>(_ f: (Probe) -> T) -> T {
         lock.lock(); defer { lock.unlock() }
@@ -439,15 +666,20 @@ private final class SelfTestDecoder {
     private var session: VTDecompressionSession?
     private var format: CMVideoFormatDescription?
     private let lock = NSLock()
+    private let chroma444: Bool
     private var decoded = 0
     private var errors = 0
     private var size = (0, 0)
+    private var pixelFormat: OSType = 0
 
-    init(hevc: Bool) { builder = SampleBuilder(hevc: hevc) }
+    init(hevc: Bool, chroma444: Bool = false) {
+        self.chroma444 = chroma444
+        builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
+    }
 
-    func snapshot() -> (decoded: Int, errors: Int, w: Int, h: Int) {
+    func snapshot() -> (decoded: Int, errors: Int, w: Int, h: Int, pixelFormat: OSType) {
         lock.lock(); defer { lock.unlock() }
-        return (decoded, errors, size.0, size.1)
+        return (decoded, errors, size.0, size.1, pixelFormat)
     }
 
     private func failed() {
@@ -466,7 +698,10 @@ private final class SelfTestDecoder {
             if let s = session { VTDecompressionSessionInvalidate(s) }
             session = nil
             var s: VTDecompressionSession?
-            let attrs = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange] as CFDictionary
+            let fmtType = chroma444
+                ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+                : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            let attrs = [kCVPixelBufferPixelFormatTypeKey: fmtType] as CFDictionary
             guard VTDecompressionSessionCreate(allocator: nil, formatDescription: fmt, decoderSpecification: nil,
                                                imageBufferAttributes: attrs, outputCallback: nil,
                                                decompressionSessionOut: &s) == noErr, let s else {
@@ -482,6 +717,7 @@ private final class SelfTestDecoder {
             if status == noErr, let image {
                 decoded += 1
                 size = (CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image))
+                pixelFormat = CVPixelBufferGetPixelFormatType(image)
             } else {
                 errors += 1
             }

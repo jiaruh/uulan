@@ -125,15 +125,17 @@ pub unsafe extern "C" fn uulan_net_connect(params: *const c_char, err: *mut *mut
     let host = v["host"].as_str().unwrap_or_default().to_string();
     let port = int("port", 47800) as u16;
     let (vw, vh) = (int("viewport_w", 0) as u16, int("viewport_h", 0) as u16);
+    let hevc = flag("hevc");
     let p = Params {
         width: int("width", 0) as u16,
         height: int("height", 0) as u16,
         fps: int("fps", 60) as u16,
         bitrate_kbps: int("kbps", 50_000) as u32,
-        hevc: flag("hevc"),
+        hevc,
         cursor_in_video: flag("cursor_in_video"),
         audio: flag("audio"),
         clipboard: flag("clipboard"),
+        chroma_444: hevc && flag("chroma_444") && crate::mac::hevc_444_available(),
         display_id: int("display_id", 0) as u32,
         password: v["password"].as_str().unwrap_or_default().to_string(),
         // The Mac viewer maps ⌘ / Control itself (ViewerWindow.swift).
@@ -172,7 +174,9 @@ pub unsafe extern "C" fn uulan_net_info(h: *const NetSession) -> *mut c_char {
         .collect();
     let v = json!({
         "token": i.token, "udp_port": i.udp_port, "width": i.width, "height": i.height, "fps": i.fps,
-        "kbps": i.bitrate_kbps, "hevc": i.hevc, "audio": i.audio, "clipboard": i.clipboard,
+        "kbps": i.bitrate_kbps, "hevc": i.hevc, "chroma_444": i.chroma_444,
+        "audio": i.audio, "clipboard": i.clipboard, "file_clip": i.file_clip,
+        "file_clip_bidir": i.file_clip_bidir, "file_browse": i.file_browse,
         "telemetry": i.telemetry, "display_id": i.display_id, "displays": displays,
         "host_name": i.host_name, "host_os": i.host_os, "peer_ip": i.addr.ip().to_string(),
         "tcp_fd": s.tcp_fd,

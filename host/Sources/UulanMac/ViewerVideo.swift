@@ -3,14 +3,80 @@ import CoreMedia
 import Foundation
 import VideoToolbox
 
+/// A 128x128 HEVC Main 4:4:4 keyframe (flat grey, made with x265) to try the decoder on.
+private enum Hevc444Sample {
+    static let vps: [UInt8] = [0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0xba, 0x02, 0x40]
+    static let sps: [UInt8] = [0x42, 0x01, 0x01, 0x04, 0x08, 0x00, 0x00, 0x03, 0x00, 0x9e, 0x28, 0x00, 0x00, 0x03, 0x00, 0x00, 0x1e, 0x90, 0x02, 0x04, 0x04, 0x0b, 0x2d, 0xd4, 0x92, 0x65, 0x78, 0x0b, 0x40, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40, 0x00, 0x00, 0x03, 0x00, 0x42]
+    static let pps: [UInt8] = [0x44, 0x01, 0xc1, 0x72, 0x86, 0x0c, 0x02, 0x24]
+    static let slice: [UInt8] = [0x28, 0x01, 0xaf, 0x78, 0xeb, 0xae, 0xfb, 0xfe, 0x75, 0x57, 0xca, 0xc1, 0x71, 0x43, 0x16, 0xf5, 0xc2, 0x40, 0x91, 0x80]
+}
+
+/// Whether this Mac decodes HEVC 4:4:4 in hardware: the sample keyframe is decoded with a
+/// hardware-only decoder (what the encoder can do says nothing about the decoder).
+private let hevc444SupportCache: Bool = {
+    guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else { return false }
+    typealias S = Hevc444Sample
+    var fmt: CMFormatDescription?
+    let st: OSStatus = S.vps.withUnsafeBufferPointer { v in
+        S.sps.withUnsafeBufferPointer { s in
+            S.pps.withUnsafeBufferPointer { p in
+                CMVideoFormatDescriptionCreateFromHEVCParameterSets(
+                    allocator: nil, parameterSetCount: 3,
+                    parameterSetPointers: [v.baseAddress!, s.baseAddress!, p.baseAddress!],
+                    parameterSetSizes: [v.count, s.count, p.count],
+                    nalUnitHeaderLength: 4, extensions: nil, formatDescriptionOut: &fmt)
+            }
+        }
+    }
+    guard st == noErr, let fmt else { return false }
+    let spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as String: true] as CFDictionary
+    var session: VTDecompressionSession?
+    guard VTDecompressionSessionCreate(
+        allocator: nil, formatDescription: fmt, decoderSpecification: spec, imageBufferAttributes: nil,
+        outputCallback: nil, decompressionSessionOut: &session) == noErr, let session
+    else { return false }
+    defer { VTDecompressionSessionInvalidate(session) }
+
+    let n = UInt32(S.slice.count)
+    let au: [UInt8] = [UInt8(n >> 24), UInt8(n >> 16 & 0xFF), UInt8(n >> 8 & 0xFF), UInt8(n & 0xFF)] + S.slice
+    var block: CMBlockBuffer?
+    guard CMBlockBufferCreateWithMemoryBlock(
+        allocator: nil, memoryBlock: nil, blockLength: au.count, blockAllocator: nil, customBlockSource: nil,
+        offsetToData: 0, dataLength: au.count, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr,
+          let block,
+          au.withUnsafeBytes({ CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block,
+                                                             offsetIntoDestination: 0, dataLength: au.count) }) == noErr
+    else { return false }
+    var sample: CMSampleBuffer?
+    var size = au.count
+    guard CMSampleBufferCreateReady(
+        allocator: nil, dataBuffer: block, formatDescription: fmt, sampleCount: 1, sampleTimingEntryCount: 0,
+        sampleTimingArray: nil, sampleSizeEntryCount: 1, sampleSizeArray: &size, sampleBufferOut: &sample) == noErr,
+          let sample
+    else { return false }
+    var decoded = false
+    // Without the asynchronous flag the handler runs before this returns.
+    let dst = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) {
+        status, _, image, _, _ in decoded = status == noErr && image != nil
+    }
+    return dst == noErr && decoded
+}()
+
+/// Probes (and caches) whether this Mac can show an HEVC 4:4:4 stream (hardware decoding).
+func hevc444Supported() -> Bool { hevc444SupportCache }
+
 /// Annex-B access units (3- or 4-byte start codes, parameter sets in-band on keyframes)
 /// -> length-prefixed CMSampleBuffers with a format description built from those parameter sets.
 final class SampleBuilder {
     let hevc: Bool
+    let chroma444: Bool
     private var paramSets: [[UInt8]] = []
     private(set) var format: CMVideoFormatDescription?
 
-    init(hevc: Bool) { self.hevc = hevc }
+    init(hevc: Bool, chroma444: Bool = false) {
+        self.hevc = hevc
+        self.chroma444 = chroma444
+    }
 
     /// NAL unit ranges (without start codes).
     static func nalRanges(_ d: [UInt8]) -> [Range<Int>] {
@@ -61,7 +127,8 @@ final class SampleBuilder {
                     format = fmt
                     paramSets = sets
                     let dim = CMVideoFormatDescriptionGetDimensions(fmt)
-                    log("viewer: \(hevc ? "HEVC" : "H.264") stream \(dim.width)x\(dim.height)")
+                    let codec = hevc ? (chroma444 ? "HEVC 4:4:4" : "HEVC") : (chroma444 ? "H.264 4:4:4" : "H.264")
+                    log("viewer: \(codec) stream \(dim.width)x\(dim.height)")
                 } else {
                     log("viewer: bad parameter sets in frame \(f.id)")
                 }
@@ -152,8 +219,8 @@ final class VideoRenderer {
     private var shown = 0
     private var failures = 0
 
-    init(hevc: Bool, requestKeyframe: @escaping () -> Void) {
-        builder = SampleBuilder(hevc: hevc)
+    init(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+        builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
         self.requestKeyframe = requestKeyframe
         layer.videoGravity = .resizeAspect
         layer.backgroundColor = CGColor(gray: 0, alpha: 1)
@@ -171,10 +238,12 @@ final class VideoRenderer {
     }
 
     /// Resets decoder state and keyframe callback for an in-place reconnect (codec/resolution change).
-    func reset(hevc: Bool, requestKeyframe: @escaping () -> Void) {
+    func reset(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
         queue.sync {
-            layer.sampleBufferRenderer.flush(removingDisplayedImage: builder.hevc != hevc, completionHandler: nil)
-            builder = SampleBuilder(hevc: hevc)
+            layer.sampleBufferRenderer.flush(
+                removingDisplayedImage: builder.hevc != hevc || builder.chroma444 != chroma444,
+                completionHandler: nil)
+            builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
             self.requestKeyframe = requestKeyframe
             needKey = false
             lock.lock()

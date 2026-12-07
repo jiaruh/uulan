@@ -28,6 +28,7 @@ pub struct Params {
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    pub chroma_444: bool,
     pub cursor_in_video: bool,
     pub audio: bool,
     pub clipboard: bool,

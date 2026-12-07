@@ -744,6 +744,20 @@ impl Ui {
     fn start_connect(&self, tries: u32) {
         let req = self.req.borrow().clone();
         let mut params = req.params(self.game.get());
+        if params.chroma_444 && (self.no_444.get() || !super::decoder::hevc_444_available()) {
+            params.chroma_444 = false;
+            super::log_crumb(&format!(
+                "4:4:4 not requested: {} ({})",
+                if self.no_444.get() { "failed earlier in this window" } else { "this GPU can't" },
+                super::d3d11va::describe_444()
+            ));
+        }
+        if params.chroma_444 && req.hevc_available && req.settings.codec != crate::config::CodecPref::H264 {
+            params.hevc = true;
+        }
+        if !params.hevc {
+            params.chroma_444 = false;
+        }
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
             params.viewport = Some((w.min(u16::MAX as u32) as u16, h.min(u16::MAX as u32) as u16));
@@ -1471,7 +1485,12 @@ impl Ui {
         let Some(c) = conn.as_ref() else { return };
         let s = c.stats.take();
         let i = &c.info;
-        let codec = if i.hevc { "HEVC" } else { "H.264" };
+        let codec = match (i.hevc, i.chroma_444) {
+            (true, true) => "HEVC 4:4:4",
+            (true, false) => "HEVC",
+            (false, true) => "H.264 4:4:4",
+            (false, false) => "H.264",
+        };
         let ss = self.shared.stream_size.load(Relaxed);
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
         let mbps = s.bytes as f64 * 8.0 / 1e6;
@@ -1522,6 +1541,16 @@ impl Ui {
         }
     }
 
+    /// The render thread gave up on the 4:4:4 stream: reconnect once without it.
+    fn on_no_444(&self) {
+        if self.no_444.replace(true) {
+            return;
+        }
+        super::log_crumb("4:4:4 off for this window: reconnecting in 4:2:0");
+        self.reconnect();
+        self.set_notice("这台电脑的显卡无法显示 4:4:4 画面，已改用普通画质（4:2:0）");
+    }
+
     fn set_notice(&self, s: &str) {
         *self.notice.borrow_mut() = Some((s.to_string(), Instant::now()));
         self.update_bar();
@@ -1557,6 +1586,7 @@ impl Ui {
             stream: stream.as_ref(),
             resolution_overridden: req.size_override.is_some(),
             hevc_available: req.hevc_available,
+            hevc_444_available: super::decoder::hevc_444_available(),
             fullscreen: self.fullscreen(),
             game: self.game.get(),
             privacy: self.privacy.get(),

@@ -259,6 +259,7 @@ final class Session {
     private var sessionWidth = 0
     private var sessionHeight = 0
     private var sessionHevc = false
+    private var sessionChroma444 = false
     private var sessionDisplayName = ""
     private var sessionAudio = false
 
@@ -378,18 +379,20 @@ final class Session {
             sendAck(status: 3); return
         }
 
-        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, revision: UInt32)
+        let want444 = (flags & P.flagChroma444) != 0
+        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32)
         do {
             result = try startPipeline(
                 display: chosen, reqW: Int(reqW), reqH: Int(reqH),
                 reqFps: Int(reqFps), negotiatedFps: negotiatedFps, negotiatedKbps: negotiatedKbps,
-                hevc: hevc, flags: granted, telemetryEnabled: telemEnabled
+                hevc: hevc, chroma444: want444, flags: granted, telemetryEnabled: telemEnabled
             )
         } catch {
             log("failed to start: \(error)")
             sendAck(status: 3)
             return
         }
+        if result.chroma444 { granted |= P.flagChroma444 }
 
         var w = Writer()
         w.u8(0); w.u32(token); w.u16(udp.port)
@@ -419,14 +422,15 @@ final class Session {
 
         log("session started for \(peerStr): \(chosen.name) \(result.width)x\(result.height)@\(result.activeFps)fps " +
             "(cap \(negotiatedFps)) \(result.activeKbps)kbps (cap \(negotiatedKbps)) " +
-            "\(hevc ? "HEVC" : "H.264") audio=\(granted & P.flagAudio != 0) clipboard=\(granted & P.flagClipboard != 0) telemetry=\(telemEnabled)")
+            "\(hevc ? (result.chroma444 ? "HEVC 4:4:4" : "HEVC") : "H.264") audio=\(granted & P.flagAudio != 0) clipboard=\(granted & P.flagClipboard != 0) telemetry=\(telemEnabled)")
         telemetryLogger.logEvent([
             "event": "session_start",
             "peer": peerStr,
             "display": chosen.name,
             "width": result.width,
             "height": result.height,
-            "codec": hevc ? "HEVC" : "H264",
+            "codec": hevc ? (result.chroma444 ? "HEVC_444" : "HEVC") : "H264",
+            "chroma_444": result.chroma444,
             "negotiated_fps": negotiatedFps,
             "negotiated_kbps": negotiatedKbps,
             "target_fps": result.activeFps,
@@ -447,8 +451,8 @@ final class Session {
     private func startPipeline(
         display info: DisplayInfo, reqW: Int, reqH: Int,
         reqFps: Int, negotiatedFps: Int, negotiatedKbps: Int,
-        hevc: Bool, flags: UInt8, telemetryEnabled: Bool
-    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, revision: UInt32) {
+        hevc: Bool, chroma444: Bool, flags: UInt8, telemetryEnabled: Bool
+    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32) {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == info.id }) {
@@ -498,7 +502,12 @@ final class Session {
             udp.sendFrame(data, key: key, captureUs: cap, encodeDoneUs: encDone, frameId: fid, token: sessionToken)
         }
         self.encoderOutput = output
-        let enc = try VideoEncoder(width: w, height: h, fps: activeFps, bitrateKbps: activeKbps, hevc: hevc, output: output)
+        let enc = try VideoEncoder(
+            width: w, height: h, fps: activeFps, bitrateKbps: activeKbps,
+            hevc: hevc, chroma444: hevc && chroma444, output: output
+        )
+        let actual444 = enc.chroma444
+        self.sessionChroma444 = actual444
         enc.sendBacklogUs = { [udp] in udp.videoBacklogUs() }
         encoderSink.set(enc)
         let inj = InputInjector(displayID: display.displayID, scrollScale: opts.scrollScale)
@@ -508,13 +517,15 @@ final class Session {
         udp.onTelemetry = { [weak self] t in self?.handleTelemetry(t) }
 
         let sink = encoderSink
-        // Capture stays at the base size; a smaller (window-sized) stream is area-averaged down here.
-        let scaler = Downscaler()   // nil without Metal: frames of another size are then dropped
+        // Capture stays at the base size; a smaller (window-sized) stream is area-averaged down here
+        // for 4:2:0. For 4:4:4 or 32BGRA fallback, SCK handles scaling directly.
+        let scaler = actual444 ? nil : Downscaler()
         let cap = ScreenCapture { pb, pts, us in
             guard let enc = sink.get() else { return }
             if CVPixelBufferGetWidth(pb) == enc.width && CVPixelBufferGetHeight(pb) == enc.height {
                 enc.submit(pb, pts: pts, captureUs: us)
-            } else if let small = scaler?.scale(pb, width: enc.width, height: enc.height) {
+            } else if CVPixelBufferGetPixelFormatType(pb) == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                      let small = scaler?.scale(pb, width: enc.width, height: enc.height) {
                 enc.submit(small, pts: pts, captureUs: us)
             }
         }
@@ -530,7 +541,7 @@ final class Session {
             }
         }
         do {
-            try cap.start(display: display, width: w, height: h, fps: activeFps, showCursor: cursorInVideo, audio: audio)
+            try cap.start(display: display, width: w, height: h, fps: activeFps, showCursor: cursorInVideo, audio: audio, chroma444: actual444)
         } catch {
             enc.invalidate()
             udp.endSession(token: sessionToken)
@@ -601,7 +612,7 @@ final class Session {
             timer.cancel()
         }
         timer.resume()
-        return (w, h, activeFps, activeKbps, ctrl.revision)
+        return (w, h, activeFps, activeKbps, actual444, ctrl.revision)
     }
 
     private func triggerKeyframe() {
@@ -1028,7 +1039,7 @@ final class Session {
         let enc: VideoEncoder
         do {
             enc = try VideoEncoder(width: w, height: h, fps: fps, bitrateKbps: effectiveKbps(ctrl.currentKbps),
-                                   hevc: sessionHevc, firstFrameId: firstId, output: output)
+                                   hevc: sessionHevc, chroma444: sessionChroma444, firstFrameId: firstId, output: output)
         } catch {
             log("resize to \(w)x\(h) failed: \(error)")
             curW = oldW; curH = oldH
@@ -1036,6 +1047,12 @@ final class Session {
             return
         }
         enc.sendBacklogUs = { [udp] in udp.videoBacklogUs() }
+        if sessionChroma444 && !enc.chroma444 {
+            // VideoToolbox refused 4:4:4 at this size: the stream is 4:2:0 from here on (capture
+            // stays 444v, the encoder converts it).
+            log("4:4:4 not available at \(w)x\(h): streaming 4:2:0")
+            sessionChroma444 = false
+        }
         stateLock.lock()
         if stopped { stateLock.unlock(); enc.invalidate(); return }
         encoder = enc
@@ -1044,9 +1061,11 @@ final class Session {
         var wr = Writer(capacity: 8)
         wr.u16(UInt16(w)); wr.u16(UInt16(h)); wr.u32(firstId)
         send(P.streamSize, wr.bytes)
-        // Default: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
-        // --fast-scale: let WindowServer scale during capture instead (softer, no extra latency).
-        if Downscaler.fastScale { cap.updateSize(width: w, height: h) }
+        // Default for 4:2:0: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
+        // For 4:4:4, 32BGRA fallback, or --fast-scale: let WindowServer scale during capture.
+        if Downscaler.fastScale || sessionChroma444 || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+            cap.updateSize(width: w, height: h)
+        }
         encoderSink.set(enc)
         lastResizeUs = Clock.nowUs()
         sessionWidth = w; sessionHeight = h

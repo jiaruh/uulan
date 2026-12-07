@@ -35,6 +35,7 @@ struct Vp {
     out: ID3D11VideoProcessorOutputView,
     inputs: HashMap<(usize, u32), ID3D11VideoProcessorInputView>,
     in_size: (u32, u32),
+    in_format: DXGI_FORMAT,
 }
 
 /// Largest rect with the video's aspect ratio centred in the client area.
@@ -149,8 +150,8 @@ impl Renderer {
         }
     }
 
-    unsafe fn ensure_vp(&mut self, in_size: (u32, u32)) -> Result<()> {
-        if self.vp.as_ref().is_some_and(|v| v.in_size == in_size) {
+    unsafe fn ensure_vp(&mut self, in_size: (u32, u32), in_format: DXGI_FORMAT) -> Result<()> {
+        if self.vp.as_ref().is_some_and(|v| v.in_size == in_size && v.in_format == in_format) {
             return Ok(());
         }
         self.vp = None;
@@ -191,7 +192,7 @@ impl Renderer {
         v.VideoProcessorSetOutputBackgroundColor(&vp, false, &black);
         v.VideoProcessorSetOutputTargetRect(&vp, false, None);
 
-        self.vp = Some(Vp { en, vp, out: out.unwrap(), inputs: HashMap::new(), in_size });
+        self.vp = Some(Vp { en, vp, out: out.unwrap(), inputs: HashMap::new(), in_size, in_format });
         Ok(())
     }
 
@@ -200,7 +201,7 @@ impl Renderer {
         unsafe {
             let mut td = D3D11_TEXTURE2D_DESC::default();
             d.texture.GetDesc(&mut td);
-            self.ensure_vp((td.Width, td.Height))?;
+            self.ensure_vp((td.Width, td.Height), td.Format)?;
             let vp = self.vp.as_mut().unwrap();
 
             let key = (d.texture.as_raw() as usize, d.index);

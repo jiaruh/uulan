@@ -13,6 +13,7 @@ mod desktop;
 mod displays;
 mod encoder;
 mod input;
+mod nvenc;
 mod privacy;
 pub mod service;
 mod session;
@@ -420,6 +421,7 @@ pub fn switch_test(rounds: u32, ms: u64) {
                 144,
                 50_000,
                 true,
+                false,
                 Arc::new(AtomicU32::new(1)),
                 out,
                 Arc::new(encoder::EncStats::default()),
@@ -434,7 +436,7 @@ pub fn switch_test(rounds: u32, ms: u64) {
                 let t = fresh.or_else(|| cap.has_image().then(crate::net::now_us));
                 if let Some(t) = t {
                     if enc.wait_ready(Duration::from_millis(4)) {
-                        let tex = cap.convert(size.0, size.1)?;
+                        let tex = cap.convert(size.0, size.1, false)?;
                         enc.submit(&tex, t)?;
                         submitted += 1;
                     }
@@ -490,13 +492,20 @@ pub fn probe() {
             d.vendor
         ));
         match capture::Capture::new(&d) {
-            Ok(c) => log(format!("    capture ok on {} native {}×{}", c.adapter, c.native.0, c.native.1)),
+            Ok(c) => log(format!(
+                "    capture ok on {} native {}×{}, AYUV (4:4:4) conversion {}",
+                c.adapter,
+                c.native.0,
+                c.native.1,
+                c.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, c.native)
+            )),
             Err(e) => log(format!("    capture FAILED: {e:#}")),
         }
     }
     for e in encoder::describe() {
         log(format!("encoder {e}"));
     }
+    log(format!("viewer HEVC 4:4:4: {}", crate::win::d3d11va::describe_444()));
 }
 
 fn start_discovery(port: u16, tcp_port: u16, name: String, enabled: Arc<AtomicBool>) -> Result<()> {

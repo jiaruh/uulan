@@ -13,6 +13,7 @@ final class VideoEncoder {
     let width: Int
     let height: Int
     let hevc: Bool
+    let chroma444: Bool
     private var session: VTCompressionSession?
     private let output: Output
 
@@ -77,7 +78,7 @@ final class VideoEncoder {
         return nextFrameId
     }
 
-    init(width: Int, height: Int, fps: Int, bitrateKbps: Int, hevc: Bool, firstFrameId: UInt32 = 1,
+    init(width: Int, height: Int, fps: Int, bitrateKbps: Int, hevc: Bool, chroma444: Bool = false, firstFrameId: UInt32 = 1,
          output: @escaping Output) throws {
         self.width = width
         self.height = height
@@ -116,6 +117,7 @@ final class VideoEncoder {
                 outputCallback: nil, refcon: nil, compressionSessionOut: &s)
         }
         guard status == noErr, let session = s else {
+            self.chroma444 = false
             throw HostError.encoder("VTCompressionSessionCreate failed: \(status)")
         }
         self.session = session
@@ -130,8 +132,21 @@ final class VideoEncoder {
             // Not supported (and not needed) in low-latency mode.
             set(kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
         }
+        var actual444 = false
         if hevc {
-            set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel)
+            if chroma444 {
+                let st444 = VTSessionSetProperty(
+                    session, key: kVTCompressionPropertyKey_ProfileLevel,
+                    value: "HEVC_Main444_AutoLevel" as CFString)
+                if st444 == noErr {
+                    actual444 = true
+                } else {
+                    log("encoder: HEVC_Main444_AutoLevel rejected (\(st444)), falling back to 4:2:0")
+                    set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel)
+                }
+            } else {
+                set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_HEVC_Main_AutoLevel)
+            }
             // Ask the media engine for its highest throughput mode (private key, best-effort) so it
             // doesn't clock down mid-session; ignored where unsupported.
             _ = VTSessionSetProperty(session, key: "ThroughputMode" as CFString, value: NSNumber(value: 5))
@@ -139,6 +154,7 @@ final class VideoEncoder {
             // Low-latency mode supports Constrained Baseline / Constrained High.
             set(kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_ConstrainedHigh_AutoLevel)
         }
+        self.chroma444 = actual444
         set(kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrateKbps * 1000))
         // Tighten burst cap: 1.35x average over a 0.5 s window to curb single-frame IDR spikes.
         let capBytes = Int(Int64(bitrateKbps) * 1000 * 135 / 1600)
@@ -162,7 +178,8 @@ final class VideoEncoder {
         // Low-latency sessions don't expose this property; they are always hardware.
         let usingHW = hwStatus == noErr ? "\((hwOut?.takeRetainedValue() as? Bool) ?? false)" : "yes (implied)"
         let modeName = lowLatencyMode ? "low-latency" : (flushEachFrame ? "flush-each-frame" : "async-pipelined")
-        log("encoder: \(hevc ? "HEVC" : "H.264") \(width)x\(height)@\(fps) \(bitrateKbps)kbps hw=\(usingHW) mode=\(modeName)")
+        let codecName = hevc ? (actual444 ? "HEVC 4:4:4" : "HEVC") : "H.264"
+        log("encoder: \(codecName) \(width)x\(height)@\(fps) \(bitrateKbps)kbps hw=\(usingHW) mode=\(modeName)")
         startThread()
     }
 

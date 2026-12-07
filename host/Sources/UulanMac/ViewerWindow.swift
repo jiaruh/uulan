@@ -281,7 +281,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         self.showToolbar = showToolbar
         self.edgePos = max(0.0, min(1.0, edgePos))
 
-        renderer = VideoRenderer(hevc: info.hevc) { [weak session] in session?.requestKeyframeThrottled() }
+        renderer = VideoRenderer(hevc: info.hevc, chroma444: info.chroma444) { [weak session] in session?.requestKeyframeThrottled() }
         view = ViewerView(videoLayer: renderer.layer)
         let sw = CGFloat(max(info.width, 16)), sh = CGFloat(max(info.height, 9))
         view.streamSize = CGSize(width: sw, height: sh)
@@ -353,8 +353,11 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         lastStats = (Clock.nowUs(), 0, 0)
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateStats() }
         scheduleViewport(delay: 0.05)
+        let codec = session.info.hevc
+            ? (session.info.chroma444 ? "HEVC 4:4:4" : "HEVC")
+            : (session.info.chroma444 ? "H.264 4:4:4" : "H.264")
         log("viewer: connected to \(session.info.hostName) (\(session.info.osName)) \(session.info.width)x\(session.info.height) " +
-            "@ \(session.info.fps) fps, \(session.info.kbps / 1000) Mbit/s, \(session.info.hevc ? "HEVC" : "H.264")")
+            "@ \(session.info.fps) fps, \(session.info.kbps / 1000) Mbit/s, \(codec)")
     }
 
     // MARK: UI model, menus, toast, combos (from Rust session_ui)
@@ -684,7 +687,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func attachNewSession(_ next: ViewerSession) {
         session = next
         let info = next.info
-        renderer.reset(hevc: info.hevc) { [weak next] in next?.requestKeyframeThrottled() }
+        renderer.reset(hevc: info.hevc, chroma444: info.chroma444) { [weak next] in next?.requestKeyframeThrottled() }
         let sw = CGFloat(max(info.width, 16)), sh = CGFloat(max(info.height, 9))
         view.streamSize = CGSize(width: sw, height: sh)
         if !isFullscreen {
@@ -702,8 +705,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         scheduleViewport(delay: 0.05)
         if !visible { next.visibility(false) }
         if gameMode && window.isKeyWindow && !menuOpen { lockMouse() }
+        let codec = info.hevc ? (info.chroma444 ? "HEVC 4:4:4" : "HEVC") : (info.chroma444 ? "H.264 4:4:4" : "H.264")
         log("viewer: reconnected to \(info.hostName) (\(info.osName)) \(info.width)x\(info.height) " +
-            "@ \(info.fps) fps, \(info.kbps / 1000) Mbit/s, \(info.hevc ? "HEVC" : "H.264")")
+            "@ \(info.fps) fps, \(info.kbps / 1000) Mbit/s, \(codec)")
     }
 
     /// Reconnects in place without closing the window; rolls back to lastGoodParams on failure.
@@ -1097,7 +1101,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
         let w = Int(view.streamSize.width)
         let h = Int(view.streamSize.height)
-        let codec = session.info.hevc ? "HEVC" : "H.264"
+        let codec = session.info.hevc
+            ? (session.info.chroma444 ? "HEVC 4:4:4" : "HEVC")
+            : (session.info.chroma444 ? "H.264 4:4:4" : "H.264")
         let rttMs = Double(st.rttUs) / 1000.0
         let rttStr = rttMs < 1.0 && rttMs > 0 ? String(format: "%.1f", rttMs) : String(format: "%.0f", rttMs)
         let mbpsStr = mbps < 10.0 ? String(format: "%.1f", mbps) : String(format: "%.0f", mbps)

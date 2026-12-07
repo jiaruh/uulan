@@ -764,7 +764,7 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
     let render = {
         let shared = shared.clone();
         std::thread::Builder::new().name("render".into()).spawn(move || {
-            if let Err(e) = render_thread(renderer, &shared, stream_rx) {
+            if let Err(e) = render_thread(renderer, &shared, stream_rx, hwnd) {
                 let msg = format!("{e:#}");
                 log_crumb(&format!("render_fatal {msg}"));
                 if !shared.quit.load(Relaxed) {
@@ -833,7 +833,7 @@ impl Current {
     }
 }
 
-fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receiver<Stream>) -> Result<()> {
+fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receiver<Stream>, hwnd: isize) -> Result<()> {
     unsafe {
         RENDER_TID.store(GetCurrentThreadId(), Relaxed);
     }
@@ -1029,6 +1029,12 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                         log_crumb(&format!("decode error (frame {} key={}): {e:#}", f.id, f.key));
                         c.flush_decoder();
                         c.skip_until_key = true;
+                        // A 4:4:4 stream that keeps failing (no decoder for its size, or the video
+                        // processor can't take AYUV): ask the window to reconnect in 4:2:0.
+                        if c.decoder.is_444() && c.errors == 3 {
+                            log_crumb("4:4:4 stream keeps failing: reconnecting in 4:2:0");
+                            post(hwnd, WM_APP_NO_444, 0);
+                        }
                         c.s.input.request_keyframe_throttled();
                         if c.errors > 30 {
                             return Err(e.context("decoder keeps failing"));
@@ -1051,7 +1057,18 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
         }
         if let Some((d, out_timing)) = newest {
             let draw_start = now_us();
-            renderer.draw(&d, video)?;
+            if let Err(e) = renderer.draw(&d, video) {
+                // AYUV pictures the video processor won't take: drop this stream and let the
+                // window reconnect in 4:2:0 instead of closing.
+                if !cur.as_ref().is_some_and(|c| c.decoder.is_444()) {
+                    return Err(e);
+                }
+                log_crumb(&format!("4:4:4 picture can't be shown ({e:#}): reconnecting in 4:2:0"));
+                post(hwnd, WM_APP_NO_444, 0);
+                cur = None;
+                renderer.invalidate_inputs();
+                continue;
+            }
             let draw_end = now_us();
             if draw_end.saturating_sub(draw_start) > 50_000 {
                 log_crumb(&format!("slow present: {} ms", (draw_end - draw_start) / 1000));

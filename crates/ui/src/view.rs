@@ -620,7 +620,12 @@ impl MainView {
                     size.0,
                     size.1,
                     settings.fps,
-                    if hevc { "HEVC" } else { "H.264" },
+                    match (hevc, settings.chroma_444) {
+                        (true, true) => "HEVC 4:4:4",
+                        (true, false) => "HEVC",
+                        (false, true) => "H.264 4:4:4",
+                        (false, false) => "H.264",
+                    },
                     kbps as f64 / 1000.0
                 ))
                 .into_any_element(),
@@ -936,6 +941,15 @@ impl MainView {
                     group(&theme)
                         .child(toggle("audio", "声音", "播放对方电脑的声音（48 kHz 立体声）", st.audio, |c, v| c.settings.audio = v, true, cx))
                         .child(toggle("clipboard", "剪贴板同步", "两边复制的文本自动同步", st.clipboard, |c, v| c.settings.clipboard = v, false, cx))
+                        .child(toggle(
+                            "chroma_444",
+                            "4:4:4 清晰文字（办公/代码）",
+                            "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0",
+                            st.chroma_444,
+                            |c, v| c.settings.chroma_444 = v,
+                            false,
+                            cx,
+                        ))
                         .child(toggle(
                             "swap",
                             "Ctrl 与 Command 互换",

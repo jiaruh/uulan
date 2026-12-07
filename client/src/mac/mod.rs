@@ -27,6 +27,7 @@ extern "C" {
     fn ls_computer_name() -> *mut c_char;
     fn ls_interface_kinds() -> *mut c_char;
     fn ls_hevc_decode_supported() -> bool;
+    fn ls_hevc_444_supported() -> bool;
     fn ls_permissions() -> u32;
     fn ls_open_permission_settings(kind: i32);
     fn ls_host_start(port: u16, password: *const c_char, cb: EventCb, ctx: *mut c_void) -> *mut c_char;
@@ -84,6 +85,10 @@ pub fn selftest(seconds: u32) -> i32 {
 
 pub fn hevc_available() -> bool {
     unsafe { ls_hevc_decode_supported() }
+}
+
+pub fn hevc_444_available() -> bool {
+    unsafe { ls_hevc_444_supported() }
 }
 
 pub fn platform() -> Platform {
@@ -425,6 +430,7 @@ fn viewer_params_json(req: &SessionRequest, game: bool) -> String {
         "fps": p.fps,
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
+        "chroma_444": p.hevc && p.chroma_444 && hevc_444_available(),
         "audio": p.audio,
         "clipboard": p.clipboard,
         "display_id": p.display_id,
@@ -493,8 +499,19 @@ struct MacSession {
     game_reconnect: bool,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, u32, bool) {
-    (p.width, p.height, p.fps, p.bitrate_kbps, p.hevc, p.audio, p.clipboard, p.display_id, p.cursor_in_video)
+fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool) {
+    (
+        p.width,
+        p.height,
+        p.fps,
+        p.bitrate_kbps,
+        p.hevc,
+        p.chroma_444,
+        p.audio,
+        p.clipboard,
+        p.display_id,
+        p.cursor_in_video,
+    )
 }
 
 impl MacSession {
@@ -534,6 +551,7 @@ impl MacSession {
             stream: self.stream.as_ref(),
             resolution_overridden: self.req.size_override.is_some(),
             hevc_available: self.req.hevc_available,
+            hevc_444_available: hevc_444_available(),
             fullscreen: self.fullscreen,
             game: self.game,
             privacy: self.privacy,
@@ -576,6 +594,7 @@ impl MacSession {
         let fps = v["fps"].as_u64().unwrap_or(0) as u32;
         let kbps = v["kbps"].as_u64().unwrap_or(0) as u32;
         let hevc = v["hevc"].as_bool().unwrap_or(false);
+        let chroma_444 = v["chroma_444"].as_bool().unwrap_or(false);
         let displays: Vec<proto::DisplayInfo> = v["displays"]
             .as_array()
             .map(|a| {
@@ -626,6 +645,13 @@ impl MacSession {
         end.display_id = display_id;
         end.displays = displays.clone();
 
+        let codec_name = if hevc {
+            if chroma_444 { "HEVC 4:4:4" } else { "HEVC" }
+        } else if chroma_444 {
+            "H.264 4:4:4"
+        } else {
+            "H.264"
+        };
         *ctl.status.lock().unwrap() = format!(
             "{} {}×{} @ {} fps · {} Mbit/s · {}",
             host_name,
@@ -633,7 +659,7 @@ impl MacSession {
             height,
             fps,
             kbps / 1000,
-            if hevc { "HEVC" } else { "H.264" }
+            codec_name
         );
 
         self.stream = Some(session_ui::Stream {
@@ -644,6 +670,7 @@ impl MacSession {
             fps,
             kbps,
             hevc,
+            chroma_444,
             display_id,
             displays,
             decoder: None,
@@ -675,7 +702,7 @@ impl MacSession {
                     width,
                     height,
                     fps,
-                    if hevc { "HEVC" } else { "H.264" }
+                    codec_name
                 ));
             }
         }

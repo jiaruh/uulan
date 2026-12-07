@@ -69,18 +69,41 @@ struct Inner {
     stats: Arc<EncStats>,
 }
 
-#[allow(dead_code)]
-pub struct Encoder {
+enum Backend {
+    Nvenc(super::nvenc::NvencEncoder),
+    Mft(MftEncoder),
+}
+
+struct MftEncoder {
     inner: Arc<Inner>,
     /// Disconnected once the event thread has exited and let go of the MFT.
     events_done: mpsc::Receiver<()>,
     /// The hardware MFT's activation object: ShutdownObject ends the encoder session.
     activate: Com<IMFActivate>,
     _manager: Com<IMFDXGIDeviceManager>,
+}
+
+#[allow(dead_code)]
+pub struct Encoder {
+    backend: Backend,
     pub width: u32,
     pub height: u32,
     pub hevc: bool,
+    pub chroma_444: bool,
     pub name: String,
+}
+
+fn env_on(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+fn force_mft() -> bool {
+    env_on("UULAN_FORCE_MFT")
+}
+
+/// NVENC for 4:2:0 too (only for comparing it with the MFT; 4:4:4 always uses NVENC).
+fn force_nvenc() -> bool {
+    env_on("UULAN_NVENC")
 }
 
 unsafe fn enum_hw(subtype: GUID) -> Vec<IMFActivate> {
@@ -112,7 +135,7 @@ unsafe fn attr_string(a: &IMFActivate, key: &GUID) -> String {
 
 /// Lists the hardware encoders (for --host-probe).
 pub fn describe() -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out = super::nvenc::describe();
     unsafe {
         for (name, sub) in [("H.264", MFVideoFormat_H264), ("HEVC", MFVideoFormat_HEVC)] {
             for a in enum_hw(sub) {
@@ -218,10 +241,48 @@ impl Encoder {
         fps: u32,
         kbps: u32,
         want_hevc: bool,
+        want_444: bool,
         next_id: Arc<AtomicU32>,
         out: Output,
         stats: Arc<EncStats>,
     ) -> Result<Encoder> {
+        // The native NVENC session is only used where the MFT can't go: 4:4:4. Plain 4:2:0 stays
+        // on the MFT, whose latency is measured (UULAN_NVENC=1 to compare).
+        if vendor == 0x10DE && (want_444 || force_nvenc()) && !force_mft() {
+            match super::nvenc::NvencEncoder::new(
+                device,
+                w,
+                h,
+                fps,
+                kbps,
+                want_hevc,
+                want_444,
+                next_id.clone(),
+                out.clone(),
+                stats.clone(),
+            ) {
+                Ok(nv) if !nv.chroma_444 && !force_nvenc() => {
+                    super::log("nvenc: no 4:4:4 on this GPU, using the Media Foundation MFT (4:2:0)");
+                    drop(nv);
+                }
+                Ok(nv) => {
+                    let hevc = nv.hevc;
+                    let chroma_444 = nv.chroma_444;
+                    let name = nv.name.clone();
+                    return Ok(Encoder {
+                        backend: Backend::Nvenc(nv),
+                        width: w,
+                        height: h,
+                        hevc,
+                        chroma_444,
+                        name,
+                    });
+                }
+                Err(e) => {
+                    super::log(format!("nvenc 不可用，回退至 Media Foundation MFT: {e:#}"));
+                }
+            }
+        }
         unsafe {
             let mut token = 0u32;
             let mut manager = None;
@@ -299,13 +360,16 @@ impl Encoder {
             drop(done_tx);
         });
         let enc = Encoder {
-            inner,
-            events_done,
-            activate: Com(activate),
-            _manager: Com(manager),
+            backend: Backend::Mft(MftEncoder {
+                inner,
+                events_done,
+                activate: Com(activate),
+                _manager: Com(manager),
+            }),
             width: w,
             height: h,
             hevc,
+            chroma_444: false,
             name,
         };
         // On failure the encoder is dropped here, which shuts the MFT down properly.
@@ -320,29 +384,45 @@ impl Encoder {
 
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
-        let c = self.inner.credit.lock().unwrap();
-        if *c > 0 {
-            return true;
+        match &self.backend {
+            Backend::Nvenc(_) => true,
+            Backend::Mft(m) => {
+                let c = m.inner.credit.lock().unwrap();
+                if *c > 0 {
+                    return true;
+                }
+                let (c, _) = m.inner.cv.wait_timeout(c, d).unwrap();
+                *c > 0
+            }
         }
-        let (c, _) = self.inner.cv.wait_timeout(c, d).unwrap();
-        *c > 0
     }
 
     pub fn request_keyframe(&self) {
-        self.inner.force_key.store(true, Relaxed);
+        match &self.backend {
+            Backend::Nvenc(n) => n.request_keyframe(),
+            Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
+        }
     }
 
     pub fn set_rate(&self, fps: u32, kbps: u32) {
-        self.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
-        if let Some(c) = &self.inner.codec {
-            unsafe {
-                let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000)));
+        match &self.backend {
+            Backend::Nvenc(n) => n.set_rate(fps, kbps),
+            Backend::Mft(m) => {
+                m.inner.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
+                if let Some(c) = &m.inner.codec {
+                    unsafe {
+                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000)));
+                    }
+                }
             }
         }
     }
 
     pub fn submit(&self, tex: &ID3D11Texture2D, capture_us: u64) -> Result<()> {
-        let inner = &self.inner;
+        let inner = match &self.backend {
+            Backend::Nvenc(n) => return n.submit(tex, capture_us),
+            Backend::Mft(m) => &m.inner,
+        };
         unsafe {
             let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, BOOL(0))?;
             if let Ok(b2) = buf.cast::<IMF2DBuffer>() {
@@ -389,7 +469,7 @@ impl Encoder {
     }
 }
 
-impl Encoder {
+impl MftEncoder {
     /// Waits until the event thread has exited (Disconnected) or `d` passes.
     fn wait_events_done(&self, d: Duration) -> bool {
         matches!(self.events_done.recv_timeout(d), Err(RecvTimeoutError::Disconnected))
@@ -401,7 +481,7 @@ impl Encoder {
 /// (event queue and hardware session), and release it only after the event thread is gone.
 /// Releasing it with work still queued crashes the NVIDIA encoder on its work-queue thread
 /// (heap corruption in nvEncMFThevcx.dll), which killed the host when switching displays.
-impl Drop for Encoder {
+impl Drop for MftEncoder {
     fn drop(&mut self) {
         let t0 = Instant::now();
         let inner = &self.inner;

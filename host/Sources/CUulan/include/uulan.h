@@ -30,7 +30,7 @@ typedef void (*uulan_release_cb)(void *ctx);
 void uulan_free_string(char *s);
 
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
-/// clipboard, display_id, cursor_in_video, viewport_w, viewport_h}. NULL on failure, reason in *err.
+/// clipboard, chroma_444, display_id, cursor_in_video, viewport_w, viewport_h}. NULL on failure, reason in *err.
 UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see net_ffi.rs).
 char *uulan_net_info(const UulanNet *h);

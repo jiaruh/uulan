@@ -126,6 +126,7 @@ pub struct Settings {
     pub quality: Quality,
     pub custom_mbps: u32,
     pub codec: CodecPref,
+    pub chroma_444: bool,
     pub audio: bool,
     pub clipboard: bool,
     pub cursor_in_video: bool,
@@ -149,6 +150,7 @@ impl Default for Settings {
             quality: Quality::Ultra,
             custom_mbps: 80,
             codec: CodecPref::Auto,
+            chroma_444: false,
             audio: true,
             clipboard: true,
             cursor_in_video: false,
@@ -172,13 +174,14 @@ impl Settings {
         ((px * self.quality.bpp() / 1000.0) as u32).clamp(3_000, 400_000)
     }
 
-    /// HEVC for anything above ~4 MP (4K): Apple's H.264 encoder needs ~23 ms per 4K
-    /// frame, HEVC ~10 ms. H.264 otherwise: lowest latency and decodes everywhere.
+    /// HEVC for anything above ~4 MP (4K) or when 4:4:4 mode is enabled: Apple's H.264 encoder
+    /// needs ~23 ms per 4K frame, HEVC ~10 ms, and hardware 4:4:4 decoding uses HEVC. H.264
+    /// otherwise: lowest latency and decodes everywhere.
     pub fn use_hevc(&self, size: (u32, u32), hevc_available: bool) -> bool {
         match self.codec {
             CodecPref::H264 => false,
             CodecPref::Hevc => true,
-            CodecPref::Auto => hevc_available && size.0 as u64 * size.1 as u64 > 2560 * 1600,
+            CodecPref::Auto => hevc_available && (self.chroma_444 || size.0 as u64 * size.1 as u64 > 2560 * 1600),
         }
     }
 
@@ -191,6 +194,7 @@ impl Settings {
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc: self.use_hevc(size, hevc_available),
+            chroma_444: self.chroma_444,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -361,4 +365,36 @@ impl Config {
 
 pub fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chroma_444_prefers_hevc_when_available() {
+        let mut s = Settings::default();
+        assert!(!s.chroma_444);
+        // 1080p Auto without 4:4:4 uses H.264.
+        assert!(!s.use_hevc((1920, 1080), true));
+        // Enabling 4:4:4 with Auto + hevc_available selects HEVC even below 4K.
+        s.chroma_444 = true;
+        assert!(s.use_hevc((1920, 1080), true));
+        // Without HEVC hardware support, Auto falls back to H.264.
+        assert!(!s.use_hevc((1920, 1080), false));
+        // Explicit H.264 preference stays H.264.
+        s.codec = CodecPref::H264;
+        assert!(!s.use_hevc((3840, 2160), true));
+        // to_params forwards chroma_444.
+        s.codec = CodecPref::Auto;
+        let p = s.to_params("123456", 0, Some((1920, 1080)), true);
+        assert!(p.chroma_444 && p.hevc);
+    }
+
+    #[test]
+    fn old_settings_json_defaults_chroma_444_false() {
+        let cfg: Config = serde_json::from_str(r#"{"settings":{"fps":60}}"#).unwrap();
+        assert_eq!(cfg.settings.fps, 60);
+        assert!(!cfg.settings.chroma_444);
+    }
 }

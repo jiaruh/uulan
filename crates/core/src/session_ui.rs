@@ -251,6 +251,7 @@ pub struct Stream {
     pub fps: u32,
     pub kbps: u32,
     pub hevc: bool,
+    pub chroma_444: bool,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
     /// Hardware decoder (Windows only).
@@ -267,6 +268,7 @@ impl Stream {
             fps: i.fps,
             kbps: i.bitrate_kbps,
             hevc: i.hevc,
+            chroma_444: i.chroma_444,
             display_id: i.display_id,
             displays: i.displays.clone(),
             decoder,
@@ -281,6 +283,7 @@ pub struct State<'a> {
     /// The window size picked the stream size (Windows: dragged), so no resolution is checked.
     pub resolution_overridden: bool,
     pub hevc_available: bool,
+    pub hevc_444_available: bool,
     pub fullscreen: bool,
     pub game: bool,
     /// The host confirmed its privacy screen is on.
@@ -521,6 +524,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
         MenuKind::Quality => {
             stream_items(st, &mut out);
             out.push(Entry::Separator);
+            out.push(chroma_444_entry(st));
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if v == Viewer::Windows {
                 out.push(Entry::cmd("垂直同步", Cmd::Vsync, s.vsync));
@@ -551,13 +555,19 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::sub("组合键", Icon::Keys, combos));
             let mut more = Vec::new();
             if let Some(i) = st.stream {
+                let codec = match (i.hevc, i.chroma_444) {
+                    (true, true) => "HEVC 4:4:4",
+                    (true, false) => "HEVC",
+                    (false, true) => "H.264 4:4:4",
+                    (false, false) => "H.264",
+                };
                 more.push(Entry::info(format!(
                     "{}  {}×{} @{}  {}  {:.0} Mbit/s",
                     i.host_name,
                     i.width,
                     i.height,
                     i.fps,
-                    if i.hevc { "HEVC" } else { "H.264" },
+                    codec,
                     i.kbps as f64 / 1000.0
                 )));
                 if let Some(d) = &i.decoder {
@@ -567,6 +577,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             }
             more.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
             more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
+            more.push(chroma_444_entry(st));
             more.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if st.swap_applies() {
                 more.push(Entry::cmd(st.swap_label(), Cmd::SwapCtrlCmd, s.swap_ctrl_cmd));
@@ -738,6 +749,10 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
             s.cursor_in_video = !s.cursor_in_video;
             !game // game mode already has the host draw it
         }
+        Cmd::Chroma444 => {
+            s.chroma_444 = !s.chroma_444;
+            true
+        }
         Cmd::SwapCtrlCmd => {
             s.swap_ctrl_cmd = !s.swap_ctrl_cmd;
             false
@@ -820,6 +835,7 @@ mod tests {
             fps: 120,
             kbps: 80_000,
             hevc: true,
+            chroma_444: false,
             display_id: 2,
             displays: (1..=displays as u32)
                 .map(|id| DisplayInfo { id, width: 2560, height: 1440, main: id == 1, name: format!("D{id}") })
@@ -829,7 +845,18 @@ mod tests {
     }
 
     fn state<'a>(viewer: Viewer, s: &'a Settings, st: Option<&'a Stream>) -> State<'a> {
-        State { viewer, settings: s, stream: st, resolution_overridden: false, hevc_available: true, fullscreen: false, game: false, privacy: false }
+        State {
+            viewer,
+            settings: s,
+            stream: st,
+            resolution_overridden: false,
+            hevc_available: true,
+            hevc_444_available: true,
+            fullscreen: false,
+            game: false,
+            privacy: false,
+            transfers: false,
+        }
     }
 
     fn ids(es: &[Entry], out: &mut Vec<u32>) {
@@ -974,6 +1001,10 @@ mod tests {
         assert_eq!(apply(Cmd::Stats, &mut s, false), Some(false));
         assert_eq!(apply(Cmd::CursorInVideo, &mut s, true), Some(false));
         assert_eq!(apply(Cmd::CursorInVideo, &mut s, false), Some(true));
+        assert_eq!(apply(Cmd::Chroma444, &mut s, false), Some(true));
+        assert!(s.chroma_444);
+        assert_eq!(apply(Cmd::Chroma444, &mut s, true), Some(true));
+        assert!(!s.chroma_444);
         assert_eq!(apply(Cmd::Fullscreen, &mut s, false), None);
         assert_eq!(hotkey('o'), Some(Action::OpenMenu));
         assert_eq!(Cmd::Game.hotkey(), Some('G'));
@@ -1020,5 +1051,47 @@ mod tests {
         let j = ui_json(&state(Viewer::Mac, &s, Some(&two)));
         assert_eq!(j["displays"][1]["id"], Cmd::Display(1).id());
         assert_eq!(j["displays"][1]["current"], true);
+    }
+
+    #[test]
+    fn chroma_444_menu_and_stream_info() {
+        let mut s = Settings::default();
+        s.chroma_444 = true;
+        let mut st_hevc = stream(OS_WINDOWS, 1);
+        st_hevc.chroma_444 = true;
+        let mut st_h264 = stream(OS_WINDOWS, 1);
+        st_h264.hevc = false;
+        st_h264.chroma_444 = true;
+
+        // Enabled and checked in both Quality and Full->More when hevc_444_available is true.
+        let q = menu(MenuKind::Quality, &state(Viewer::Windows, &s, Some(&st_hevc)));
+        let item = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
+        assert!(matches!(item, Entry::Item { label, checked: true, enabled: true, .. } if label == "4:4:4 清晰文字（办公/代码）"));
+
+        let full = menu(MenuKind::Full, &state(Viewer::Mac, &s, Some(&st_hevc)));
+        let more = full.iter().find_map(|e| match e {
+            Entry::Sub { label, items, .. } if label == "更多" => Some(items),
+            _ => None,
+        }).unwrap();
+        assert!(matches!(&more[0], Entry::Item { cmd: None, label, .. } if label.contains("HEVC 4:4:4")));
+        let full_h264 = menu(MenuKind::Full, &state(Viewer::Mac, &s, Some(&st_h264)));
+        let more_h264 = full_h264.iter().find_map(|e| match e {
+            Entry::Sub { label, items, .. } if label == "更多" => Some(items),
+            _ => None,
+        }).unwrap();
+        assert!(matches!(&more_h264[0], Entry::Item { cmd: None, label, .. } if label.contains("H.264 4:4:4")));
+
+        // Disabled with explanatory suffix when hevc_444_available is false.
+        let mut dis = state(Viewer::Windows, &s, Some(&st_hevc));
+        dis.hevc_444_available = false;
+        let q_dis = menu(MenuKind::Quality, &dis);
+        let item_dis = q_dis.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
+        assert!(matches!(
+            item_dis,
+            Entry::Item { label, checked: false, enabled: false, .. }
+                if label == "4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）"
+        ));
+        assert_eq!(Cmd::from_id(1515), Some(Cmd::Chroma444));
+        assert_eq!(Cmd::Chroma444.id(), 1515);
     }
 }

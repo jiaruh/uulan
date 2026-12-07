@@ -13,10 +13,12 @@ use std::time::Duration;
 use windows::core::{Interface, GUID, HRESULT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC};
 use windows::Win32::Media::MediaFoundation::DXVA2_NoEncrypt;
 
 const PROFILE: GUID = D3D11_DECODER_PROFILE_HEVC_VLD_MAIN;
+/// DXVA_ModeHEVC_VLD_Main_444 (`{4008018f-f537-4b36-98cf-61af8a2c1a33}`).
+const PROFILE_MAIN444: GUID = GUID::from_u128(0x4008018f_f537_4b36_98cf_61af8a2c1a33);
 const E_PENDING: HRESULT = HRESULT(0x8000_000Au32 as i32);
 const DXGI_ERROR_WAS_STILL_DRAWING: HRESULT = HRESULT(0x887A_000Au32 as i32);
 
@@ -89,7 +91,24 @@ struct DxvaSliceHevcShort {
     bad_slice_chopping: u16,
 }
 
+#[repr(C, packed)]
+#[derive(Clone, Copy)]
+#[allow(non_snake_case)]
+struct DxvaPicParamsHevcRangeExt {
+    params: DxvaPicParamsHevc,
+    dwRangeExtensionFlags: u16,
+    diff_cu_chroma_qp_offset_depth: u8,
+    log2_sao_offset_scale_luma: u8,
+    log2_sao_offset_scale_chroma: u8,
+    log2_max_transform_skip_block_size_minus2: u8,
+    cb_qp_offset_list: [i8; 6],
+    cr_qp_offset_list: [i8; 6],
+    chroma_qp_offset_list_len_minus1: u8,
+    ReservedBits9: u16,
+}
+
 const _: () = assert!(std::mem::size_of::<DxvaPicParamsHevc>() == 232);
+const _: () = assert!(std::mem::size_of::<DxvaPicParamsHevcRangeExt>() == 253);
 const _: () = assert!(std::mem::size_of::<DxvaQmatrixHevc>() == 1000);
 const _: () = assert!(std::mem::size_of::<DxvaSliceHevcShort>() == 10);
 
@@ -99,9 +118,9 @@ fn bytes_of<T: Copy>(v: &T) -> &[u8] {
 
 // ---- capability probe ----
 
-unsafe fn has_profile(vdev: &ID3D11VideoDevice) -> bool {
-    let found = (0..vdev.GetVideoDecoderProfileCount()).any(|i| vdev.GetVideoDecoderProfile(i).is_ok_and(|g| g == PROFILE));
-    found && vdev.CheckVideoDecoderFormat(&PROFILE, DXGI_FORMAT_NV12).is_ok_and(|b| b.as_bool())
+unsafe fn has_profile(vdev: &ID3D11VideoDevice, profile: GUID, format: DXGI_FORMAT) -> bool {
+    let found = (0..vdev.GetVideoDecoderProfileCount()).any(|i| vdev.GetVideoDecoderProfile(i).is_ok_and(|g| g == profile));
+    found && vdev.CheckVideoDecoderFormat(&profile, format).is_ok_and(|b| b.as_bool())
 }
 
 /// A decoder configuration with the short slice format (ConfigBitstreamRaw = 1 for HEVC),
@@ -125,35 +144,71 @@ unsafe fn pick_config(vdev: &ID3D11VideoDevice, desc: &D3D11_VIDEO_DECODER_DESC)
     best.ok_or_else(|| anyhow!("the GPU has no HEVC decoder configuration for {}x{}", desc.SampleWidth, desc.SampleHeight))
 }
 
+/// `size`: the largest stream to check for. `show`: also check that the renderer's video
+/// processor takes `format` as input (AYUV is not universal).
+unsafe fn probe_profile(profile: GUID, format: DXGI_FORMAT, size: (u32, u32), show: bool) -> bool {
+    let mut device = None;
+    if D3D11CreateDevice(
+        None,
+        D3D_DRIVER_TYPE_HARDWARE,
+        None,
+        D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        None,
+        D3D11_SDK_VERSION,
+        Some(&mut device),
+        None,
+        None,
+    )
+    .is_err()
+    {
+        return false;
+    }
+    let Some(vdev) = device.and_then(|d| d.cast::<ID3D11VideoDevice>().ok()) else { return false };
+    let desc = D3D11_VIDEO_DECODER_DESC { Guid: profile, SampleWidth: size.0, SampleHeight: size.1, OutputFormat: format };
+    if !has_profile(&vdev, profile, format) || pick_config(&vdev, &desc).is_err() {
+        return false;
+    }
+    if !show {
+        return true;
+    }
+    let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+        InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+        InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+        InputWidth: size.0,
+        InputHeight: size.1,
+        OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+        OutputWidth: size.0,
+        OutputHeight: size.1,
+        Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    };
+    let Ok(en) = vdev.CreateVideoProcessorEnumerator(&content) else { return false };
+    en.CheckVideoProcessorFormat(format).is_ok_and(|f| f & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT.0 as u32 != 0)
+}
+
 /// True if the GPU (default adapter, the one the viewer renders on) decodes HEVC Main in hardware.
 pub fn hevc_supported() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| unsafe {
-        let mut device = None;
-        if D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            None,
+    *SUPPORTED.get_or_init(|| unsafe { probe_profile(PROFILE, DXGI_FORMAT_NV12, (1920, 1080), false) })
+}
+
+/// For --host-probe: which part of 4:4:4 viewing this GPU can do.
+pub fn describe_444() -> String {
+    unsafe {
+        format!(
+            "decode 1080p {}, decode 4K {}, show AYUV 1080p {}, show AYUV 4K {}",
+            probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (1920, 1080), false),
+            probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (3840, 2160), false),
+            probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (1920, 1080), true),
+            probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (3840, 2160), true),
         )
-        .is_err()
-        {
-            return false;
-        }
-        let Some(vdev) = device.and_then(|d| d.cast::<ID3D11VideoDevice>().ok()) else { return false };
-        let desc = D3D11_VIDEO_DECODER_DESC {
-            Guid: PROFILE,
-            SampleWidth: 1920,
-            SampleHeight: 1080,
-            OutputFormat: DXGI_FORMAT_NV12,
-        };
-        has_profile(&vdev) && pick_config(&vdev, &desc).is_ok()
-    })
+    }
+}
+
+/// True if the GPU decodes HEVC Main 4:4:4 (8-bit, AYUV) in hardware up to 4K, and the renderer's
+/// video processor can show AYUV pictures.
+pub fn hevc_444_supported() -> bool {
+    static SUPPORTED: OnceLock<bool> = OnceLock::new();
+    *SUPPORTED.get_or_init(|| unsafe { probe_profile(PROFILE_MAIN444, DXGI_FORMAT_AYUV, (3840, 2160), true) })
 }
 
 // ---- decoder ----
@@ -167,7 +222,7 @@ pub struct VaPicture {
 
 /// The D3D11 decoder and its surfaces, for one picture size / DPB size.
 struct Pool {
-    key: (u32, u32, usize),
+    key: (u32, u32, usize, u8),
     decoder: ID3D11VideoDecoder,
     texture: ID3D11Texture2D,
     views: Vec<ID3D11VideoDecoderOutputView>,
@@ -201,14 +256,28 @@ struct Picture<'a> {
 impl VaDecoder {
     /// `width`/`height`: the expected stream size, only to fail early when the GPU can't do it.
     pub fn new(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        Self::new_with_mode(device, width, height, false)
+    }
+
+    /// Creates a decoder pre-checked for HEVC Main 4:4:4 (8-bit, AYUV).
+    pub fn new_444(device: &ID3D11Device, width: u32, height: u32) -> Result<Self> {
+        Self::new_with_mode(device, width, height, true)
+    }
+
+    fn new_with_mode(device: &ID3D11Device, width: u32, height: u32, chroma_444: bool) -> Result<Self> {
         unsafe {
             let vdev: ID3D11VideoDevice = device.cast().context("no D3D11 video device")?;
             let ctx = device.GetImmediateContext()?;
             let vctx: ID3D11VideoContext = ctx.cast().context("no D3D11 video context")?;
-            if !has_profile(&vdev) {
-                bail!("the GPU has no HEVC Main hardware decoder");
+            let (profile, format, label) = if chroma_444 {
+                (PROFILE_MAIN444, DXGI_FORMAT_AYUV, "HEVC Main 4:4:4")
+            } else {
+                (PROFILE, DXGI_FORMAT_NV12, "HEVC Main")
+            };
+            if !has_profile(&vdev, profile, format) {
+                bail!("the GPU has no {label} hardware decoder");
             }
-            let desc = D3D11_VIDEO_DECODER_DESC { Guid: PROFILE, SampleWidth: width, SampleHeight: height, OutputFormat: DXGI_FORMAT_NV12 };
+            let desc = D3D11_VIDEO_DECODER_DESC { Guid: profile, SampleWidth: width, SampleHeight: height, OutputFormat: format };
             pick_config(&vdev, &desc)?;
             Ok(VaDecoder {
                 vdev,
@@ -271,9 +340,9 @@ impl VaDecoder {
     fn decode_picture(&mut self, p: Picture) -> Result<Option<VaPicture>> {
         let pps = self.params.pps(p.sh.pps_id).map_err(|e| anyhow!("{e}"))?;
         let sps = self.params.sps(pps.sps_id).map_err(|e| anyhow!("{e}"))?;
-        if sps.chroma_format_idc != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
+        if (sps.chroma_format_idc != 1 && sps.chroma_format_idc != 3) || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 {
             bail!(
-                "unsupported HEVC format (chroma_format_idc {}, {}-bit): only Main 8-bit 4:2:0",
+                "unsupported HEVC format (chroma_format_idc {}, {}-bit): only Main 8-bit 4:2:0 or 4:4:4",
                 sps.chroma_format_idc,
                 sps.bit_depth_luma
             );
@@ -299,7 +368,12 @@ impl VaDecoder {
             let sl = pps.scaling_list.as_ref().or(sps.scaling_list.as_ref());
             qmatrix(&sl.cloned().unwrap_or_else(hevc::ScalingList::defaults))
         });
-        unsafe { self.submit(surface, &pp, qm.as_ref(), &p.slices)? };
+        if sps.chroma_format_idc == 3 {
+            let ext = pic_params_range_ext(pp, &sps, &pps);
+            unsafe { self.submit(surface, bytes_of(&ext), qm.as_ref(), &p.slices)? };
+        } else {
+            unsafe { self.submit(surface, bytes_of(&pp), qm.as_ref(), &p.slices)? };
+        }
         self.dpb.push(surface, refs.poc).map_err(|e| anyhow!("{e}"))?;
         if !p.sh.pic_output {
             return Ok(None);
@@ -308,35 +382,43 @@ impl VaDecoder {
         Ok(Some(VaPicture { keep: pool.holds[surface].clone(), texture: pool.texture.clone(), index: surface as u32 }))
     }
 
-    /// (Re)creates the decoder and its surfaces when the picture size or DPB size changes.
+    /// (Re)creates the decoder and its surfaces when the picture size, DPB size or chroma format changes.
     fn ensure_pool(&mut self, sps: &Sps, pps: &Pps) -> Result<()> {
         // DPB + the current picture + the two the viewer may still hold (shown / about to be).
         let count = sps.max_dec_pic_buffering as usize + 4;
-        let key = (sps.width, sps.height, count);
+        let key = (sps.width, sps.height, count, sps.chroma_format_idc);
         if self.pool.as_ref().is_some_and(|p| p.key == key) {
             return Ok(());
         }
         self.pool = None;
         self.dpb.refs.clear();
+        let (profile, format, fmt_label) = if sps.chroma_format_idc == 3 {
+            (PROFILE_MAIN444, DXGI_FORMAT_AYUV, "4:4:4 AYUV")
+        } else {
+            (PROFILE, DXGI_FORMAT_NV12, "4:2:0 NV12")
+        };
         unsafe {
+            if !has_profile(&self.vdev, profile, format) {
+                bail!("the GPU has no HEVC {fmt_label} hardware decoder");
+            }
             let desc = D3D11_VIDEO_DECODER_DESC {
-                Guid: PROFILE,
+                Guid: profile,
                 SampleWidth: sps.width,
                 SampleHeight: sps.height,
-                OutputFormat: DXGI_FORMAT_NV12,
+                OutputFormat: format,
             };
             let config = pick_config(&self.vdev, &desc)?;
             let decoder = self
                 .vdev
                 .CreateVideoDecoder(&desc, &config)
-                .with_context(|| format!("CreateVideoDecoder (HEVC {}x{})", sps.width, sps.height))?;
+                .with_context(|| format!("CreateVideoDecoder (HEVC {fmt_label} {}x{})", sps.width, sps.height))?;
             // The DXVA HEVC spec asks for 128-aligned surfaces.
             let td = D3D11_TEXTURE2D_DESC {
                 Width: (sps.width + 127) & !127,
                 Height: (sps.height + 127) & !127,
                 MipLevels: 1,
                 ArraySize: count as u32,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: D3D11_BIND_DECODER.0 as u32,
@@ -349,7 +431,7 @@ impl VaDecoder {
             let mut views = Vec::with_capacity(count);
             for i in 0..count {
                 let vd = D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC {
-                    DecodeProfile: PROFILE,
+                    DecodeProfile: profile,
                     ViewDimension: D3D11_VDOV_DIMENSION_TEXTURE2D,
                     Anonymous: D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VDOV { ArraySlice: i as u32 } },
                 };
@@ -358,7 +440,7 @@ impl VaDecoder {
                 views.push(v.unwrap());
             }
             super::log_crumb(&format!(
-                "d3d11va: HEVC decoder {}x{} ({}x{} surfaces x{count}, DPB {}, scaling lists {}, WPP {}, tiles {})",
+                "d3d11va: HEVC {fmt_label} decoder {}x{} ({}x{} surfaces x{count}, DPB {}, scaling lists {}, WPP {}, tiles {})",
                 sps.width,
                 sps.height,
                 td.Width,
@@ -529,7 +611,7 @@ impl VaDecoder {
         pp
     }
 
-    unsafe fn submit(&self, surface: usize, pp: &DxvaPicParamsHevc, qm: Option<&DxvaQmatrixHevc>, slices: &[&[u8]]) -> Result<()> {
+    unsafe fn submit(&self, surface: usize, pp_bytes: &[u8], qm: Option<&DxvaQmatrixHevc>, slices: &[&[u8]]) -> Result<()> {
         let pool = self.pool.as_ref().unwrap();
         let mut tries = 0;
         loop {
@@ -542,7 +624,7 @@ impl VaDecoder {
                 Err(e) => return Err(e).context("DecoderBeginFrame"),
             }
         }
-        let r = self.fill_and_submit(pool, pp, qm, slices);
+        let r = self.fill_and_submit(pool, pp_bytes, qm, slices);
         let end = self.vctx.DecoderEndFrame(&pool.decoder);
         r?;
         end.context("DecoderEndFrame")
@@ -560,9 +642,9 @@ impl VaDecoder {
         Ok(D3D11_VIDEO_DECODER_BUFFER_DESC { BufferType: kind, DataSize: data.len() as u32, ..Default::default() })
     }
 
-    unsafe fn fill_and_submit(&self, pool: &Pool, pp: &DxvaPicParamsHevc, qm: Option<&DxvaQmatrixHevc>, slices: &[&[u8]]) -> Result<()> {
+    unsafe fn fill_and_submit(&self, pool: &Pool, pp_bytes: &[u8], qm: Option<&DxvaQmatrixHevc>, slices: &[&[u8]]) -> Result<()> {
         let mut descs = Vec::with_capacity(4);
-        descs.push(self.upload(pool, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, bytes_of(pp))?);
+        descs.push(self.upload(pool, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, pp_bytes)?);
         if let Some(qm) = qm {
             descs.push(self.upload(pool, D3D11_VIDEO_DECODER_BUFFER_INVERSE_QUANTIZATION_MATRIX, bytes_of(qm))?);
         }
@@ -603,6 +685,37 @@ impl VaDecoder {
 
         self.vctx.SubmitDecoderBuffers(&pool.decoder, &descs).context("SubmitDecoderBuffers")
     }
+}
+
+fn pic_params_range_ext(params: DxvaPicParamsHevc, sps: &Sps, pps: &Pps) -> DxvaPicParamsHevcRangeExt {
+    let mut ext: DxvaPicParamsHevcRangeExt = unsafe { std::mem::zeroed() };
+    ext.params = params;
+    let mut flags = 0u16;
+    if let Some(sr) = &sps.range_ext {
+        flags |= (sr.transform_skip_rotation_enabled as u16)
+            | (sr.transform_skip_context_enabled as u16) << 1
+            | (sr.implicit_rdpcm_enabled as u16) << 2
+            | (sr.explicit_rdpcm_enabled as u16) << 3
+            | (sr.extended_precision_processing as u16) << 4
+            | (sr.intra_smoothing_disabled as u16) << 5
+            // Note dxva.h swaps bits 6 & 7 relative to the SPS bitstream order.
+            | (sr.persistent_rice_adaptation_enabled as u16) << 6
+            | (sr.high_precision_offsets_enabled as u16) << 7
+            | (sr.cabac_bypass_alignment_enabled as u16) << 8;
+    }
+    if let Some(pr) = &pps.range_ext {
+        flags |= (pr.cross_component_prediction_enabled as u16) << 9
+            | (pr.chroma_qp_offset_list_enabled as u16) << 10;
+        ext.diff_cu_chroma_qp_offset_depth = pr.diff_cu_chroma_qp_offset_depth;
+        ext.log2_sao_offset_scale_luma = pr.log2_sao_offset_scale_luma;
+        ext.log2_sao_offset_scale_chroma = pr.log2_sao_offset_scale_chroma;
+        ext.log2_max_transform_skip_block_size_minus2 = pr.log2_max_transform_skip_block_size_minus2;
+        ext.cb_qp_offset_list = pr.cb_qp_offset_list;
+        ext.cr_qp_offset_list = pr.cr_qp_offset_list;
+        ext.chroma_qp_offset_list_len_minus1 = pr.chroma_qp_offset_list_len_minus1;
+    }
+    ext.dwRangeExtensionFlags = flags;
+    ext
 }
 
 fn qmatrix(sl: &hevc::ScalingList) -> DxvaQmatrixHevc {

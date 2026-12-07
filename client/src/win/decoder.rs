@@ -28,6 +28,11 @@ pub enum Keep {
 
 pub struct Decoder {
     inner: Inner,
+    device: ID3D11Device,
+    hevc: bool,
+    width: u32,
+    height: u32,
+    is_444: bool,
     pub name: &'static str,
     /// Set when the output format/texture pool was renegotiated.
     pub stream_changed: bool,
@@ -77,6 +82,11 @@ pub fn hevc_available() -> bool {
     mf_hevc_available() || super::d3d11va::hevc_supported()
 }
 
+/// True if the GPU supports HEVC Main 4:4:4 (8-bit, AYUV) hardware decoding via D3D11VA.
+pub fn hevc_444_available() -> bool {
+    super::d3d11va::hevc_444_supported()
+}
+
 fn mf_hevc_available() -> bool {
     let _com = super::ComGuard::init();
     let Ok(_mf) = super::MfGuard::startup() else {
@@ -115,9 +125,18 @@ impl Decoder {
     }
 
     pub fn open(device: &ID3D11Device, hevc: bool, width: u32, height: u32, fps: u32, backend: Backend) -> Result<Self> {
-        let va = |device| -> Result<Self> {
+        let va = |device: &ID3D11Device| -> Result<Self> {
             let d = VaDecoder::new(device, width, height)?;
-            Ok(Decoder { inner: Inner::Va(d), name: "HEVC (D3D11VA)", stream_changed: false })
+            Ok(Decoder {
+                inner: Inner::Va(d),
+                device: device.clone(),
+                hevc,
+                width,
+                height,
+                is_444: false,
+                name: "HEVC (D3D11VA)",
+                stream_changed: false,
+            })
         };
         if hevc && (backend == Backend::D3d11va || backend == Backend::Auto && force_d3d11va()) {
             if backend == Backend::Auto {
@@ -128,6 +147,11 @@ impl Decoder {
         match MfDecoder::new(device, hevc, width, height, fps) {
             Ok(m) => Ok(Decoder {
                 inner: Inner::Mf(m),
+                device: device.clone(),
+                hevc,
+                width,
+                height,
+                is_444: false,
                 name: if hevc { "HEVC (DXVA)" } else { "H.264 (DXVA)" },
                 stream_changed: false,
             }),
@@ -145,6 +169,21 @@ impl Decoder {
 
     /// Feeds one access unit (Annex B) and returns the newest decoded picture, if any.
     pub fn decode(&mut self, data: &[u8], frame_id: u32) -> Result<Option<Decoded>> {
+        if self.hevc {
+            if let Some(sps_444) = detect_hevc_444_sps(data) {
+                // Set first, so a failed switch below still counts as a 4:4:4 stream (is_444).
+                self.is_444 = sps_444;
+                if sps_444 && matches!(self.inner, Inner::Mf(_)) {
+                    let va = VaDecoder::new_444(&self.device, self.width, self.height)
+                        .context("切换 HEVC 4:4:4 硬件解码失败")?;
+                    self.inner = Inner::Va(va);
+                    self.stream_changed = true;
+                }
+                if matches!(self.inner, Inner::Va(_)) {
+                    self.name = if sps_444 { "HEVC 4:4:4 (D3D11VA)" } else { "HEVC (D3D11VA)" };
+                }
+            }
+        }
         let sample_time = (frame_id as i64) * 10_000;
         let r = match &mut self.inner {
             Inner::Mf(m) => {
@@ -170,6 +209,25 @@ impl Decoder {
             Inner::Va(v) => v.flush(),
         }
     }
+}
+
+impl Decoder {
+    /// The newest parameter sets said 4:4:4.
+    pub fn is_444(&self) -> bool {
+        self.is_444
+    }
+}
+
+fn detect_hevc_444_sps(data: &[u8]) -> Option<bool> {
+    let mut found = None;
+    for nal in super::hevc::nal_units(data) {
+        if super::hevc::nal_type(nal) == super::hevc::NAL_SPS {
+            if let Ok(sps) = super::hevc::Sps::parse(nal) {
+                found = Some(sps.chroma_format_idc == 3);
+            }
+        }
+    }
+    found
 }
 
 impl MfDecoder {

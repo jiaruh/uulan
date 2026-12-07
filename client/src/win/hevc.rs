@@ -407,6 +407,20 @@ pub struct Sps {
     pub lt_ref_pics: Vec<(u32, bool)>,
     pub temporal_mvp: bool,
     pub strong_intra_smoothing: bool,
+    pub range_ext: Option<SpsRangeExt>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpsRangeExt {
+    pub transform_skip_rotation_enabled: bool,
+    pub transform_skip_context_enabled: bool,
+    pub implicit_rdpcm_enabled: bool,
+    pub explicit_rdpcm_enabled: bool,
+    pub extended_precision_processing: bool,
+    pub intra_smoothing_disabled: bool,
+    pub high_precision_offsets_enabled: bool,
+    pub persistent_rice_adaptation_enabled: bool,
+    pub cabac_bypass_alignment_enabled: bool,
 }
 
 fn parse_profile_tier_level(b: &mut Bits, max_sub_layers_minus1: usize) -> Result<u8> {
@@ -501,7 +515,28 @@ impl Sps {
         }
         let temporal_mvp = b.flag()?;
         let strong_intra_smoothing = b.flag()?;
-        // VUI and extensions: nothing the decoder needs.
+        if b.flag()? {
+            skip_vui(b, max_sub_layers_minus1)?;
+        }
+        let mut range_ext = None;
+        if b.flag()? {
+            // sps_extension_present_flag (7.3.2.2.1)
+            let range_ext_flag = b.flag()?;
+            b.skip(7)?; // multilayer, 3d, scc, extension_4bits
+            if range_ext_flag {
+                range_ext = Some(SpsRangeExt {
+                    transform_skip_rotation_enabled: b.flag()?,
+                    transform_skip_context_enabled: b.flag()?,
+                    implicit_rdpcm_enabled: b.flag()?,
+                    explicit_rdpcm_enabled: b.flag()?,
+                    extended_precision_processing: b.flag()?,
+                    intra_smoothing_disabled: b.flag()?,
+                    high_precision_offsets_enabled: b.flag()?,
+                    persistent_rice_adaptation_enabled: b.flag()?,
+                    cabac_bypass_alignment_enabled: b.flag()?,
+                });
+            }
+        }
         if width == 0 || height == 0 || width % (1 << log2_min_cb) != 0 || height % (1 << log2_min_cb) != 0 {
             bail!("bad picture size {width}x{height}");
         }
@@ -533,6 +568,7 @@ impl Sps {
             lt_ref_pics,
             temporal_mvp,
             strong_intra_smoothing,
+            range_ext,
         })
     }
 
@@ -588,6 +624,121 @@ pub struct Pps {
     pub lists_modification_present: bool,
     pub log2_parallel_merge_level_minus2: u8,
     pub slice_header_extension_present: bool,
+    pub range_ext: Option<PpsRangeExt>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PpsRangeExt {
+    pub log2_max_transform_skip_block_size_minus2: u8,
+    pub cross_component_prediction_enabled: bool,
+    pub chroma_qp_offset_list_enabled: bool,
+    pub diff_cu_chroma_qp_offset_depth: u8,
+    pub chroma_qp_offset_list_len_minus1: u8,
+    pub cb_qp_offset_list: [i8; 6],
+    pub cr_qp_offset_list: [i8; 6],
+    pub log2_sao_offset_scale_luma: u8,
+    pub log2_sao_offset_scale_chroma: u8,
+}
+
+fn skip_hrd(b: &mut Bits, common_inf_present: bool, max_sub_layers_minus1: usize) -> Result<()> {
+    let (mut nal_hrd, mut vcl_hrd, mut sub_pic_hrd) = (false, false, false);
+    if common_inf_present {
+        nal_hrd = b.flag()?;
+        vcl_hrd = b.flag()?;
+        if nal_hrd || vcl_hrd {
+            sub_pic_hrd = b.flag()?;
+            if sub_pic_hrd {
+                b.skip(8 + 5 + 1 + 5)?;
+            }
+            b.skip(4 + 4)?;
+            if sub_pic_hrd {
+                b.skip(4)?;
+            }
+            b.skip(5 + 5 + 5)?;
+        }
+    }
+    for _ in 0..=max_sub_layers_minus1 {
+        let mut fixed_pic_rate = b.flag()?;
+        if !fixed_pic_rate {
+            fixed_pic_rate = b.flag()?;
+        }
+        let mut low_delay = false;
+        if fixed_pic_rate {
+            b.ue()?;
+        } else {
+            low_delay = b.flag()?;
+        }
+        let cpb_cnt_minus1 = if !low_delay { b.ue_max(31, "cpb_cnt_minus1")? } else { 0 };
+        let skip_sub = |b: &mut Bits| -> Result<()> {
+            for _ in 0..=cpb_cnt_minus1 {
+                b.ue()?;
+                b.ue()?;
+                if sub_pic_hrd {
+                    b.ue()?;
+                    b.ue()?;
+                }
+                b.skip(1)?;
+            }
+            Ok(())
+        };
+        if nal_hrd {
+            skip_sub(b)?;
+        }
+        if vcl_hrd {
+            skip_sub(b)?;
+        }
+    }
+    Ok(())
+}
+
+fn skip_vui(b: &mut Bits, max_sub_layers_minus1: usize) -> Result<()> {
+    if b.flag()? {
+        // aspect_ratio_info_present_flag
+        if b.u(8)? == 255 {
+            b.skip(32)?;
+        }
+    }
+    if b.flag()? {
+        // overscan_info_present_flag
+        b.skip(1)?;
+    }
+    if b.flag()? {
+        // video_signal_type_present_flag
+        b.skip(4)?;
+        if b.flag()? {
+            b.skip(24)?;
+        }
+    }
+    if b.flag()? {
+        // chroma_loc_info_present_flag
+        b.ue()?;
+        b.ue()?;
+    }
+    b.skip(3)?; // neutral_chroma_indication, field_seq, frame_field_info_present
+    if b.flag()? {
+        // default_display_window_flag
+        for _ in 0..4 {
+            b.ue()?;
+        }
+    }
+    if b.flag()? {
+        // vui_timing_info_present_flag
+        b.skip(64)?;
+        if b.flag()? {
+            b.ue()?;
+        }
+        if b.flag()? {
+            skip_hrd(b, true, max_sub_layers_minus1)?;
+        }
+    }
+    if b.flag()? {
+        // bitstream_restriction_flag
+        b.skip(3)?;
+        for _ in 0..5 {
+            b.ue()?;
+        }
+    }
+    Ok(())
 }
 
 impl Pps {
@@ -649,6 +800,44 @@ impl Pps {
         let lists_modification_present = b.flag()?;
         let log2_parallel_merge_level_minus2 = b.ue_max(4, "log2_parallel_merge_level_minus2")? as u8;
         let slice_header_extension_present = b.flag()?;
+        let mut range_ext = None;
+        if b.flag()? {
+            // pps_extension_present_flag (7.3.2.3.1)
+            let range_ext_flag = b.flag()?;
+            b.skip(7)?; // multilayer, 3d, scc, extension_4bits
+            if range_ext_flag {
+                let log2_max_transform_skip_block_size_minus2 = if transform_skip {
+                    b.ue_max(3, "log2_max_transform_skip_block_size_minus2")? as u8
+                } else {
+                    0
+                };
+                let cross_component_prediction_enabled = b.flag()?;
+                let chroma_qp_offset_list_enabled = b.flag()?;
+                let (mut diff_cu_chroma_qp_offset_depth, mut chroma_qp_offset_list_len_minus1) = (0, 0);
+                let (mut cb_qp_offset_list, mut cr_qp_offset_list) = ([0i8; 6], [0i8; 6]);
+                if chroma_qp_offset_list_enabled {
+                    diff_cu_chroma_qp_offset_depth = b.ue_max(3, "diff_cu_chroma_qp_offset_depth")? as u8;
+                    chroma_qp_offset_list_len_minus1 = b.ue_max(5, "chroma_qp_offset_list_len_minus1")? as u8;
+                    for i in 0..=chroma_qp_offset_list_len_minus1 as usize {
+                        cb_qp_offset_list[i] = b.se_range(-12, 12, "cb_qp_offset_list")? as i8;
+                        cr_qp_offset_list[i] = b.se_range(-12, 12, "cr_qp_offset_list")? as i8;
+                    }
+                }
+                let log2_sao_offset_scale_luma = b.ue_max(6, "log2_sao_offset_scale_luma")? as u8;
+                let log2_sao_offset_scale_chroma = b.ue_max(6, "log2_sao_offset_scale_chroma")? as u8;
+                range_ext = Some(PpsRangeExt {
+                    log2_max_transform_skip_block_size_minus2,
+                    cross_component_prediction_enabled,
+                    chroma_qp_offset_list_enabled,
+                    diff_cu_chroma_qp_offset_depth,
+                    chroma_qp_offset_list_len_minus1,
+                    cb_qp_offset_list,
+                    cr_qp_offset_list,
+                    log2_sao_offset_scale_luma,
+                    log2_sao_offset_scale_chroma,
+                });
+            }
+        }
         Ok(Pps {
             id,
             sps_id,
@@ -687,6 +876,7 @@ impl Pps {
             lists_modification_present,
             log2_parallel_merge_level_minus2,
             slice_header_extension_present,
+            range_ext,
         })
     }
 }
@@ -1082,6 +1272,233 @@ mod tests {
         assert_eq!(s.s0, vec![(-1, true), (-2, true), (-4, true)]);
         assert!(s.s1.is_empty());
         assert_eq!(b.pos(), 6);
+    }
+
+    #[test]
+    fn parses_420_and_444_sps_pps_range_ext() {
+        struct BitWriter(Vec<u8>, u8, u8);
+        impl BitWriter {
+            fn new() -> Self {
+                Self(Vec::new(), 0, 0)
+            }
+            fn push(&mut self, bit: u8) {
+                self.1 = (self.1 << 1) | (bit & 1);
+                self.2 += 1;
+                if self.2 == 8 {
+                    self.0.push(self.1);
+                    self.1 = 0;
+                    self.2 = 0;
+                }
+            }
+            fn u(&mut self, v: u32, n: usize) {
+                for i in (0..n).rev() {
+                    let bit = if i < 32 { ((v >> i) & 1) as u8 } else { 0 };
+                    self.push(bit);
+                }
+            }
+            fn ue(&mut self, v: u32) {
+                let code = v + 1;
+                let bits = 32 - code.leading_zeros() as usize;
+                for _ in 0..bits - 1 {
+                    self.push(0);
+                }
+                self.u(code, bits);
+            }
+            fn se(&mut self, v: i32) {
+                let mapped = if v <= 0 { (-v * 2) as u32 } else { (v * 2 - 1) as u32 };
+                self.ue(mapped);
+            }
+            fn finish(mut self, h0: u8, h1: u8) -> Vec<u8> {
+                self.push(1);
+                while self.2 != 0 {
+                    self.push(0);
+                }
+                let mut nal = vec![h0, h1];
+                let mut zeros = 0;
+                for b in self.0 {
+                    if zeros == 2 && b <= 3 {
+                        nal.push(3);
+                        zeros = 0;
+                    }
+                    nal.push(b);
+                    zeros = if b == 0 { zeros + 1 } else { 0 };
+                }
+                nal
+            }
+        }
+
+        // SPS: profile=1 (Main, 4:2:0) and profile=4 (RExt, 4:4:4) with VUI + HRD + range_ext
+        for (is_444, profile, chroma_idc) in [(false, 1u32, 1u32), (true, 4u32, 3u32)] {
+            let mut w = BitWriter::new();
+            w.u(0, 4); // vps_id
+            w.u(0, 3); // max_sub_layers_minus1
+            w.u(1, 1); // temporal_id_nesting
+            // profile_tier_level
+            w.u(0, 2);
+            w.u(0, 1);
+            w.u(profile, 5);
+            w.u(0, 32);
+            w.u(0, 4);
+            w.u(0, 43);
+            w.u(0, 1);
+            w.u(120, 8);
+            w.ue(0); // sps_id
+            w.ue(chroma_idc);
+            if chroma_idc == 3 {
+                w.u(0, 1); // separate_colour_plane_flag
+            }
+            w.ue(1920);
+            w.ue(1088);
+            w.u(0, 1); // conformance_window
+            w.ue(0); // bit_depth_luma_minus8
+            w.ue(0); // bit_depth_chroma_minus8
+            w.ue(4); // log2_max_pic_order_cnt_lsb_minus4
+            w.u(1, 1); // sub_layer_ordering_info
+            w.ue(3);
+            w.ue(0);
+            w.ue(0);
+            w.ue(0); // log2_min_luma_cb_minus3 (8)
+            w.ue(3); // log2_diff_max_min_cb (64)
+            w.ue(0); // log2_min_tb_minus2 (4)
+            w.ue(3); // log2_diff_max_min_tb (32)
+            w.ue(2);
+            w.ue(2);
+            w.u(0, 1); // scaling_list_enabled
+            w.u(1, 1); // amp
+            w.u(1, 1); // sao
+            w.u(0, 1); // pcm
+            w.ue(0); // num_st_rps
+            w.u(0, 1); // long_term_refs
+            w.u(1, 1); // temporal_mvp
+            w.u(1, 1); // strong_intra_smoothing
+            // VUI present with signal_type + timing + HRD + restriction
+            w.u(1, 1);
+            w.u(1, 1);
+            w.u(1, 8); // aspect_ratio
+            w.u(0, 1); // overscan
+            w.u(1, 1);
+            w.u(5, 3);
+            w.u(0, 1);
+            w.u(1, 1);
+            w.u(1, 8);
+            w.u(1, 8);
+            w.u(1, 8); // BT.709
+            w.u(0, 1); // chroma_loc
+            w.u(0, 1);
+            w.u(0, 1);
+            w.u(0, 1);
+            w.u(0, 1); // display window
+            w.u(1, 1); // timing_info_present
+            w.u(1, 32);
+            w.u(60, 32);
+            w.u(0, 1); // poc_proportional
+            w.u(1, 1); // vui_hrd_present
+            w.u(1, 1);
+            w.u(0, 1);
+            w.u(0, 1); // nal_hrd=1, vcl_hrd=0, sub_pic=0
+            w.u(0, 4);
+            w.u(0, 4);
+            w.u(23, 5);
+            w.u(23, 5);
+            w.u(23, 5);
+            w.u(1, 1); // fixed_pic_rate_general[0]
+            w.ue(0); // elemental_duration_in_tc_minus1
+            w.ue(0); // cpb_cnt_minus1
+            w.ue(100);
+            w.ue(200);
+            w.u(0, 1); // cbr_flag
+            w.u(1, 1); // bitstream_restriction
+            w.u(0, 3);
+            for _ in 0..5 {
+                w.ue(0);
+            }
+            // sps_extension_present
+            if is_444 {
+                w.u(1, 1); // present
+                w.u(1, 1); // sps_range_extension_flag
+                w.u(0, 7); // other extensions + 4bits
+                // 9 flags: 1,0,1,0,0,1,1,0,1
+                for bit in [1, 0, 1, 0, 0, 1, 1, 0, 1] {
+                    w.u(bit, 1);
+                }
+            } else {
+                w.u(0, 1);
+            }
+            let nal = w.finish(NAL_SPS << 1, 1);
+            let sps = Sps::parse(&nal).unwrap();
+            assert_eq!(sps.chroma_format_idc, chroma_idc as u8);
+            assert_eq!(sps.width, 1920);
+            assert_eq!(sps.height, 1088);
+            if is_444 {
+                let ext = sps.range_ext.expect("4:4:4 SPS range_ext");
+                assert!(ext.transform_skip_rotation_enabled);
+                assert!(!ext.transform_skip_context_enabled);
+                assert!(ext.implicit_rdpcm_enabled);
+                assert!(!ext.explicit_rdpcm_enabled);
+                assert!(ext.intra_smoothing_disabled);
+                assert!(ext.high_precision_offsets_enabled);
+                assert!(!ext.persistent_rice_adaptation_enabled);
+                assert!(ext.cabac_bypass_alignment_enabled);
+            } else {
+                assert!(sps.range_ext.is_none());
+            }
+        }
+
+        // PPS with range_ext (transform_skip = 1, chroma_qp_offset_list_enabled = 1)
+        let mut w = BitWriter::new();
+        w.ue(0);
+        w.ue(0); // pps_id, sps_id
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 3);
+        w.u(0, 1);
+        w.u(1, 1);
+        w.ue(0);
+        w.ue(0);
+        w.se(0);
+        w.u(0, 1); // constrained_intra_pred
+        w.u(1, 1); // transform_skip_enabled
+        w.u(0, 1); // cu_qp_delta
+        w.se(-2);
+        w.se(2); // cb/cr offsets
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1);
+        w.u(0, 1); // tiles, wpp
+        w.u(1, 1); // loop_filter_across_slices
+        w.u(0, 1); // deblocking_control
+        w.u(0, 1); // scaling_list
+        w.u(0, 1); // lists_modification
+        w.ue(0); // parallel_merge
+        w.u(0, 1); // slice_header_extension
+        w.u(1, 1); // pps_extension_present
+        w.u(1, 1); // pps_range_extension_flag
+        w.u(0, 7);
+        w.ue(2); // log2_max_transform_skip_block_size_minus2
+        w.u(1, 1); // cross_component_prediction_enabled
+        w.u(1, 1); // chroma_qp_offset_list_enabled
+        w.ue(1); // diff_cu_chroma_qp_offset_depth
+        w.ue(1); // len_minus1 = 1 -> 2 entries
+        w.se(-3);
+        w.se(4);
+        w.se(-1);
+        w.se(2);
+        w.ue(1); // sao luma
+        w.ue(2); // sao chroma
+        let nal = w.finish(NAL_PPS << 1, 1);
+        let pps = Pps::parse(&nal).unwrap();
+        let ext = pps.range_ext.expect("PPS range_ext");
+        assert_eq!(ext.log2_max_transform_skip_block_size_minus2, 2);
+        assert!(ext.cross_component_prediction_enabled);
+        assert!(ext.chroma_qp_offset_list_enabled);
+        assert_eq!(ext.diff_cu_chroma_qp_offset_depth, 1);
+        assert_eq!(ext.chroma_qp_offset_list_len_minus1, 1);
+        assert_eq!(ext.cb_qp_offset_list[..2], [-3, -1]);
+        assert_eq!(ext.cr_qp_offset_list[..2], [4, 2]);
+        assert_eq!(ext.log2_sao_offset_scale_luma, 1);
+        assert_eq!(ext.log2_sao_offset_scale_chroma, 2);
     }
 
     /// Runs the parser over a real stream: HEVC_TEST_FILE=path rustc --test hevc.rs && ./hevc

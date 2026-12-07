@@ -337,7 +337,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         let req = (req_w as u32, req_h as u32);
         let _ = std::thread::Builder::new()
             .name("host-video".into())
-            .spawn(move || video_main(ctl, udp, display, req, codec == 1, token, tx));
+            .spawn(move || video_main(ctl, udp, display, req, codec == 1, want_444, token, tx));
     }
     let init = rx.recv().unwrap_or_else(|_| Err(anyhow!("video thread died")));
     let init = match init {
@@ -350,6 +350,9 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
             return;
         }
     };
+    if init.chroma_444 {
+        granted |= F_CHROMA_444;
+    }
 
     let mut w = Writer::with_capacity(256);
     w.u8(0)
@@ -372,11 +375,12 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     }
     session.started.store(true, Relaxed);
     log(format!(
-        "session started for {ip}: {} {}x{}@{fps} {kbps} kbps {} via {} on {} audio={} clipboard={}",
+        "session started for {ip}: {} {}x{}@{fps} {kbps} kbps {} c444={} via {} on {} audio={} clipboard={} file_clip={} bidir={}",
         display.name,
         init.size.0,
         init.size.1,
         if init.hevc { "HEVC" } else { "H.264" },
+        init.chroma_444,
         init.encoder,
         init.adapter,
         granted & F_AUDIO != 0,
@@ -582,6 +586,7 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
 struct VideoInit {
     size: (u32, u32),
     hevc: bool,
+    chroma_444: bool,
     encoder: String,
     adapter: String,
 }
@@ -600,6 +605,7 @@ fn video_main(
     display: Display,
     req: (u32, u32),
     hevc: bool,
+    want_444: bool,
     token: u32,
     init_tx: SyncSender<Result<VideoInit>>,
 ) {
@@ -632,6 +638,11 @@ fn video_main(
         let vp = *ctl.viewport.lock().unwrap();
         let size = if vp.is_some() { window_size(cap.native, base, vp) } else { base };
         let (fps, kbps) = (ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed));
+        let mut want_444 = hevc && want_444;
+        if want_444 && !cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, size) {
+            log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
+            want_444 = false;
+        }
         let enc = Encoder::new(
             &cap.device,
             cap.vendor,
@@ -640,6 +651,7 @@ fn video_main(
             fps,
             effective_kbps(kbps, base, size),
             hevc,
+            want_444,
             next_id.clone(),
             out.clone(),
             ctl.enc_stats.clone(),
@@ -663,6 +675,7 @@ fn video_main(
     let _ = init_tx.send(Ok(VideoInit {
         size,
         hevc: enc.hevc,
+        chroma_444: enc.chroma_444,
         encoder: enc.name.clone(),
         adapter: cap.adapter.clone(),
     }));
@@ -724,6 +737,7 @@ fn video_loop(
                     fps,
                     kbps,
                     hevc,
+                    chroma_444,
                     next_id.clone(),
                     out.clone(),
                     ctl.enc_stats.clone(),
@@ -784,7 +798,31 @@ fn video_loop(
         }
         if let Some(t) = pending {
             if Instant::now() >= next_due && enc.wait_ready(Duration::from_millis(2)) {
-                let tex = cap.convert(cur.0, cur.1)?;
+                let tex = match cap.convert(cur.0, cur.1, enc.chroma_444) {
+                    Ok(tex) => tex,
+                    // 4:4:4 conversion failed after all: carry on in 4:2:0 (the viewer follows the
+                    // SPS of the next keyframe) rather than ending the session.
+                    Err(e) if enc.chroma_444 => {
+                        log(format!("4:4:4: conversion failed ({e:#}), switching to 4:2:0"));
+                        *enc_slot = None;
+                        let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, cur);
+                        *enc_slot = Some(Encoder::new(
+                            &cap.device,
+                            cap.vendor,
+                            cur.0,
+                            cur.1,
+                            fps,
+                            kbps,
+                            hevc,
+                            false,
+                            next_id.clone(),
+                            out.clone(),
+                            ctl.enc_stats.clone(),
+                        )?);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
                 enc.submit(&tex, t)?;
                 pending = None;
                 let slack = (interval / 8).min(Duration::from_millis(2));

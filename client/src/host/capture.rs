@@ -75,6 +75,8 @@ struct Vp {
     vp: ID3D11VideoProcessor,
     in_size: (u32, u32),
     out_size: (u32, u32),
+    format: DXGI_FORMAT,
+    rotated: bool,
     input: ID3D11VideoProcessorInputView,
     outs: Vec<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
     next: usize,
@@ -261,13 +263,112 @@ impl Capture {
         self.src.is_some()
     }
 
-    /// Converts the newest desktop image to an NV12 surface of `w`×`h` for the encoder.
-    pub fn convert(&mut self, w: u32, h: u32) -> Result<ID3D11Texture2D> {
+    /// Cold-start GDI screen snapshot when Desktop Duplication has no initial dirty frame yet.
+    pub fn snapshot(&mut self) -> Result<Option<u64>> {
+        unsafe {
+            let od = self.output.GetDesc()?;
+            let r = od.DesktopCoordinates;
+            let w = (r.right - r.left).max(0) as u32;
+            let h = (r.bottom - r.top).max(0) as u32;
+            if w == 0 || h == 0 {
+                return Ok(None);
+            }
+            struct DcGuard(HDC);
+            impl Drop for DcGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = ReleaseDC(None, self.0);
+                    }
+                }
+            }
+            struct MemDcGuard(HDC);
+            impl Drop for MemDcGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = DeleteDC(self.0);
+                    }
+                }
+            }
+            struct BmpGuard(HDC, HGDIOBJ, HGDIOBJ);
+            impl Drop for BmpGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = SelectObject(self.0, self.1);
+                        let _ = DeleteObject(self.2);
+                    }
+                }
+            }
+
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                anyhow::bail!("GetDC(None) failed");
+            }
+            let _screen_guard = DcGuard(screen_dc);
+            let mem_dc = CreateCompatibleDC(screen_dc);
+            if mem_dc.is_invalid() {
+                anyhow::bail!("CreateCompatibleDC failed");
+            }
+            let _mem_guard = MemDcGuard(mem_dc);
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: -(h as i32), // top-down
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let hbmp = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .context("CreateDIBSection")?;
+            let old = SelectObject(mem_dc, hbmp);
+            let _bmp_guard = BmpGuard(mem_dc, old, hbmp.into());
+            BitBlt(mem_dc, 0, 0, w as i32, h as i32, screen_dc, r.left, r.top, SRCCOPY | CAPTUREBLT)
+                .context("BitBlt")?;
+            if bits.is_null() {
+                anyhow::bail!("CreateDIBSection returned null bits");
+            }
+
+            if self.src.as_ref().map(|s| (s.1, s.2)) != Some((w, h)) {
+                self.vp = None;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: w,
+                    Height: h,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut t = None;
+                self.device.CreateTexture2D(&desc, None, Some(&mut t)).context("snapshot texture")?;
+                self.src = Some((t.unwrap(), w, h));
+            }
+            self.ctx
+                .UpdateSubresource(&self.src.as_ref().unwrap().0, 0, None, bits, w * 4, 0);
+            self.src_rotated = true;
+            Ok(Some(now_us()))
+        }
+    }
+
+    /// Converts the newest desktop image to NV12 or AYUV (`chroma_444`) of `w`×`h` for the encoder.
+    pub fn convert(&mut self, w: u32, h: u32, chroma_444: bool) -> Result<ID3D11Texture2D> {
         unsafe {
             let (sw, sh) = self.src.as_ref().map(|s| (s.1, s.2)).ok_or_else(|| anyhow!("no desktop image yet"))?;
-            if self.vp.as_ref().map(|v| (v.in_size, v.out_size)) != Some(((sw, sh), (w, h))) {
+            let format = if chroma_444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 };
+            let rotated = self.src_rotated;
+            if self.vp.as_ref().map(|v| (v.in_size, v.out_size, v.format, v.rotated))
+                != Some(((sw, sh), (w, h), format, rotated))
+            {
                 self.vp = None;
-                self.vp = Some(self.make_vp((sw, sh), (w, h))?);
+                self.vp = Some(self.make_vp((sw, sh), (w, h), format, rotated)?);
             }
             let vp = self.vp.as_mut().unwrap();
             let (tex, view) = vp.outs[vp.next].clone();
@@ -295,7 +396,27 @@ impl Capture {
         }
     }
 
-    unsafe fn make_vp(&self, in_size: (u32, u32), out_size: (u32, u32)) -> Result<Vp> {
+    /// Whether the video processor can write `format` (AYUV for 4:4:4) at `out` from the desktop
+    /// image. Some GPUs encode 4:4:4 but can't convert to it.
+    pub fn can_output(&self, format: DXGI_FORMAT, out: (u32, u32)) -> bool {
+        unsafe {
+            let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
+                InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
+                InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+                InputWidth: self.native.0,
+                InputHeight: self.native.1,
+                OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
+                OutputWidth: out.0,
+                OutputHeight: out.1,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
+            };
+            let Ok(en) = self.vdev.CreateVideoProcessorEnumerator(&desc) else { return false };
+            en.CheckVideoProcessorFormat(format)
+                .is_ok_and(|f| f & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 != 0)
+        }
+    }
+
+    unsafe fn make_vp(&self, in_size: (u32, u32), out_size: (u32, u32), format: DXGI_FORMAT, rotated: bool) -> Result<Vp> {
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
@@ -330,7 +451,7 @@ impl Capture {
                 Height: out_size.1,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_NV12,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_DEFAULT,
                 BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_VIDEO_ENCODER.0) as u32,
@@ -340,13 +461,13 @@ impl Capture {
             let mut t = None;
             if self.device.CreateTexture2D(&td, None, Some(&mut t)).is_err() {
                 td.BindFlags = D3D11_BIND_RENDER_TARGET.0 as u32;
-                self.device.CreateTexture2D(&td, None, Some(&mut t)).context("NV12 texture")?;
+                self.device.CreateTexture2D(&td, None, Some(&mut t)).context("output YUV texture")?;
             }
             let t = t.unwrap();
             let mut view = None;
             self.vdev
                 .CreateVideoProcessorOutputView(&t, &en, &ovd, Some(&mut view))
-                .context("CreateVideoProcessorOutputView (NV12)")?;
+                .context("CreateVideoProcessorOutputView")?;
             outs.push((t, view.unwrap()));
         }
 

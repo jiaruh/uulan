@@ -38,6 +38,8 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var displayID: CGDirectDisplayID = 0
     /// Windows left out of the picture (the privacy screen); kept for restarts. Under `lock`.
     private var excludedIDs: [CGWindowID] = []
+    /// Active pixel format of the stream (420v, 444v, or 32BGRA fallback).
+    private(set) var pixelFormat: OSType = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
 
     /// Capture started again after the stream had stopped (the encoder should send a keyframe).
     var onResumed: (() -> Void)?
@@ -137,7 +139,7 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         return result
     }
 
-    func start(display: SCDisplay, width: Int, height: Int, fps: Int, showCursor: Bool, audio: Bool = false) throws {
+    func start(display: SCDisplay, width: Int, height: Int, fps: Int, showCursor: Bool, audio: Bool = false, chroma444: Bool = false) throws {
         let hz = displayRefreshRate(display.displayID)
         let clampedFps = max(10, fps)
         let useFractional = Self.needsFractionalPacing(targetFps: clampedFps, displayHz: hz)
@@ -147,63 +149,91 @@ final class ScreenCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         lock.unlock()
         let content: SCShareableContent? = excluding ? (try? Self.shareableContent()) : nil
         let (filter, _) = makeFilter(display: display, content: content)
-        let cfg = SCStreamConfiguration()
-        cfg.width = width
-        cfg.height = height
-        // On e.g. 144 Hz displays, minimumFrameInterval=1/90 or 1/100 falls between 1 and 2 vblanks
-        // and collapses SCK to 72 fps. Capture at native refresh (.zero) and pace fractionally instead.
-        cfg.minimumFrameInterval = useFractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(clampedFps))
-        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
-        cfg.colorSpaceName = CGColorSpace.sRGB
-        cfg.showsCursor = showCursor
-        cfg.queueDepth = 6   // keep >= 6 for 144Hz headroom + 1 retained surface for static-screen IDR
-        cfg.capturesAudio = audio
-        if audio {
-            cfg.sampleRate = P.audioRate
-            cfg.channelCount = 2
-            cfg.excludesCurrentProcessAudio = true
+
+        func makeConfig(pixelFormat: OSType) -> SCStreamConfiguration {
+            let cfg = SCStreamConfiguration()
+            cfg.width = width
+            cfg.height = height
+            // On e.g. 144 Hz displays, minimumFrameInterval=1/90 or 1/100 falls between 1 and 2 vblanks
+            // and collapses SCK to 72 fps. Capture at native refresh (.zero) and pace fractionally instead.
+            cfg.minimumFrameInterval = useFractional ? .zero : CMTime(value: 1, timescale: CMTimeScale(clampedFps))
+            cfg.pixelFormat = pixelFormat
+            if pixelFormat != kCVPixelFormatType_32BGRA {
+                cfg.colorMatrix = kCVImageBufferYCbCrMatrix_ITU_R_709_2
+            }
+            cfg.colorSpaceName = CGColorSpace.sRGB
+            cfg.showsCursor = showCursor
+            cfg.queueDepth = 6   // keep >= 6 for 144Hz headroom + 1 retained surface for static-screen IDR
+            cfg.capturesAudio = audio
+            if audio {
+                cfg.sampleRate = P.audioRate
+                cfg.channelCount = 2
+                cfg.excludesCurrentProcessAudio = true
+            }
+            return cfg
         }
 
-        // Reset frame state BEFORE startCapture so early SCK callbacks cannot race startup cleanup.
-        lock.lock()
-        sessionEpoch &+= 1
-        displayID = display.displayID
-        displayHz = hz
-        activeFps = clampedFps
-        pacingIntervalUs = useFractional ? (1_000_000 / UInt64(clampedFps)) : 0
-        nextDueUs = 0
-        lastPixelBuffer = nil
-        lastFrameArrivalUs = 0
-        lastSubmittedPts = .invalid
-        reemitScheduled = false
-        lock.unlock()
+        func attemptStart(_ fmt: OSType) throws -> (SCStream, SCStreamConfiguration) {
+            let cfg = makeConfig(pixelFormat: fmt)
+            // Reset frame state BEFORE startCapture so early SCK callbacks cannot race startup cleanup.
+            lock.lock()
+            sessionEpoch &+= 1
+            displayID = display.displayID
+            displayHz = hz
+            activeFps = clampedFps
+            pixelFormat = fmt
+            pacingIntervalUs = useFractional ? (1_000_000 / UInt64(clampedFps)) : 0
+            nextDueUs = 0
+            lastPixelBuffer = nil
+            lastFrameArrivalUs = 0
+            lastSubmittedPts = .invalid
+            reemitScheduled = false
+            lock.unlock()
 
-        let s = SCStream(filter: filter, configuration: cfg, delegate: self)
-        try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
-        if audio {
-            try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            let s = SCStream(filter: filter, configuration: cfg, delegate: self)
+            try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+            if audio {
+                try s.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioQueue)
+            }
+            let sem = DispatchSemaphore(value: 0)
+            var startError: Error?
+            s.startCapture { err in
+                startError = err
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + 10) == .timedOut {
+                throw HostError.capture("startCapture timed out")
+            }
+            if let e = startError {
+                throw HostError.capture("startCapture failed: \(e.localizedDescription) " +
+                    "(grant uulan Screen Recording permission)")
+            }
+            return (s, cfg)
         }
-        let sem = DispatchSemaphore(value: 0)
-        var startError: Error?
-        s.startCapture { err in
-            startError = err
-            sem.signal()
+
+        let s: SCStream
+        let cfg: SCStreamConfiguration
+        if chroma444 {
+            do {
+                (s, cfg) = try attemptStart(kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange)
+            } catch {
+                log("capture: 444v failed (\(error)), falling back to 32BGRA")
+                (s, cfg) = try attemptStart(kCVPixelFormatType_32BGRA)
+            }
+        } else {
+            (s, cfg) = try attemptStart(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
         }
-        if sem.wait(timeout: .now() + 10) == .timedOut {
-            throw HostError.capture("startCapture timed out")
-        }
-        if let e = startError {
-            throw HostError.capture("startCapture failed: \(e.localizedDescription) " +
-                "(grant uulan Screen Recording permission)")
-        }
+
         lock.lock()
         stream = s
         lock.unlock()
         configQueue.sync {
             self.streamConfig = cfg
         }
-        log("capture: display \(display.displayID) (\(hz)Hz) -> \(width)x\(height) @\(clampedFps)fps 420v " +
+        let fmtLabel = cfg.pixelFormat == kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange
+            ? "444v"
+            : (cfg.pixelFormat == kCVPixelFormatType_32BGRA ? "BGRA" : "420v")
+        log("capture: display \(display.displayID) (\(hz)Hz) -> \(width)x\(height) @\(clampedFps)fps \(fmtLabel) " +
             "pacing=\(useFractional ? "fractional" : "sck"), cursor in video=\(showCursor), audio=\(audio)")
     }
 

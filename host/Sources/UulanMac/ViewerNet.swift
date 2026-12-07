@@ -27,6 +27,7 @@ struct ViewerParams {
     var hevc = false
     var audio = true
     var clipboard = true
+    var chroma444 = false
     /// 0 = the host's main display.
     var displayId: UInt32 = 0
     /// Ask the host to draw its pointer into the video (no local cursor).
@@ -44,8 +45,15 @@ struct ViewerInfo {
     var fps = 0
     var kbps = 0
     var hevc = false
+    var chroma444 = false
     var audio = false
     var clipboard = false
+    /// Files copied on either side paste on the other (P.flagFileClip).
+    var fileClip = false
+    /// Bidirectional virtual file clipboard (P.flagFileClipBidir).
+    var fileClipBidir = false
+    /// The host's files can be browsed and downloaded (从对方下载…).
+    var fileBrowse = false
     /// The host takes loss / RTT reports (U_TELEMETRY) and adapts the bitrate to them.
     var telemetry = false
     var displayId: UInt32 = 0
@@ -132,8 +140,8 @@ final class ViewerSession {
         var req: [String: Any] = [
             "host": p.host, "port": Int(p.port), "password": p.password,
             "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
-            "audio": p.audio, "clipboard": p.clipboard, "display_id": Int(p.displayId),
-            "cursor_in_video": p.cursorInVideo,
+            "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
+            "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]
         if let v = p.viewport, v.width > 0, v.height > 0 {
             req["viewport_w"] = v.width
@@ -161,8 +169,12 @@ final class ViewerSession {
         info.fps = int("fps")
         info.kbps = int("kbps")
         info.hevc = bool("hevc")
+        info.chroma444 = bool("chroma_444")
         info.audio = bool("audio")
         info.clipboard = bool("clipboard")
+        info.fileClip = bool("file_clip")
+        info.fileClipBidir = bool("file_clip_bidir")
+        info.fileBrowse = bool("file_browse")
         info.telemetry = bool("telemetry")
         info.displayId = UInt32(truncatingIfNeeded: int("display_id"))
         info.displays = (o["displays"] as? [[String: Any]] ?? []).map { d in
