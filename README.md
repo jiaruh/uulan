@@ -316,7 +316,7 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 
 ### macOS
 
-需要 Xcode（Swift 5.9 以上、macOS 14 SDK，以及 Metal 编译器：新版 Xcode 要单独装，
+需要 Xcode（CI 用 Xcode 27.2，更旧的版本不保证能编译；以及 Metal 编译器：新版 Xcode 要单独装，
 `xcodebuild -downloadComponent MetalToolchain`）。
 
 ```bash
