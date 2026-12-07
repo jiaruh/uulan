@@ -261,6 +261,19 @@ final class InputInjector {
         ev.post(tap: .cghidEventTap)
     }
 
+    /// ⌘V where the focus is: files the viewer pasted are on the pasteboard by now. The viewer
+    /// kept its V to itself; Command may still be held or not, the key carries it either way.
+    func paste() {
+        RemoteActivity.poke()
+        lock.lock(); defer { lock.unlock() }
+        let v: CGKeyCode = 0x09
+        for down in [true, false] {
+            guard let ev = CGEvent(keyboardEventSource: source, virtualKey: v, keyDown: down) else { continue }
+            ev.flags = ev.flags.intersection(.maskNonCoalesced).union(.maskCommand)
+            ev.post(tap: .cghidEventTap)
+        }
+    }
+
     /// Release everything (client lost focus / disconnected) so nothing gets stuck.
     /// Keeps `lock` held while posting synthetic mouse-ups so concurrent UDP mouseMove
     /// cannot interleave `.mouseMoved` before `.leftMouseUp`.

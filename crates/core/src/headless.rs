@@ -55,6 +55,9 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                     let preview: String = text.chars().take(40).collect();
                     eprintln!("clipboard from host: {} chars: {preview:?}", text.chars().count());
                 }
+                Event::ClipboardFiles(c) => {
+                    eprintln!("files copied on host: clip {} {} ({:?} files, {:?} bytes)", c.id, c.label(), c.files, c.total);
+                }
                 Event::StreamTargets { reason, fps, kbps, revision } => {
                     if ctl.is_none() {
                         eprintln!("stream targets rev={revision} reason={reason} fps={fps} kbps={kbps}");
@@ -81,13 +84,15 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 client.input.privacy(false);
             }
         }
-        // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in;
+        // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in
+        // (UULAN_TEST_PASTE=path[;path...]: pastes them on the host instead);
         // UULAN_TEST_PULL=1 asks for the host's copied files. Received files go to
         // UULAN_TEST_DEST (default: Downloads).
         if files.is_none() && started.elapsed() >= Duration::from_secs(1) {
             let send = std::env::var("UULAN_TEST_SEND").ok().filter(|v| !v.is_empty());
+            let paste = std::env::var("UULAN_TEST_PASTE").ok().filter(|v| !v.is_empty());
             let pull = std::env::var("UULAN_TEST_PULL").is_ok_and(|v| v == "1");
-            if send.is_some() || pull {
+            if send.is_some() || paste.is_some() || pull {
                 let dest = std::env::var_os("UULAN_TEST_DEST").map(std::path::PathBuf::from);
                 let dest = dest.unwrap_or_else(crate::files::default_downloads);
                 let ev: crate::files::EventFn = std::sync::Arc::new(|e| match e.message() {
@@ -101,6 +106,10 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                     Ok(link) => {
                         if let Some(v) = send {
                             link.send(v.split(';').map(std::path::PathBuf::from).collect());
+                        }
+                        if let Some(v) = paste {
+                            let r = link.paste(v.split(';').map(std::path::PathBuf::from).collect(), 1);
+                            eprintln!("files: paste {r:?}");
                         }
                         if pull {
                             client.input.file_pull();

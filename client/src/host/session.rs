@@ -3,13 +3,13 @@
 
 use super::adapt::{self, RateControl};
 use super::capture::Capture;
-use super::clipboard::{self, Clipboard};
+use super::clipboard::{self, Clipboard, Copied};
 use super::displays::{self, Display};
 use super::encoder::{EncStats, Encoded, Encoder, Output};
 use super::input::Injector;
 use super::udp::{Handlers, Udp};
 use super::{log, Server};
-use crate::files::{Dir, EventFn, FileEvent, FileLink};
+use crate::files::{Dir, EventFn, FileEvent, FileLink, Purpose, Shelf};
 use crate::net::{now_us, read_msg, write_msg};
 use crate::proto::*;
 use anyhow::{anyhow, Result};
@@ -103,6 +103,10 @@ pub struct Session {
     /// The viewer's address: a file connection must come from it too.
     ip: Ipv4Addr,
     files: Mutex<Option<FileLink>>,
+    files_cv: Condvar,
+    /// Files copied here, for the viewer to paste.
+    shelf: Arc<Shelf>,
+    file_clip_bidir: bool,
     udp: Arc<Udp>,
     input: Mutex<Option<Arc<Injector>>>,
     clipboard: Mutex<Option<Arc<Clipboard>>>,
@@ -112,11 +116,35 @@ pub struct Session {
 }
 
 impl Session {
+    fn wait_file_link(&self, timeout: Duration) -> Option<FileLink> {
+        let deadline = Instant::now() + timeout;
+        let mut g = self.files.lock().unwrap();
+        loop {
+            if self.stopped.load(Relaxed) {
+                return None;
+            }
+            if let Some(l) = g.as_ref().filter(|l| !l.is_closed()) {
+                return Some(l.clone());
+            }
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let (ng, res) = self.files_cv.wait_timeout(g, rem).unwrap();
+            g = ng;
+            if res.timed_out() {
+                return g.as_ref().filter(|l| !l.is_closed()).cloned();
+            }
+        }
+    }
+
     pub fn stop(&self, reason: &str, bye: u8) {
         if self.stopped.swap(true, Relaxed) {
             return;
         }
         self.ctl.stop.store(true, Relaxed);
+        self.files_cv.notify_all();
+        self.shelf.clear();
         self.udp.end_session(self.token);
         if let Some(i) = self.input.lock().unwrap().take() {
             i.release_all();
@@ -228,7 +256,16 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let fps = (req_fps as u32).clamp(10, server.opts.max_fps);
     let kbps = req_kbps.clamp(2_000, server.opts.max_kbps);
     // The cursor is always drawn by the viewer (Desktop Duplication frames have none).
-    let granted = flags & (F_AUDIO | F_CLIPBOARD | F_TELEMETRY);
+    let mut granted = flags & (F_AUDIO | F_CLIPBOARD | F_TELEMETRY);
+    if granted & F_CLIPBOARD != 0 {
+        granted |= flags & F_FILE_CLIP;
+        if granted & F_FILE_CLIP != 0 {
+            granted |= flags & F_FILE_CLIP_BIDIR;
+        }
+    }
+    granted |= flags & F_FILE_BROWSE;
+    let want_444 = (flags & F_CHROMA_444 != 0) && codec == 1;
+    let file_clip_bidir = granted & F_FILE_CLIP_BIDIR != 0;
     let telemetry = granted & F_TELEMETRY != 0;
     let all = displays::all();
     let Some(display) = displays::choose(&all, display_id) else {
@@ -266,6 +303,9 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         token,
         ip,
         files: Mutex::new(None),
+        files_cv: Condvar::new(),
+        shelf: Arc::new(Shelf::default()),
+        file_clip_bidir,
         udp: server.udp.clone(),
         input: Mutex::new(None),
         clipboard: Mutex::new(None),
@@ -340,7 +380,9 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         init.encoder,
         init.adapter,
         granted & F_AUDIO != 0,
-        granted & F_CLIPBOARD != 0
+        granted & F_CLIPBOARD != 0,
+        granted & F_FILE_CLIP != 0,
+        file_clip_bidir
     ));
     server.status(Some(format!("{ip} · {}×{} · {}", init.size.0, init.size.1, display.name)));
 
@@ -359,11 +401,21 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         });
     }
     if granted & F_CLIPBOARD != 0 {
-        let c = ctl.clone();
-        let cb = clipboard::start(move |text| {
-            let mut w = Writer::with_capacity(text.len() + 1);
-            w.u8(0).bytes(text.as_bytes());
-            c.send(T_CLIPBOARD, &w.0);
+        let (c, shelf) = (ctl.clone(), session.shelf.clone());
+        let cb = clipboard::start(granted & F_FILE_CLIP != 0, move |copied| match copied {
+            Copied::Text(text) => {
+                let mut w = Writer::with_capacity(text.len() + 1);
+                w.u8(CLIP_TEXT).bytes(text.as_bytes());
+                c.send(T_CLIPBOARD, &w.0);
+            }
+            Copied::Files(paths) => {
+                let clip = shelf.offer(paths);
+                log(format!("copied here: {} ({:?} files, {:?} bytes), clip {}", clip.label(), clip.files, clip.total, clip.id));
+                c.send(T_CLIPBOARD, &clip.encode());
+            }
+            Copied::ClearFiles => {
+                c.send(T_CLIPBOARD, &crate::files::ClipFiles::empty().encode());
+            }
         });
         *session.clipboard.lock().unwrap() = Some(cb);
     }
@@ -420,6 +472,7 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
             if let Some(old) = s.files.lock().unwrap().replace(link) {
                 old.close();
             }
+            s.files_cv.notify_all();
             if s.stopped.load(Relaxed) {
                 if let Some(l) = s.files.lock().unwrap().take() {
                     l.close();
@@ -430,7 +483,7 @@ fn files_connect(server: &Server, stream: TcpStream, ip: Ipv4Addr, body: &[u8]) 
     }
 }
 
-fn dispatch(s: &Session, inj: &Injector, ty: u8, body: &[u8]) {
+fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
     let mut r = Reader::new(body);
     match ty {
         T_KEY => {
@@ -501,13 +554,27 @@ fn dispatch(s: &Session, inj: &Injector, ty: u8, body: &[u8]) {
             };
             s.ctl.send(T_PRIVACY, &[state]);
         }
-        T_CLIPBOARD => {
-            if r.u8() == Some(0) {
+        T_CLIPBOARD => match r.u8() {
+            Some(CLIP_TEXT) => {
                 if let (Ok(text), Some(cb)) = (String::from_utf8(r.rest().to_vec()), s.clipboard.lock().unwrap().clone()) {
                     cb.apply(text);
                 }
             }
-        }
+            Some(CLIP_FILES) if s.file_clip_bidir => {
+                if let (Some(clip), Some(cb)) = (crate::files::ClipFiles::decode(r.rest()), s.clipboard.lock().unwrap().clone()) {
+                    if clip.tops.is_empty() {
+                        cb.withdraw_files();
+                    } else {
+                        let weak = Arc::downgrade(s);
+                        let link = crate::win::clipfiles::ClipLink::Dynamic(Arc::new(move |timeout| {
+                            weak.upgrade().and_then(|s| s.wait_file_link(timeout))
+                        }));
+                        cb.offer_files(clip, link);
+                    }
+                }
+            }
+            _ => {}
+        },
         _ => {}
     }
 }
@@ -526,6 +593,7 @@ fn raise_priority() {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn video_main(
     ctl: Arc<Ctl>,
     udp: Arc<Udp>,

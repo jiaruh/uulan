@@ -137,6 +137,15 @@ public func ls_host_start(_ port: UInt16, _ password: UnsafePointer<CChar>, _ cb
     return nil
 }
 
+/// Files the viewer pasted arrived (`paths_json`: JSON array of the staged items): they go on the
+/// pasteboard and ⌘V is pressed in the current session. Any thread.
+@_cdecl("ls_host_paste_files")
+public func ls_host_paste_files(_ paths_json: UnsafePointer<CChar>) {
+    let text = String(cString: paths_json)
+    guard let paths = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String], !paths.isEmpty else { return }
+    macHost?.server.pasteFiles(paths)
+}
+
 /// Off: stops answering and ends the current session (sockets stay bound).
 @_cdecl("ls_host_stop")
 public func ls_host_stop() {

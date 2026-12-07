@@ -162,6 +162,48 @@ pub(crate) fn user_downloads() -> std::path::PathBuf {
     }
 }
 
+/// Where files the viewer pastes are staged: the signed-in user's temp folder (Explorer, running
+/// as that user, copies them from there).
+pub(crate) fn user_stage() -> std::path::PathBuf {
+    let temp = if !system_mode() {
+        crate::win::shell::user_temp(None)
+    } else {
+        match service::user_token() {
+            Some(t) => crate::win::shell::user_temp(Some(t.0)),
+            None => std::env::var_os("PUBLIC").map(std::path::PathBuf::from).unwrap_or_else(|| "C:\\Users\\Public".into()),
+        }
+    };
+    crate::files::stage_root(&temp)
+}
+
+/// What the viewer may browse on this PC: the signed-in user's folders and the drives, read as
+/// that user (the system host impersonates them; at the sign-in screen, nothing).
+pub(crate) fn browse() -> std::sync::Arc<crate::files::Browse> {
+    struct Impersonating;
+    impl Drop for Impersonating {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = windows::Win32::Security::RevertToSelf();
+            }
+        }
+    }
+    std::sync::Arc::new(crate::files::Browse {
+        places: Box::new(|| match system_mode() {
+            false => crate::win::shell::browse_places(None),
+            true => service::user_token().map(|t| crate::win::shell::browse_places(Some(t.0))).unwrap_or_default(),
+        }),
+        access: Box::new(|| {
+            if !system_mode() {
+                return Ok(Box::new(()));
+            }
+            let t = service::user_token().ok_or("对方电脑还没有用户登录，不能浏览文件")?;
+            unsafe { windows::Win32::Security::ImpersonateLoggedOnUser(t.0) }
+                .map_err(|e| format!("无法以登录用户的身份读取文件：{e}"))?;
+            Ok(Box::new(Impersonating))
+        }),
+    })
+}
+
 /// Shows a received file in Explorer, on this PC's screen (the viewer sees it there).
 pub(crate) fn reveal(p: &std::path::Path) {
     if !system_mode() {
@@ -178,6 +220,98 @@ pub(crate) fn clipboard_files() -> Vec<std::path::PathBuf> {
     crate::win::shell::clipboard_files()
 }
 
+/// Grants SYSTEM / Administrators / interactive desktop users local COM access so Explorer in
+/// the user's session can read virtual clipboard `IDataObject` / `IStream` served by `--system-host`.
+fn ensure_com_security() {
+    use std::sync::Once;
+    use windows::Win32::Security::{
+        AddAccessAllowedAce, CreateWellKnownSid, InitializeAcl, InitializeSecurityDescriptor,
+        SetSecurityDescriptorDacl, SetSecurityDescriptorGroup, SetSecurityDescriptorOwner,
+        WinBuiltinAdministratorsSid, WinInteractiveSid, WinLocalSystemSid, ACE_REVISION, ACL,
+        PSECURITY_DESCRIPTOR, PSID, SECURITY_DESCRIPTOR,
+    };
+    use windows::Win32::System::Com::{
+        CoIncrementMTAUsage, CoInitializeEx, CoInitializeSecurity, CoUninitialize, COINIT_MULTITHREADED, EOAC_NONE,
+        RPC_C_AUTHN_LEVEL_CONNECT, RPC_C_IMP_LEVEL_IMPERSONATE,
+    };
+    const ACL_REV: ACE_REVISION = ACE_REVISION(2);
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+    const COM_RIGHTS_EXECUTE_LOCAL: u32 = 0x1 | 0x2;
+    static ONCE: Once = Once::new();
+    // Only the system host needs it (Explorer runs as another account). On a thread of its own:
+    // CoInitializeSecurity needs COM started on the calling thread (it failed with
+    // CO_E_NOTINITIALIZED from the main thread), and the main thread may want another apartment.
+    if !system_mode() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let _ = std::thread::Builder::new().name("com-security".into()).spawn(set_com_security).map(|t| t.join());
+    });
+    unsafe fn set_com_security_inner() {
+        let well_known = |kind| -> Option<Vec<u8>> {
+            let mut len = 68u32;
+            let mut buf = vec![0u8; len as usize];
+            if CreateWellKnownSid(kind, None, PSID(buf.as_mut_ptr() as *mut _), &mut len).is_ok() {
+                buf.truncate(len as usize);
+                Some(buf)
+            } else {
+                None
+            }
+        };
+        let (Some(sys_sid), Some(adm_sid), Some(int_sid)) = (
+            well_known(WinLocalSystemSid),
+            well_known(WinBuiltinAdministratorsSid),
+            well_known(WinInteractiveSid),
+        ) else {
+            return;
+        };
+        let mut acl_buf = [0u8; 256];
+        let acl = acl_buf.as_mut_ptr() as *mut ACL;
+        if InitializeAcl(acl, acl_buf.len() as u32, ACL_REV).is_err() {
+            return;
+        }
+        for sid in [&sys_sid, &adm_sid, &int_sid] {
+            if AddAccessAllowedAce(acl, ACL_REV, COM_RIGHTS_EXECUTE_LOCAL, PSID(sid.as_ptr() as *mut _)).is_err() {
+                return;
+            }
+        }
+        let mut sd = SECURITY_DESCRIPTOR::default();
+        let psd = PSECURITY_DESCRIPTOR(&mut sd as *mut _ as *mut _);
+        if InitializeSecurityDescriptor(psd, SECURITY_DESCRIPTOR_REVISION).is_err()
+            || SetSecurityDescriptorOwner(psd, PSID(sys_sid.as_ptr() as *mut _), false).is_err()
+            || SetSecurityDescriptorGroup(psd, PSID(sys_sid.as_ptr() as *mut _), false).is_err()
+            || SetSecurityDescriptorDacl(psd, true, Some(acl), false).is_err()
+        {
+            return;
+        }
+        let hr = CoInitializeSecurity(
+            psd,
+            -1,
+            None,
+            None,
+            RPC_C_AUTHN_LEVEL_CONNECT,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            None,
+            EOAC_NONE,
+            None,
+        );
+        match hr {
+            Ok(()) => log("com security: Explorer in the user's session may read offered files"),
+            Err(e) => log(format!("com security: {e}")),
+        }
+    }
+    fn set_com_security() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // Keeps the multithreaded apartment, and with it these settings, for the process's
+            // life after this thread is gone.
+            let _ = CoIncrementMTAUsage();
+            set_com_security_inner();
+            CoUninitialize();
+        }
+    }
+}
+
 fn process_setup() {
     unsafe {
         use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
@@ -185,6 +319,7 @@ fn process_setup() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         windows::Win32::Media::timeBeginPeriod(1);
     }
+    ensure_com_security();
 }
 
 /// Starts the host (UDP, discovery, TCP accept loop) and returns once it is listening.
@@ -193,6 +328,8 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     if LOG.lock().unwrap().is_none() {
         open_log();
     }
+    // Staged by a session that did not end cleanly.
+    crate::files::clean_stage(&user_stage());
     let udp = udp::Udp::bind(opts.port + 1)?;
     udp.start();
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))

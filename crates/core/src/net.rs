@@ -51,8 +51,15 @@ pub struct SessionInfo {
     pub fps: u32,
     pub bitrate_kbps: u32,
     pub hevc: bool,
+    pub chroma_444: bool,
     pub audio: bool,
     pub clipboard: bool,
+    /// Files can be copied and pasted between the two computers (F_FILE_CLIP).
+    pub file_clip: bool,
+    /// Bidirectional virtual file clipboard is supported by both ends (F_FILE_CLIP_BIDIR).
+    pub file_clip_bidir: bool,
+    /// The host's files can be browsed and downloaded (F_FILE_BROWSE).
+    pub file_browse: bool,
     pub telemetry: bool,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
@@ -88,6 +95,8 @@ pub enum Event {
     CursorShape { id: u32, hot_x: u16, hot_y: u16, w: u16, h: u16, bgra: Vec<u8> },
     CursorSet(u32),
     Clipboard(String),
+    /// Files were copied on the host (F_FILE_CLIP).
+    ClipboardFiles(crate::files::ClipFiles),
     StreamTargets {
         #[allow(dead_code)]
         reason: u8,
@@ -580,12 +589,21 @@ impl InputSender {
         }
     }
 
-    /// Plain text for the Mac clipboard.
+    /// Plain text for the remote clipboard.
     pub fn clipboard(&self, text: &str) {
         let mut w = Writer::with_capacity(text.len() + 1);
-        w.u8(0).bytes(text.as_bytes());
+        w.u8(CLIP_TEXT).bytes(text.as_bytes());
         if w.0.len() < (1 << 20) - 16 {
             self.tcp_send(T_CLIPBOARD, &w.0);
+        }
+    }
+
+    /// Announce copied files on the viewer's clipboard to the host (T_CLIPBOARD format 1).
+    /// Only effective when `SessionInfo::file_clip_bidir` is true.
+    pub fn clipboard_files(&self, clip: &crate::files::ClipFiles) {
+        let payload = clip.encode();
+        if payload.len() < (1 << 20) - 16 {
+            self.tcp_send(T_CLIPBOARD, &payload);
         }
     }
 
@@ -655,6 +673,13 @@ impl InputSender {
         let mut w = Writer::with_capacity(3);
         w.u16(sc).u8(down as u8 | (repeat as u8) << 1);
         self.tcp_send(T_KEY, &w.0);
+    }
+
+    /// Whether pressing `scancode` now (before the Ctrl/Win swap, as passed to `key`) would be the
+    /// paste shortcut on a host running `host_os` (OS_WINDOWS / OS_MAC).
+    pub fn is_paste(&self, scancode: u16, host_os: u8) -> bool {
+        let held: Vec<u16> = self.pressed.lock().unwrap().keys().copied().collect();
+        crate::files::is_paste_combo(&held, self.remap(scancode), host_os)
     }
 
     /// Lift every key we pressed (focus lost) so nothing sticks on the Mac.
@@ -797,8 +822,10 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let pw = p.password.as_bytes();
     let flags = if p.cursor_in_video { F_CURSOR_IN_VIDEO } else { 0 }
         | if p.audio { F_AUDIO } else { 0 }
-        | if p.clipboard { F_CLIPBOARD } else { 0 }
-        | F_TELEMETRY;
+        | if p.clipboard { F_CLIPBOARD | F_FILE_CLIP | F_FILE_CLIP_BIDIR } else { 0 }
+        | F_TELEMETRY
+        | F_FILE_BROWSE
+        | if p.chroma_444 { F_CHROMA_444 } else { 0 };
     let mut w = Writer::default();
     w.u16(VERSION)
         .u16(p.width)
@@ -840,8 +867,12 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             fps: r.u16()? as u32,
             bitrate_kbps: r.u32()?,
             hevc: r.u8()? == 1,
+            chroma_444: false,
             audio: false,
             clipboard: false,
+            file_clip: false,
+            file_clip_bidir: false,
+            file_browse: false,
             telemetry: false,
             display_id: 0,
             displays: Vec::new(),
@@ -852,7 +883,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             let granted = r.u8()?;
             info.audio = granted & F_AUDIO != 0;
             info.clipboard = granted & F_CLIPBOARD != 0;
+            info.file_clip = granted & F_FILE_CLIP != 0 && info.clipboard;
+            info.file_clip_bidir = granted & F_FILE_CLIP_BIDIR != 0 && info.file_clip;
+            info.file_browse = granted & F_FILE_BROWSE != 0;
             info.telemetry = granted & F_TELEMETRY != 0;
+            info.chroma_444 = granted & F_CHROMA_444 != 0;
             info.display_id = r.u32()?;
             info.displays = read_displays(&mut r)?;
             info.host_name = r.str8()?;
@@ -1003,13 +1038,13 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             let revision = r.u32()?;
             Some(Event::StreamTargets { reason, fps, kbps, revision })
         }
-        T_CLIPBOARD => {
-            if r.u8()? != 0 {
-                return None;
-            }
-            Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned()))
-        }
+        T_CLIPBOARD => match r.u8()? {
+            CLIP_TEXT => Some(Event::Clipboard(String::from_utf8_lossy(r.rest()).into_owned())),
+            CLIP_FILES => crate::files::ClipFiles::decode(r.rest()).map(Event::ClipboardFiles),
+            _ => None,
+        },
         T_PRIVACY => Some(Event::Privacy(r.u8()?)),
+        T_SECURE_DESKTOP => Some(Event::SecureDesktop(r.u8()? != 0)),
         _ => None,
     }
 }

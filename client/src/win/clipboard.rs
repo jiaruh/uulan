@@ -1,4 +1,5 @@
-//! Plain-text Windows clipboard access (CF_UNICODETEXT).
+//! Windows clipboard access: plain text (CF_UNICODETEXT) and, for copy-paste of files, a file
+//! list (CF_HDROP).
 
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::*;
@@ -66,6 +67,75 @@ pub fn set_text(hwnd: HWND, text: &str) -> Option<u32> {
         let _ = CloseClipboard();
         ok.then(|| GetClipboardSequenceNumber())
     }
+}
+
+/// Puts `paths` on the clipboard as copied files (CF_HDROP, "Preferred DropEffect" = copy), as
+/// Explorer's Ctrl+C does. Returns the sequence number after our write.
+pub fn set_files(hwnd: HWND, paths: &[std::path::PathBuf]) -> Option<u32> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::w;
+    // DROPFILES { pFiles, pt, fNC, fWide } then the paths, each 0-terminated, and one more 0.
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend(p.as_os_str().encode_wide());
+        list.push(0);
+    }
+    list.push(0);
+    const HEAD: usize = 20;
+    let bytes = HEAD + list.len() * 2;
+    unsafe {
+        if !open(hwnd) {
+            return None;
+        }
+        let _ = EmptyClipboard();
+        let mut ok = false;
+        if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let p = GlobalLock(g) as *mut u8;
+            if !p.is_null() {
+                std::ptr::write_bytes(p, 0, HEAD);
+                std::ptr::copy_nonoverlapping((HEAD as u32).to_le_bytes().as_ptr(), p, 4);
+                std::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), p.add(16), 4); // fWide
+                std::ptr::copy_nonoverlapping(list.as_ptr() as *const u8, p.add(HEAD), list.len() * 2);
+                let _ = GlobalUnlock(g);
+                ok = SetClipboardData(15 /* CF_HDROP */, HANDLE(g.0)).is_ok();
+            }
+            if !ok {
+                let _ = GlobalFree(g);
+            }
+        }
+        if ok {
+            let effect = RegisterClipboardFormatW(w!("Preferred DropEffect"));
+            if let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, 4) {
+                let p = GlobalLock(g) as *mut u32;
+                let mut effect_ok = false;
+                if !p.is_null() {
+                    *p = 1; // DROPEFFECT_COPY
+                    let _ = GlobalUnlock(g);
+                    effect_ok = SetClipboardData(effect, HANDLE(g.0)).is_ok();
+                }
+                if !effect_ok {
+                    let _ = GlobalFree(g);
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        ok.then(|| GetClipboardSequenceNumber())
+    }
+}
+
+/// Empties the clipboard (what we put there is no longer valid).
+pub fn clear(hwnd: HWND) {
+    unsafe {
+        if open(hwnd) {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// Files copied (CF_HDROP) are on the clipboard; cheap (does not open it).
+pub fn has_files() -> bool {
+    unsafe { IsClipboardFormatAvailable(15).is_ok() }
 }
 
 pub fn sequence() -> u32 {

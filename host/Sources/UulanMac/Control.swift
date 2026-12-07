@@ -1,4 +1,5 @@
 import AppKit
+import CUulan
 import Darwin
 import Foundation
 import ScreenCaptureKit
@@ -42,8 +43,27 @@ final class ControlServer {
     var onFileConnection: ((_ fd: Int32, _ token: UInt32) -> Void)?
     /// The viewer asked for the files copied on this Mac (`paths` may be empty).
     var onFilePull: ((_ token: UInt32, _ paths: [String]) -> Void)?
+    /// The viewer announced copied files (CLIP_FILES); optional hook for tests (when set,
+    /// the host does not touch NSPasteboard.general).
+    var onClipboardFiles: ((_ token: UInt32, _ clip: [String: Any]) -> Void)?
     /// The session with `token` ended (its file connection goes with it).
     var onSessionEnd: ((_ token: UInt32) -> Void)?
+
+    /// Files the viewer pasted arrived (Rust): onto the pasteboard, then ⌘V in the current session.
+    func pasteFiles(_ paths: [String]) {
+        lock.lock()
+        let s = current
+        lock.unlock()
+        s?.pasteFiles(paths)
+    }
+
+    /// Announces files on the current session's clipboard (used by SelfTest without touching NSPasteboard.general).
+    func announceClipboardFiles(_ paths: [String]) {
+        lock.lock()
+        let s = current
+        lock.unlock()
+        s?.announceFiles(paths)
+    }
 
     init(opts: HostOptions, udp: UdpServer, password: String) {
         self.opts = opts
@@ -179,6 +199,12 @@ final class ControlServer {
         onFilePull?(s.token, paths)
     }
 
+    fileprivate func clipboardFiles(_ s: Session, _ clip: [String: Any]) -> Bool {
+        guard let cb = onClipboardFiles else { return false }
+        cb(s.token, clip)
+        return true
+    }
+
     fileprivate func publish(_ s: Session, _ status: SessionStatus?) {
         lock.lock()
         let isCurrent = current === s
@@ -217,6 +243,14 @@ final class Session {
     private var input: InputInjector?
     private var cursor: CursorMonitor?
     private var clipboard: ClipboardSync?
+    private var fileClipBidir = false
+    /// Main thread only: viewer's copied files offered lazily on this Mac's pasteboard.
+    private var remoteFiles: RemoteClipFilesOffer?
+    private var remoteFilesChange = -1
+    private var remoteClipCache: [UInt32: [String]] = [:]
+    /// Protected by `stateLock`: monotonic generation for remote clipboard offers & local file flag.
+    private var remoteClipGen: UInt64 = 0
+    private var announcedLocalFiles = false
     private var awdl: AwdlGuard.Hold?
     private var awake: DisplayAwake?
 
@@ -230,6 +264,7 @@ final class Session {
 
     // Adaptive controller & 500 ms metrics queue (accessed exclusively on `metricsQueue` after start).
     private let metricsQueue = DispatchQueue(label: "uulan.session.metrics", qos: .utility)
+    private let clipQueue = DispatchQueue(label: "uulan.session.clipboard", qos: .userInitiated)
     private var metricsTimer: DispatchSourceTimer?
     private var adaptive: AdaptiveController?
     /// Client window is minimized (metricsQueue only): capture and encode at `P.hiddenFps`.
@@ -314,7 +349,18 @@ final class Session {
         let hevc = codec == 1
         let negotiatedFps = max(10, min(opts.maxFps, Int(reqFps)))
         let negotiatedKbps = max(2_000, min(opts.maxBitrateKbps, Int(reqKbps)))
-        let granted = flags & (P.flagCursorInVideo | P.flagAudio | P.flagClipboard | P.flagTelemetry)
+        var granted = flags & (P.flagCursorInVideo | P.flagAudio | P.flagClipboard | P.flagTelemetry)
+        // Copied files go over the file connection, which only the Rust app answers.
+        if granted & P.flagClipboard != 0 && server.onFileConnection != nil {
+            granted |= flags & P.flagFileClip
+            if granted & P.flagFileClip != 0 {
+                granted |= flags & P.flagFileClipBidir
+            }
+        }
+        if server.onFileConnection != nil {
+            granted |= flags & P.flagFileBrowse
+        }
+        fileClipBidir = (granted & P.flagFileClipBidir) != 0
         let telemEnabled = (granted & P.flagTelemetry) != 0
 
         // A display asleep on idle can't be captured: wake it, as a key press at the Mac would.
@@ -504,11 +550,40 @@ final class Session {
             stateLock.lock(); cursor = cm; stateLock.unlock()
         }
         if flags & P.flagClipboard != 0 {
-            let cb = ClipboardSync { [weak self] text in
-                var w = Writer(capacity: text.utf8.count + 1)
-                w.u8(0); w.raw(text.utf8)
-                self?.send(P.clipboard, w.bytes)
-            }
+            // One queue, so a copy announced later never overtakes an earlier one (counting
+            // copied files can take a moment).
+            let cb = ClipboardSync(
+                send: { [weak self] text in
+                    guard let self else { return }
+                    self.withdrawRemoteFiles(clearPasteboard: false)
+                    let wasFiles = self.takeAnnouncedLocalFiles()
+                    self.clipQueue.async { [weak self] in
+                        if wasFiles { uulan_host_clear_files() }
+                        var w = Writer(capacity: text.utf8.count + 1)
+                        w.u8(P.clipText); w.raw(text.utf8)
+                        self?.send(P.clipboard, w.bytes)
+                    }
+                },
+                sendFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] paths in
+                    guard let self else { return }
+                    self.withdrawRemoteFiles(clearPasteboard: false)
+                    self.setAnnouncedLocalFiles(true)
+                    self.clipQueue.async { [weak self] in self?.announceFiles(paths) }
+                },
+                onWithdrawLocalFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] in
+                    guard let self else { return }
+                    self.withdrawRemoteFiles(clearPasteboard: false)
+                    if self.takeAnnouncedLocalFiles() {
+                        self.clipQueue.async { [weak self] in
+                            uulan_host_clear_files()
+                            self?.announceFiles([])
+                        }
+                    }
+                },
+                onLocalOverwrite: { [weak self] in
+                    self?.withdrawRemoteFiles(clearPasteboard: false)
+                }
+            )
             cb.start()
             stateLock.lock(); clipboard = cb; stateLock.unlock()
         }
@@ -1047,13 +1122,30 @@ final class Session {
         case P.releaseAll:
             inj?.releaseAll()
         case P.clipboard:
-            guard r.u8() == 0, let bytes = r.bytes(r.remaining), let text = String(bytes: bytes, encoding: .utf8) else { return }
-            cb?.apply(text)
+            guard let fmt = r.u8() else { return }
+            if fmt == P.clipText {
+                guard let bytes = r.bytes(r.remaining), let text = String(bytes: bytes, encoding: .utf8) else { return }
+                withdrawRemoteFiles()
+                if takeAnnouncedLocalFiles() {
+                    clipQueue.async { uulan_host_clear_files() }
+                }
+                cb?.apply(text)
+            } else if fmt == P.clipFiles {
+                guard fileClipBidir else { return }
+                let bytes = r.bytes(r.remaining) ?? []
+                guard let clip = ViewerSession.decodeClip(bytes) else { return }
+                handleRemoteClipFiles(clip)
+            }
         case P.privacy:
             setPrivacy(r.u8() == 1)
         case P.filePull:
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
+                // Do not pull back virtual files offered by the viewer itself.
+                if self.remoteFilesChange >= 0 && NSPasteboard.general.changeCount == self.remoteFilesChange {
+                    self.server?.filePull(self, [])
+                    return
+                }
                 let urls = NSPasteboard.general.readObjects(forClasses: [NSURL.self],
                                                             options: [.urlReadingFileURLsOnly: true]) as? [URL]
                 let paths = (urls ?? []).map(\.path)
@@ -1063,6 +1155,132 @@ final class Session {
         default:
             break
         }
+    }
+
+    // MARK: - copied files
+
+    /// Files copied on this Mac (clipQueue): Rust keeps them for the viewer to fetch and gives the
+    /// Clipboard message that announces them.
+    fileprivate func announceFiles(_ paths: [String]) {
+        guard isLive, let data = try? JSONSerialization.data(withJSONObject: paths) else { return }
+        var len = 0
+        guard let p = String(decoding: data, as: UTF8.self).withCString({ uulan_host_offer_files($0, &len) }) else { return }
+        let bytes = Array(UnsafeBufferPointer(start: p, count: len))
+        uulan_free_bytes(p, len)
+        send(P.clipboard, bytes)
+    }
+
+    /// Files the viewer pasted (legacy fallback), staged here: onto the pasteboard (not announced back), then ⌘V.
+    fileprivate func pasteFiles(_ paths: [String]) {
+        stateLock.lock()
+        let cb = clipboard, inj = input
+        stateLock.unlock()
+        DispatchQueue.main.async {
+            self.withdrawRemoteFiles(clearPasteboard: false)
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(paths.map { URL(fileURLWithPath: $0) as NSURL })
+            cb?.markOwn(stagedFiles: true)
+            log("pasting \(paths.count) item(s) from the viewer")
+            inj?.paste()
+        }
+    }
+
+    private static let macPasteLimit: UInt64 = 1 << 30
+
+    private static func formatBytes(_ b: UInt64) -> String {
+        let d = Double(b)
+        if d < 1024 { return "\(b) B" }
+        if d < 1024 * 1024 { return String(format: "%.1f KB", d / 1024) }
+        if d < 1024 * 1024 * 1024 { return String(format: "%.1f MB", d / 1024 / 1024) }
+        return String(format: "%.2f GB", d / 1024 / 1024 / 1024)
+    }
+
+    private func bumpRemoteClipGen() -> UInt64 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        remoteClipGen &+= 1
+        return remoteClipGen
+    }
+
+    private func currentRemoteClipGen() -> UInt64 {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return remoteClipGen
+    }
+
+    private func setAnnouncedLocalFiles(_ v: Bool) {
+        stateLock.lock(); announcedLocalFiles = v; stateLock.unlock()
+    }
+
+    private func takeAnnouncedLocalFiles() -> Bool {
+        stateLock.lock(); defer { stateLock.unlock() }
+        let was = announcedLocalFiles
+        announcedLocalFiles = false
+        return was
+    }
+
+    private func handleRemoteClipFiles(_ clip: [String: Any]) {
+        if server?.clipboardFiles(self, clip) == true { return }
+        let tops = clip["tops"] as? [[Any]] ?? []
+        if tops.isEmpty {
+            withdrawRemoteFiles()
+            return
+        }
+        guard let clipId = (clip["id"] as? NSNumber)?.uint32Value, clipId != 0 else { return }
+        let label = clip["label"] as? String ?? "\(tops.count) 项"
+        if let total = (clip["total"] as? NSNumber)?.uint64Value, total > Self.macPasteLimit {
+            withdrawRemoteFiles()
+            let msg = "复制的\(label)（\(Self.formatBytes(total))）超过 Mac 访达直接粘贴上限（1 GB），请拖拽到窗口或使用「文件 › 发送文件…」"
+            log("host: \(msg)")
+            msg.withCString { uulan_host_notice(token, $0) }
+            return
+        }
+        let gen = bumpRemoteClipGen()
+        let sessionToken = token
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isLive, gen == self.currentRemoteClipGen() else { return }
+            self.stateLock.lock()
+            let cb = self.clipboard
+            self.stateLock.unlock()
+            guard let cb else { return }
+            self.remoteFiles?.withdraw()
+            let cached = self.remoteClipCache[clipId]
+            let offer = RemoteClipFilesOffer(
+                clipId: clipId,
+                count: tops.count,
+                preCachedPaths: cached,
+                fetcher: { cid in ViewerSession.fetchHostClip(token: sessionToken, clip: cid) },
+                onFetched: { [weak self] cid, paths in
+                    DispatchQueue.main.async { self?.remoteClipCache[cid] = paths }
+                },
+                onError: { err in
+                    "粘贴失败：\(err)".withCString { uulan_host_notice(sessionToken, $0) }
+                }
+            )
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects(offer.items)
+            self.remoteFiles = offer
+            self.remoteFilesChange = pb.changeCount
+            cb.markOwn(stagedFiles: true)
+            log("host: offered \(label) copied on viewer (clip \(clipId))")
+        }
+    }
+
+    private func withdrawRemoteFiles(clearPasteboard: Bool = true) {
+        _ = bumpRemoteClipGen()
+        let work = { [weak self] in
+            guard let self else { return }
+            self.remoteFiles?.withdraw()
+            self.remoteFiles = nil
+            if clearPasteboard && self.remoteFilesChange >= 0 {
+                let pb = NSPasteboard.general
+                if pb.changeCount == self.remoteFilesChange {
+                    pb.clearContents()
+                }
+            }
+            self.remoteFilesChange = -1
+        }
+        if Thread.isMainThread { work() } else { DispatchQueue.main.async(execute: work) }
     }
 
     // MARK: - privacy screen
@@ -1134,6 +1352,11 @@ final class Session {
         mt?.cancel()
         cm?.stop()
         cb?.stop()
+        withdrawRemoteFiles(clearPasteboard: true)
+        _ = takeAnnouncedLocalFiles()
+        DispatchQueue.main.async { [weak self] in
+            self?.remoteClipCache.removeAll()
+        }
         cap?.stop()
         enc?.invalidate()
         inj?.releaseAll()

@@ -5,9 +5,11 @@
 //! (and its decoder) is replaced in place when a stream setting changes.
 
 mod audio;
+mod browse;
 pub(crate) mod clipboard;
+pub(crate) mod clipfiles;
 mod cursor;
-mod d3d11va;
+pub(crate) mod d3d11va;
 mod decode_test;
 mod decoder;
 mod hevc;
@@ -597,6 +599,12 @@ pub const WM_APP_MENU: u32 = WM_APP + 5;
 pub const WM_APP_PING: u32 = WM_APP + 6;
 pub const WM_APP_FILES: u32 = WM_APP + 7;
 pub const WM_APP_FILE_EVENTS: u32 = WM_APP + 8;
+/// The paste key was pressed with files on the clipboard (copy-paste to the host).
+pub const WM_APP_PASTE: u32 = WM_APP + 9;
+/// Something to tell about files copied on the host and pasted here (clipfiles::take_notices).
+pub const WM_APP_CLIP_NOTICE: u32 = WM_APP + 10;
+/// The 4:4:4 stream can't be decoded or shown here: reconnect in 4:2:0.
+pub const WM_APP_NO_444: u32 = WM_APP + 11;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {

@@ -200,9 +200,91 @@ pub fn size(b: u64) -> String {
     }
 }
 
+fn percent(done: u64, total: u64) -> f64 {
+    if total > 0 {
+        (done as f64 / total as f64 * 100.0).min(100.0)
+    } else {
+        0.0
+    }
+}
+
+/// "剩余 8 秒", "剩余 2 分 5 秒", "剩余约 25 分", "剩余约 1 小时 20 分"
+pub fn remaining(secs: f64) -> String {
+    let s = secs.max(0.0).ceil() as u64;
+    match s {
+        0..=59 => format!("剩余 {} 秒", s.max(1)),
+        60..=599 if s % 60 == 0 => format!("剩余 {} 分", s / 60),
+        60..=599 => format!("剩余 {} 分 {} 秒", s / 60, s % 60),
+        600..=3599 => format!("剩余约 {} 分", (s + 30) / 60),
+        _ => format!("剩余约 {} 小时 {} 分", s / 3600, s % 3600 / 60),
+    }
+}
+
+/// What went wrong with a file, in words for the person (no OS error codes).
+pub fn io_why(e: &io::Error) -> String {
+    #[cfg(windows)]
+    match e.raw_os_error() {
+        // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION
+        Some(32 | 33) => return "文件正被其他程序占用".into(),
+        // ERROR_HANDLE_DISK_FULL, ERROR_DISK_FULL
+        Some(39 | 112) => return "磁盘空间不足".into(),
+        _ => {}
+    }
+    match e.kind() {
+        io::ErrorKind::StorageFull => "磁盘空间不足".into(),
+        io::ErrorKind::QuotaExceeded => "超出磁盘配额".into(),
+        io::ErrorKind::PermissionDenied => "没有权限".into(),
+        io::ErrorKind::NotFound => "文件不存在（可能已被移动或删除）".into(),
+        io::ErrorKind::ReadOnlyFilesystem => "磁盘是只读的".into(),
+        io::ErrorKind::FileTooLarge => "文件太大，这个磁盘的格式存不下（如 FAT32 最大 4 GB）".into(),
+        io::ErrorKind::InvalidFilename => "文件名在这台电脑上无效".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// Free space for a new file under `dir` (the nearest existing ancestor if `dir` is not there
+/// yet); None if it can't be told.
+pub fn free_space(dir: &Path) -> Option<u64> {
+    let mut p = dir;
+    while fs::metadata(p).is_err() {
+        p = p.parent()?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c = std::ffi::CString::new(p.as_os_str().as_bytes()).ok()?;
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Some(st.f_bavail as u64 * st.f_frsize as u64)
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let mut free = 0u64;
+        unsafe { GetDiskFreeSpaceExW(&HSTRING::from(p.as_os_str()), Some(&mut free as *mut u64), None, None) }.ok()?;
+        Some(free)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        None
+    }
+}
+
+/// Why `total` bytes can't go into `dest`, if they can't.
+fn space_problem(dest: &Path, total: u64) -> Option<String> {
+    let free = free_space(dest)?;
+    (total > free).then(|| format!("磁盘空间不足：需要 {}，只剩 {}", size(total), size(free)))
+}
+
 pub type EventFn = Arc<dyn Fn(FileEvent) + Send + Sync>;
-/// Where a batch being received goes; asked at the start of each batch.
-pub type DestFn = Arc<dyn Fn() -> PathBuf + Send + Sync>;
+/// Where a batch being received goes; asked at the start of each batch. `Purpose::Save`: the
+/// Downloads folder; the others: a folder for staged files (a temp folder of the signed-in user),
+/// in which each batch gets a fresh subfolder.
+pub type DestFn = Arc<dyn Fn(Purpose) -> PathBuf + Send + Sync>;
 
 /// The user's Downloads folder ($HOME/Downloads, %USERPROFILE%\Downloads). The Windows app uses
 /// the known-folder API instead (Downloads can be moved).
@@ -211,18 +293,277 @@ pub fn default_downloads() -> PathBuf {
     home.unwrap_or_else(std::env::temp_dir).join("Downloads")
 }
 
+/// Downloads for saved batches, this process's temp folder ("uulan-files") for staged ones.
+pub fn default_dest(p: Purpose) -> PathBuf {
+    match p {
+        Purpose::Save => default_downloads(),
+        _ => stage_root(&std::env::temp_dir()),
+    }
+}
+
+/// Where staged batches go under a temp folder.
+pub fn stage_root(temp: &Path) -> PathBuf {
+    temp.join("uulan-files")
+}
+
+/// Removes what earlier runs staged (they end with their session, but a crash leaves them).
+pub fn clean_stage(root: &Path) {
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Rate over the last RATE_WINDOW (or since the start, if shorter).
+struct Meter {
+    samples: VecDeque<(Instant, u64)>,
+}
+
+impl Meter {
+    fn new(at: Instant) -> Self {
+        Meter { samples: VecDeque::from([(at, 0)]) }
+    }
+
+    fn rate(&mut self, at: Instant, done: u64) -> f64 {
+        self.samples.push_back((at, done));
+        // Keep the newest sample that is at least RATE_WINDOW old as the base.
+        while self.samples.len() > 2 && at.duration_since(self.samples[1].0) >= RATE_WINDOW {
+            self.samples.pop_front();
+        }
+        let (t0, d0) = self.samples[0];
+        let dt = at.duration_since(t0).as_secs_f64();
+        if dt > 0.0 {
+            done.saturating_sub(d0) as f64 / dt
+        } else {
+            0.0
+        }
+    }
+}
+
+/// What the sending thread has to do.
+enum Job {
+    Batch { paths: Vec<PathBuf>, purpose: Purpose },
+    /// What the viewer picked while browsing (FILE_FETCH `req`), read with the `Browse` access.
+    Download { paths: Vec<PathBuf>, req: u32 },
+    /// One file of the copied ones, from `offset` (at most `max_len` bytes when Some), for a FILE_GET stream request.
+    Stream { req: u32, abs: PathBuf, rel: String, offset: u64, max_len: Option<u64> },
+}
+
+/// Jobs waiting to be sent, in order.
+struct Outbox {
+    jobs: VecDeque<(u32, Job)>,
+    next_id: u32,
+    open: bool,
+}
+
+/// The receiver stopped a batch of ours (FILE_CANCEL).
+struct PeerStop {
+    id: u32,
+    by_user: bool,
+    why: Option<String>,
+}
+
+/// A request of ours waiting for the host's answer.
+enum Want {
+    Listing { tx: Sender<Result<Vec<ListEntry>, String>>, got: Vec<ListEntry> },
+    Stream(Arc<Pipe>),
+    Fetch(Sender<Result<Vec<PathBuf>, String>>),
+    /// FILE_PASTE: if the host no longer has that batch, these go again.
+    Repaste { paths: Vec<PathBuf>, key: u64 },
+    /// FILE_DIR: the parts so far.
+    Dir { tx: Sender<Result<DirList, String>>, got: Option<DirList> },
+    /// FILE_FETCH: until its batch starts (or the host says why not).
+    Download { label: String },
+}
+
+/// The last paste batch sent (viewer): what it was pasted from (the clipboard's sequence number)
+/// and whether it arrived, so the same copy is pasted again without sending it again.
+struct PasteMemo {
+    key: u64,
+    id: u32,
+    arrived: bool,
+}
+
+/// What `FileLink::paste` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteStart {
+    /// The files are on their way; the host pastes them when they are in.
+    Sending,
+    /// They went before: the host pastes what it has.
+    Again,
+    /// The same copy is still on its way (it is pasted when it arrives).
+    Busy,
+    /// The link is closed.
+    Closed,
+}
+
 struct Inner {
     w: Mutex<TcpStream>,
-    queue: Mutex<Option<Sender<Vec<PathBuf>>>>,
+    /// The same socket, to shut it down without waiting for a write in progress.
+    sock: TcpStream,
+    out: Mutex<Outbox>,
+    out_cv: Condvar,
     closed: AtomicBool,
-    /// Batch id the receiver asked us to stop sending.
-    cancel_out: AtomicU32,
+    /// Batch being sent (0: none); set under the `out` lock.
+    sending: AtomicU32,
+    /// Batch being sent that the person here cancelled.
+    cancel_send: AtomicU32,
+    peer_stop: Mutex<Option<PeerStop>>,
+    /// Batch being received (0: none) / that the person here cancelled.
+    receiving: AtomicU32,
+    cancel_recv: AtomicU32,
+    /// Host: the copied files the viewer may ask for.
+    shelf: Mutex<Option<Arc<Shelf>>>,
+    /// Viewer: requests waiting for an answer.
+    wants: Mutex<HashMap<u32, Want>>,
+    next_req: AtomicU32,
+    /// Host: paste batches received, for FILE_PASTE.
+    pasted: Mutex<HashMap<u32, Vec<PathBuf>>>,
+    /// Staged folders of this link (removed when it closes).
+    staged: Mutex<Vec<PathBuf>>,
+    /// Viewer: the last paste batch.
+    paste_memo: Mutex<Option<PasteMemo>>,
+    /// Host: what the viewer may browse (None: FILE_DIR / FILE_FETCH are refused).
+    browse: Mutex<Option<Arc<Browse>>>,
+    /// The link's events (a download the host refused is told with a Notice).
+    ev: EventFn,
 }
 
 impl Inner {
     fn send(&self, ty: u8, payload: &[u8]) -> bool {
         let mut s = self.w.lock().unwrap();
         write_msg(&mut s, ty, payload).is_ok()
+    }
+
+    /// Sends from a thread that must not wait for the socket (the receive loop, a UI thread):
+    /// the sending thread may be blocked on a full socket, holding the writer.
+    fn post(self: &Arc<Self>, ty: u8, payload: Vec<u8>) {
+        let me = self.clone();
+        let _ = std::thread::Builder::new().name("files-post".into()).spawn(move || me.send(ty, &payload));
+    }
+
+    fn queued(&self) -> u32 {
+        self.out.lock().unwrap().jobs.iter().filter(|(_, j)| !matches!(j, Job::Stream { .. })).count() as u32
+    }
+
+    /// Queues a job; its batch id (None once the link is closed). Stream requests jump ahead of
+    /// queued batches so interactive virtual-clipboard reads do not wait behind queued downloads.
+    fn push(&self, job: Job) -> Option<u32> {
+        let mut o = self.out.lock().unwrap();
+        if !o.open {
+            return None;
+        }
+        o.next_id = o.next_id.wrapping_add(1).max(1);
+        let id = o.next_id;
+        let pos = if matches!(job, Job::Stream { .. }) {
+            o.jobs.iter().position(|(_, j)| !matches!(j, Job::Stream { .. })).unwrap_or(o.jobs.len())
+        } else {
+            o.jobs.len()
+        };
+        o.jobs.insert(pos, (id, job));
+        self.out_cv.notify_one();
+        Some(id)
+    }
+
+    /// The next job to send (blocks); None once the link is closed.
+    fn next_job(&self) -> Option<(u32, Job)> {
+        let mut o = self.out.lock().unwrap();
+        loop {
+            if !o.open {
+                return None;
+            }
+            if let Some(b) = o.jobs.pop_front() {
+                self.sending.store(b.0, Relaxed);
+                return Some(b);
+            }
+            o = self.out_cv.wait(o).unwrap();
+        }
+    }
+
+    fn shut(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut o = self.out.lock().unwrap();
+        o.open = false;
+        o.jobs.clear();
+        self.out_cv.notify_all();
+    }
+
+    /// Why batch `id` (being sent) has to stop, if it has to.
+    fn stopped(&self, id: u32) -> Option<Stop> {
+        if self.cancel_send.load(Relaxed) == id {
+            return Some(Stop::Cancelled);
+        }
+        match self.peer_stop.lock().unwrap().as_ref() {
+            Some(p) if p.id == id && p.by_user => Some(Stop::PeerCancelled),
+            Some(p) if p.id == id => Some(Stop::PeerFailed(p.why.clone())),
+            _ => None,
+        }
+    }
+
+    /// A request id, with what to do with the answer (None once the link is closed).
+    fn want(&self, w: Want) -> Option<u32> {
+        let mut wants = self.wants.lock().unwrap();
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
+        }
+        let mut req = self.next_req.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+        while wants.contains_key(&req) {
+            req = self.next_req.fetch_add(1, Relaxed).wrapping_add(1).max(1);
+        }
+        wants.insert(req, w);
+        Some(req)
+    }
+
+    /// Request `req` can't be served: whoever waits hears why.
+    fn want_failed(&self, req: u32, why: String) {
+        let w = self.wants.lock().unwrap().remove(&req);
+        match w {
+            Some(Want::Listing { tx, .. }) => {
+                let _ = tx.send(Err(why));
+            }
+            Some(Want::Stream(p)) => p.finish(Err(why)),
+            Some(Want::Fetch(tx)) => {
+                let _ = tx.send(Err(why));
+            }
+            Some(Want::Repaste { paths, key }) => {
+                // The host no longer has them: send them again.
+                if let Some(id) = self.push(Job::Batch { paths, purpose: Purpose::Paste }) {
+                    *self.paste_memo.lock().unwrap() = Some(PasteMemo { key, id, arrived: false });
+                }
+            }
+            Some(Want::Dir { tx, .. }) => {
+                let _ = tx.send(Err(why));
+            }
+            Some(Want::Download { label }) => (self.ev)(FileEvent::Notice(format!("无法下载{label}：{why}"))),
+            None => {}
+        }
+    }
+
+    /// Every request still waiting fails (the link is gone).
+    fn fail_wants(&self) {
+        let reqs: Vec<u32> = self.wants.lock().unwrap().keys().copied().collect();
+        for r in reqs {
+            if let Some(w) = self.wants.lock().unwrap().remove(&r) {
+                match w {
+                    Want::Listing { tx, .. } => {
+                        let _ = tx.send(Err("连接已断开".into()));
+                    }
+                    Want::Stream(p) => p.finish(Err("连接已断开".into())),
+                    Want::Fetch(tx) => {
+                        let _ = tx.send(Err("连接已断开".into()));
+                    }
+                    Want::Dir { tx, .. } => {
+                        let _ = tx.send(Err("连接已断开".into()));
+                    }
+                    Want::Repaste { .. } | Want::Download { .. } => {}
+                }
+            }
+        }
+    }
+
+    fn shelf(&self) -> Option<Arc<Shelf>> {
+        self.shelf.lock().unwrap().clone()
+    }
+
+    fn browse(&self) -> Option<Arc<Browse>> {
+        self.browse.lock().unwrap().clone()
     }
 }
 
@@ -826,6 +1167,8 @@ struct Incoming {
     label: String,
     total: u64,
     done: u64,
+    purpose: Purpose,
+    started: Instant,
     dest: PathBuf,
     /// Top-level name from the peer -> path it is saved under.
     tops: HashMap<String, PathBuf>,
@@ -926,8 +1269,35 @@ fn file_name(p: &Path) -> String {
     p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn recv_loop(link: &Inner, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
+/// A single file coming in for a stream request: its bytes go to the reader's pipe.
+struct StreamIn {
+    id: u32,
+    pipe: Arc<Pipe>,
+    /// The reader let go and the sender was told to stop: the rest is dropped.
+    stopped: bool,
+}
+
+/// The fresh folder a staged batch goes into, under `root`.
+fn stage_dir(link: &Inner, root: &Path) -> PathBuf {
+    static STAGE_SEQ: AtomicU32 = AtomicU32::new(0);
+    let seq = STAGE_SEQ.fetch_add(1, Relaxed);
+    let d = unique(root, &format!("{:x}-{seq}", crate::net::now_us()));
+    link.staged.lock().unwrap().push(d.clone());
+    d
+}
+
+/// A Fetch batch ended: whoever waits for it hears how.
+fn fetched(link: &Inner, purpose: Purpose, r: Result<Vec<PathBuf>, String>) {
+    if let Purpose::Fetch(req) = purpose {
+        if let Some(Want::Fetch(tx)) = link.wants.lock().unwrap().remove(&req) {
+            let _ = tx.send(r);
+        }
+    }
+}
+
+fn recv_loop(link: &Arc<Inner>, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
     let mut inc: Option<Incoming> = None;
+    let mut stream: Option<StreamIn> = None;
     let why = loop {
         let (ty, body) = match read_msg(&mut rd) {
             Ok(m) => m,
@@ -1056,13 +1426,54 @@ fn recv_loop(link: &Inner, mut rd: TcpStream, dest: DestFn, ev: EventFn) {
             }
             FILE_BATCH_END => {
                 let (Some(id), Some(status)) = (r.u32(), r.u8()) else { continue };
+                let why = r.str16().filter(|w| !w.is_empty());
+                if let Some(s) = stream.take_if(|s| s.id == id) {
+                    if !s.stopped {
+                        s.pipe.finish(match status {
+                            FILE_END_OK => Ok(()),
+                            FILE_END_CANCELLED => Err("对方取消了发送".into()),
+                            _ => Err(why.map(|w| format!("对方电脑上{w}")).unwrap_or_else(|| "对方中止了发送".into())),
+                        });
+                    }
+                    continue;
+                }
                 let Some(mut b) = inc.take_if(|b| b.id == id) else { continue };
-                b.drop_partial();
-                let label = b.label.clone();
-                match (b.fail.take(), status) {
-                    (None, 0) => ev(FileEvent::Done { dir: Dir::Recv, label, total: b.done, items: b.items }),
-                    (Some(why), _) => ev(FileEvent::Failed { dir: Dir::Recv, label, why }),
-                    (None, _) => ev(FileEvent::Failed { dir: Dir::Recv, label, why: "对方中止了发送".into() }),
+                let _ = link.receiving.compare_exchange(id, 0, Relaxed, Relaxed);
+                if b.stopped {
+                    continue; // reported already
+                }
+                let (id, label, purpose) = (b.id, b.label.clone(), b.purpose);
+                match status {
+                    FILE_END_OK if b.cur.is_none() => {
+                        let secs = b.started.elapsed().as_secs_f64();
+                        let items = std::mem::take(&mut b.items);
+                        ev(FileEvent::Done { dir: Dir::Recv, id, label, total: b.done, items: items.clone(), skipped: 0, purpose, secs });
+                        match purpose {
+                            Purpose::Paste => {
+                                link.pasted.lock().unwrap().insert(id, items.clone());
+                                ev(FileEvent::Paste(items));
+                            }
+                            Purpose::Fetch(_) => fetched(link, purpose, Ok(items)),
+                            Purpose::Save => {}
+                        }
+                    }
+                    FILE_END_OK => {
+                        b.discard();
+                        let why = "最后一个文件没有收完整".to_string();
+                        fetched(link, purpose, Err(why.clone()));
+                        ev(FileEvent::Failed { dir: Dir::Recv, id, label, why });
+                    }
+                    FILE_END_CANCELLED => {
+                        b.discard();
+                        fetched(link, purpose, Err("对方取消了发送".into()));
+                        ev(FileEvent::Cancelled { dir: Dir::Recv, id, label, by_peer: true });
+                    }
+                    _ => {
+                        b.discard();
+                        let why = why.map(|w| format!("对方电脑上{w}")).unwrap_or_else(|| "对方中止了发送".into());
+                        fetched(link, purpose, Err(why.clone()));
+                        ev(FileEvent::Failed { dir: Dir::Recv, id, label, why });
+                    }
                 }
             }
             FILE_CANCEL => {

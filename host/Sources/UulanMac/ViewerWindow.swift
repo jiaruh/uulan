@@ -1,4 +1,5 @@
 import AppKit
+import CUulan
 import AVFoundation
 import CoreGraphics
 import QuartzCore
@@ -191,6 +192,17 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private let toolbarController = ViewerToolbarController()
     private var audio: AudioPlayer?
     private var clipboard: ClipboardSync?
+    /// Files copied on the host, on this Mac's pasteboard until something else is copied.
+    private var hostFiles: RemoteClipFilesOffer?
+    private var hostFilesChange = -1
+    /// Staged paths cached per clip id so a second paste of the same clip avoids re-transfer.
+    private var fetchedClipCache: [UInt32: [String]] = [:]
+    /// Monotonic generation for host clipboard offers on the main thread; discards stale async offers.
+    private var hostClipGen: UInt64 = 0
+    private var announcedLocalFiles = false
+    private let clipQueue = DispatchQueue(label: "uulan.viewer.clipboard", qos: .userInitiated)
+    /// Keys whose down went to a paste here rather than to the host (legacy fallback only): their repeats and up too.
+    private var swallowed = Set<UInt16>()
 
     private var uiModel = ViewerUIModel()
     private var shapes: [UInt32: (hotX: Int, hotY: Int, image: CGImage)] = [:]
@@ -335,6 +347,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
 
         session.start()
+        if session.info.fileClipBidir {
+            clipboard?.checkExistingFilesNow(skipChangeCount: hostFilesChange)
+        }
         lastStats = (Clock.nowUs(), 0, 0)
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateStats() }
         scheduleViewport(delay: 0.05)
@@ -537,15 +552,79 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     // MARK: live clipboard toggle & in-place reconnect
 
+    private func withdrawLocalFilesIfNeeded() {
+        guard announcedLocalFiles else { return }
+        announcedLocalFiles = false
+        let vid = viewerId
+        let sess = session
+        clipQueue.async {
+            ViewerSession.clearViewerFiles(viewerId: vid)
+            sess.withdrawClipboardFiles()
+        }
+    }
+
+    private func startClipboard(checkExistingFiles: Bool) {
+        clipboard?.stop()
+        let bidir = session.info.fileClipBidir
+        let c = ClipboardSync(
+            send: { [weak self] text in
+                guard let self, !self.closed else { return }
+                self.hostClipGen &+= 1
+                self.hostFiles?.withdraw()
+                self.hostFiles = nil
+                self.hostFilesChange = -1
+                let wasFiles = self.announcedLocalFiles
+                self.announcedLocalFiles = false
+                let vid = self.viewerId
+                if wasFiles {
+                    self.clipQueue.async { ViewerSession.clearViewerFiles(viewerId: vid) }
+                }
+                self.session.clipboard(text)
+            },
+            sendFiles: bidir ? { [weak self] paths in
+                guard let self, !self.closed else { return }
+                self.hostClipGen &+= 1
+                self.hostFiles?.withdraw()
+                self.hostFiles = nil
+                self.hostFilesChange = -1
+                self.announcedLocalFiles = true
+                self.onEnsureFileLink?()
+                let vid = self.viewerId
+                let sess = self.session
+                self.clipQueue.async {
+                    guard let clipJson = ViewerSession.offerViewerFiles(viewerId: vid, paths: paths) else { return }
+                    sess.clipboardFiles(clipJson)
+                }
+            } : nil,
+            onWithdrawLocalFiles: bidir ? { [weak self] in
+                guard let self, !self.closed else { return }
+                self.hostClipGen &+= 1
+                self.hostFiles?.withdraw()
+                self.hostFiles = nil
+                self.hostFilesChange = -1
+                self.withdrawLocalFilesIfNeeded()
+            } : nil,
+            onLocalOverwrite: { [weak self] in
+                guard let self else { return }
+                self.hostClipGen &+= 1
+                self.hostFiles?.withdraw()
+                self.hostFiles = nil
+                self.hostFilesChange = -1
+            }
+        )
+        c.start(checkExistingFiles: checkExistingFiles && bidir, skipChangeCount: hostFilesChange)
+        clipboard = c
+    }
+
     func setClipboardEnabled(_ on: Bool) {
         guard !closed else { return }
         if on {
             if clipboard == nil {
-                let c = ClipboardSync(send: { [weak self] text in self?.session.clipboard(text) })
-                c.start()
-                clipboard = c
+                startClipboard(checkExistingFiles: true)
             }
         } else {
+            withdrawLocalFilesIfNeeded()
+            withdrawFiles()
             clipboard?.stop()
             clipboard = nil
         }
@@ -558,9 +637,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             if a.start() { audio = a }
         }
         if s.info.clipboard {
-            let c = ClipboardSync(send: { [weak self] text in self?.session.clipboard(text) })
-            c.start()
-            clipboard = c
+            startClipboard(checkExistingFiles: viewerId != 0)
         }
         s.onEvent = { [weak self, weak s] ev in
             DispatchQueue.main.async {
@@ -577,6 +654,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         releaseKeys()
         audio?.stop()
         audio = nil
+        withdrawLocalFilesIfNeeded()
+        withdrawFiles()
+        fetchedClipCache.removeAll()
         clipboard?.stop()
         clipboard = nil
         old.close()
@@ -682,9 +762,29 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             cursorId = id
             applyCursor()
         case let .clipboard(text):
+            hostClipGen &+= 1
+            hostFiles?.withdraw()
+            hostFiles = nil
+            hostFilesChange = -1
+            if announcedLocalFiles {
+                announcedLocalFiles = false
+                let vid = viewerId
+                clipQueue.async { ViewerSession.clearViewerFiles(viewerId: vid) }
+            }
+            onHostText?()
             clipboard?.apply(text)
+        case let .clipboardFiles(json):
+            guard clipboard != nil, session.info.fileClip,
+                  var clip = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+            else { return }
+            hostClipGen &+= 1
+            clip["gen"] = hostClipGen
+            onHostCopied?(clip)
         case let .privacy(state):
             onPrivacy?(state)
+        case let .notice(text):
+            // Long enough to read (about 7 characters a second), 4 to 12 s.
+            view.toastView.show(text, duration: min(max(Double(text.count) * 0.15, 4), 12))
         case let .streamSize(w, h, _):
             view.streamSize = CGSize(width: max(w, 1), height: max(h, 1))
             applyCursor()
@@ -745,14 +845,87 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             return true
         case .keyDown:
             if hotkey(e) { return true }
+            if session.info.fileClipBidir {
+                if !e.isARepeat, clipboard != nil, let sc0 = ViewerKeys.toScancode[e.keyCode],
+                   session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) {
+                    // Flush any brand-new local copy before forwarding the paste key so T_CLIPBOARD
+                    // precedes T_KEY on the wire without intercepting Cmd+V / Ctrl+V.
+                    clipboard?.checkNow()
+                    let sem = DispatchSemaphore(value: 0)
+                    clipQueue.async { sem.signal() }
+                    _ = sem.wait(timeout: .now() + .milliseconds(300))
+                }
+            } else if swallowed.contains(e.keyCode) || pasteFiles(e) {
+                return true
+            }
             if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: true, isRepeat: e.isARepeat) }
             return true
         case .keyUp:
+            if swallowed.remove(e.keyCode) != nil { return true }
             if let sc = ViewerKeys.toScancode[e.keyCode] { sendKey(sc, down: false) }
             return true
         default:
             return false
         }
+    }
+
+    /// The host's paste key (⌘V, or Ctrl+V on Windows) while files copied on this Mac are on the
+    /// pasteboard: they go over and are pasted there, and the key stays here.
+    private func pasteFiles(_ e: NSEvent) -> Bool {
+        guard !e.isARepeat, clipboard != nil, session.info.fileClip, let sc0 = ViewerKeys.toScancode[e.keyCode] else { return false }
+        guard session.isPaste(swapCmdCtrl ? ViewerKeys.swapCmdCtrl(sc0) : sc0) else { return false }
+        let pb = NSPasteboard.general
+        // Files copied on the host: the host pastes them itself.
+        guard pb.changeCount != hostFilesChange,
+              let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+              !urls.isEmpty
+        else { return false }
+        swallowed.insert(e.keyCode)
+        onPasteFiles?(urls.map(\.path), pb.changeCount)
+        return true
+    }
+
+    /// Files copied on the host (ls_viewer_offer_files; `json`: its clip object): offered on this
+    /// Mac's pasteboard, fetched when something pastes them.
+    func offerFiles(json: String) {
+        guard !closed, clipboard != nil,
+              let o = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any],
+              let gen = (o["gen"] as? NSNumber)?.uint64Value, gen == hostClipGen,
+              let clip = (o["id"] as? NSNumber)?.uint32Value,
+              let tops = o["tops"] as? [[Any]], !tops.isEmpty
+        else { return }
+        hostFiles?.withdraw()
+        let vid = viewerId
+        let offer = RemoteClipFilesOffer(
+            clipId: clip,
+            count: tops.count,
+            preCachedPaths: fetchedClipCache[clip],
+            fetcher: { cid in ViewerSession.fetchViewerClip(viewerId: vid, clip: cid) },
+            onFetched: { [weak self] cid, paths in
+                DispatchQueue.main.async { self?.fetchedClipCache[cid] = paths }
+            },
+            onError: { [weak self] err in
+                self?.showToast("粘贴失败：\(err)")
+            }
+        )
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.writeObjects(offer.items)
+        hostFiles = offer
+        hostFilesChange = pb.changeCount
+        clipboard?.markOwn(stagedFiles: true)
+        log("viewer: offered \(o["label"] as? String ?? "\(tops.count) item(s)") copied on the host")
+    }
+
+    /// The host's copied files can't be fetched any more (session over, too big): off the pasteboard.
+    func withdrawFiles() {
+        hostClipGen &+= 1
+        guard let offer = hostFiles else { return }
+        offer.withdraw()
+        let pb = NSPasteboard.general
+        if pb.changeCount == hostFilesChange { pb.clearContents() }
+        hostFiles = nil
+        hostFilesChange = -1
     }
 
     private func sendKey(_ sc0: UInt16, down: Bool, isRepeat: Bool = false) {
@@ -794,6 +967,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func releaseKeys() {
         for sc in pressed { session.key(sc, down: false) }
         pressed.removeAll()
+        swallowed.removeAll()
         session.releaseAll()
     }
 
@@ -979,6 +1153,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     func windowDidBecomeKey(_ notification: Notification) {
         if gameMode && !menuOpen { lockMouse() }
+        clipboard?.checkNow()
     }
 
     func windowDidResignKey(_ notification: Notification) {
@@ -1010,6 +1185,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         audio = nil
         clipboard?.stop()
         clipboard = nil
+        withdrawLocalFilesIfNeeded()
+        withdrawFiles()
+        fetchedClipCache.removeAll()
         log("viewer: closed \(session.info.hostName)")
         // Not from inside the window's own close: the registry holds the last reference to us.
         let cb = onClosed

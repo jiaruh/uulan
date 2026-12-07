@@ -4,13 +4,14 @@
 mod net_ffi;
 
 use uulan_core::config::{Config, Settings};
-use uulan_core::files::{self, Dir, EventFn, FileEvent, FileLink};
+use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
 use uulan_core::proto;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use uulan_core::session_ui::{self, Cmd, Viewer};
 use uulan_ui::{HostBackend, Permission, Platform};
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_void, CStr, CString};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -63,6 +64,8 @@ fn cstr(s: &str) -> CString {
 pub fn init(selftest: bool) {
     unsafe { ls_init(selftest) };
     uulan_core::set_log_hook(|s| eprintln!("{s}"));
+    // Staged for copy-paste by sessions that did not end cleanly.
+    files::clean_stage(&files::stage_root(&std::env::temp_dir()));
     let kinds = take(unsafe { ls_interface_kinds() }).unwrap_or_default();
     uulan_core::discovery::set_interface_kinds(
         kinds
@@ -104,6 +107,168 @@ static HOST_STATUS: Mutex<Option<Box<dyn Fn(Option<String>) + Send + Sync>>> = M
 /// The current viewer's file connection to this Mac: (session token, link).
 static HOST_FILES: Mutex<Option<(u32, FileLink)>> = Mutex::new(None);
 
+/// Files copied on this Mac, for the viewer to paste (Swift announces them, see below).
+static HOST_SHELF: std::sync::LazyLock<Arc<ClipShelf>> = std::sync::LazyLock::new(|| Arc::new(ClipShelf::default()));
+
+/// Swift (host session, off the main thread): files were copied on this Mac. Keeps them for the
+/// viewer and returns the Clipboard message to announce them (free with uulan_free_bytes).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_offer_files(paths_json: *const c_char, len: *mut usize) -> *mut u8 {
+    let v: Value = serde_json::from_slice(CStr::from_ptr(paths_json).to_bytes()).unwrap_or(Value::Null);
+    let paths: Vec<PathBuf> = v.as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
+    let clip = if paths.is_empty() {
+        ClipFiles::empty()
+    } else {
+        let c = HOST_SHELF.offer(paths);
+        eprintln!("copied here: {} ({:?} files, {:?} bytes), clip {}", c.label(), c.files, c.total, c.id);
+        c
+    };
+    let b = clip.encode().into_boxed_slice();
+    *len = b.len();
+    Box::into_raw(b) as *mut u8
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_free_bytes(p: *mut u8, len: usize) {
+    if !p.is_null() {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_clear_files() {
+    HOST_SHELF.clear();
+}
+
+fn host_file_link(token: u32) -> Option<FileLink> {
+    HOST_FILES.lock().unwrap().as_ref().filter(|(t, l)| *t == token && !l.is_closed()).map(|(_, l)| l.clone())
+}
+
+fn accept_host_file_conn(fd: i32, token: u32) -> bool {
+    use std::os::fd::FromRawFd;
+    if fd < 0 {
+        return false;
+    }
+    // Swift handed the socket over: it is ours to close from here on.
+    let stream = unsafe { std::net::TcpStream::from_raw_fd(fd) };
+    // Test hook: UULAN_HOST_FILES_DIR=path receives there, without showing Finder.
+    let test_dir = std::env::var_os("UULAN_HOST_FILES_DIR").map(PathBuf::from);
+    let quiet = test_dir.is_some();
+    let ev: EventFn = Arc::new(move |e: FileEvent| {
+        if let Some(line) = e.log_line() {
+            eprintln!("{line}");
+        }
+        match e {
+            FileEvent::Done { dir: Dir::Recv, purpose: Purpose::Save, items, .. } if !quiet => {
+                if let Some(p) = items.first() {
+                    reveal(p);
+                }
+            }
+            // Files the viewer pasted (legacy fallback): onto the pasteboard, then ⌘V where the focus is.
+            FileEvent::Paste(items) => {
+                let j = cstr(&json!(items.iter().map(|p| p.to_string_lossy()).collect::<Vec<_>>()).to_string());
+                unsafe { ls_host_paste_files(j.as_ptr()) };
+            }
+            _ => {}
+        }
+    });
+    let dest: files::DestFn = Arc::new(move |p| match (&test_dir, p) {
+        (Some(d), Purpose::Save) => d.clone(),
+        _ => files::default_dest(p),
+    });
+    match FileLink::accept(stream, dest, ev) {
+        Ok(link) => {
+            link.set_shelf(HOST_SHELF.clone());
+            link.set_browse(mac_browse());
+            if let Some((_, old)) = HOST_FILES.lock().unwrap().replace((token, link)) {
+                old.close();
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("files: {e:#}");
+            false
+        }
+    }
+}
+
+fn end_host_file_session(token: u32) {
+    let mut g = HOST_FILES.lock().unwrap();
+    if g.as_ref().is_some_and(|(t, _)| *t == token) {
+        if let Some((_, l)) = g.take() {
+            l.close();
+        }
+    }
+    HOST_SHELF.clear();
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_file_accept(fd: i32, token: u32) -> bool {
+    accept_host_file_conn(fd, token)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_session_end(token: u32) {
+    end_host_file_session(token);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_files_list(token: u32, clip: u32) -> *mut c_char {
+    net_ffi::list_clip_json(host_file_link(token), clip)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_files_fetch(token: u32, clip: u32) -> *mut c_char {
+    net_ffi::fetch_clip_json(host_file_link(token), clip, "the viewer")
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_files_cancel_recv(token: u32) -> bool {
+    host_file_link(token).is_some_and(|l| l.cancel(Dir::Recv))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_host_notice(token: u32, text: *const c_char) {
+    if text.is_null() {
+        return;
+    }
+    let s = CStr::from_ptr(text).to_string_lossy();
+    if let Some(l) = host_file_link(token) {
+        l.notice(&s);
+    }
+}
+
+/// What the viewer may browse on this Mac: home, Desktop, Documents, Downloads, then the volumes
+/// (the startup disk first).
+fn mac_browse() -> Arc<files::Browse> {
+    use files::EntryKind;
+    Arc::new(files::Browse::plain(|| {
+        let mut out = Vec::new();
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "个人".into());
+            out.extend(files::place(&name, &home, EntryKind::Place));
+            for (name, sub) in [("桌面", "Desktop"), ("文稿", "Documents"), ("下载", "Downloads")] {
+                out.extend(files::place(name, &home.join(sub), EntryKind::Place));
+            }
+        }
+        let mut vols: Vec<files::DirEntry> = std::fs::read_dir("/Volumes")
+            .map(|rd| {
+                rd.flatten()
+                    .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+                    .filter_map(|e| {
+                        let p = e.path();
+                        let root = std::fs::canonicalize(&p).ok().is_some_and(|c| c == std::path::Path::new("/"));
+                        files::place(&e.file_name().to_string_lossy(), if root { std::path::Path::new("/") } else { p.as_path() }, EntryKind::Drive)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        vols.sort_by(|a, b| (a.path != "/").cmp(&(b.path != "/")).then_with(|| files::natural_cmp(&a.name, &b.name)));
+        out.extend(vols);
+        out
+    }))
+}
+
 /// Shows `path` selected in Finder.
 fn reveal(path: &std::path::Path) {
     let _ = std::process::Command::new("/usr/bin/open").arg("-R").arg(path).spawn();
@@ -119,40 +284,12 @@ extern "C" fn host_event(_ctx: *mut c_void, json: *const c_char) {
             }
         }
         Some("file_conn") => {
-            use std::os::fd::FromRawFd;
-            let Some(fd) = v["fd"].as_i64().filter(|&fd| fd >= 0) else { return };
-            // Swift handed the socket over: it is ours to close from here on.
-            let stream = unsafe { std::net::TcpStream::from_raw_fd(fd as i32) };
-            // Test hook: UULAN_HOST_FILES_DIR=path receives there, without showing Finder.
-            let test_dir = std::env::var_os("UULAN_HOST_FILES_DIR").map(PathBuf::from);
-            let quiet = test_dir.is_some();
-            let ev: EventFn = Arc::new(move |e: FileEvent| match &e {
-                FileEvent::Progress { done, .. } if *done > 0 => {}
-                FileEvent::Closed(why) => eprintln!("files: connection closed ({why})"),
-                FileEvent::Done { dir: Dir::Recv, items, .. } => {
-                    eprintln!("files: {}", e.message().unwrap_or_default());
-                    if let (Some(p), false) = (items.first(), quiet) {
-                        reveal(p);
-                    }
-                }
-                _ => eprintln!("files: {}", e.message().unwrap_or_default()),
-            });
-            let dest: files::DestFn = match test_dir {
-                Some(d) => Arc::new(move || d.clone()),
-                None => Arc::new(files::default_downloads),
-            };
-            match FileLink::accept(stream, dest, ev) {
-                Ok(link) => {
-                    if let Some((_, old)) = HOST_FILES.lock().unwrap().replace((token, link)) {
-                        old.close();
-                    }
-                }
-                Err(e) => eprintln!("files: {e:#}"),
+            if let Some(fd) = v["fd"].as_i64().filter(|&fd| fd >= 0) {
+                accept_host_file_conn(fd as i32, token);
             }
         }
         Some("file_pull") => {
-            let link = HOST_FILES.lock().unwrap().as_ref().filter(|(t, l)| *t == token && !l.is_closed()).map(|(_, l)| l.clone());
-            let Some(link) = link else { return };
+            let Some(link) = host_file_link(token) else { return };
             let paths: Vec<PathBuf> =
                 v["paths"].as_array().map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect()).unwrap_or_default();
             if paths.is_empty() {
@@ -162,12 +299,7 @@ extern "C" fn host_event(_ctx: *mut c_void, json: *const c_char) {
             }
         }
         Some("session_end") => {
-            let mut g = HOST_FILES.lock().unwrap();
-            if g.as_ref().is_some_and(|(t, _)| *t == token) {
-                if let Some((_, l)) = g.take() {
-                    l.close();
-                }
-            }
+            end_host_file_session(token);
         }
         _ => {}
     }
@@ -314,8 +446,18 @@ fn save_settings(settings: &Settings) {
 
 enum FileJob {
     Send(Vec<PathBuf>),
+    /// Copied here, pasted in the session (the pasteboard's change count tells copies apart).
+    Paste(Vec<PathBuf>, u64),
+    /// Copied on the host: offered on this Mac's pasteboard (tagged with Swift's hostClipGen).
+    Offer(ClipFiles, u64),
     Pull,
+    /// 从对方下载…: the sheet that browses the host's files.
+    Browse,
 }
+
+/// Finder waits while files copied on the host are fetched for a paste (and gives up after a
+/// very long wait): bigger copies are not offered on the pasteboard; 文件 › 接收对方复制的文件 takes them.
+const MAC_PASTE_LIMIT: u64 = 1 << 30;
 
 struct MacSession {
     id: u64,
@@ -325,6 +467,10 @@ struct MacSession {
     privacy: bool,
     /// Where and with which token the file connection goes (from "connected" / "reconnected").
     file_target: Option<(SocketAddr, u32)>,
+    /// Both sides support bidirectional virtual file clipboard (F_FILE_CLIP_BIDIR).
+    file_clip_bidir: bool,
+    /// The host answers FILE_DIR (从对方下载…).
+    file_browse: bool,
     /// Bumped on every (re)connect: a file connection opened for an older one is dropped.
     conn_gen: u64,
     files: Option<(u64, FileLink)>,
@@ -360,6 +506,8 @@ impl MacSession {
             tx,
             privacy: false,
             file_target: None,
+            file_clip_bidir: false,
+            file_browse: false,
             conn_gen: 0,
             files: None,
             file_jobs: Vec::new(),
@@ -443,17 +591,27 @@ impl MacSession {
             })
             .unwrap_or_default();
 
-        // A new session on the host: new token, the old file connection is gone with the old one.
+        // A new session on the host: new token, the old file connection is gone with the old one
+        // (and with it the files copied on the host that were offered on this pasteboard).
         self.conn_gen += 1;
+        self.file_jobs.clear();
+        self.files_connecting = false;
         if let Some((_, l)) = self.files.take() {
             l.close();
         }
+        net_ffi::set_viewer_link(self.id, None);
+        unsafe { ls_viewer_withdraw_files(self.id) };
         let token = v["token"].as_u64().unwrap_or(0) as u32;
+        self.file_clip_bidir = v["file_clip_bidir"].as_bool().unwrap_or(false);
+        self.file_browse = v["file_browse"].as_bool().unwrap_or(false);
         self.file_target = v["peer_ip"]
             .as_str()
             .and_then(|ip| ip.parse::<std::net::Ipv4Addr>().ok())
             .filter(|_| token != 0)
             .map(|ip| (SocketAddr::from((ip, self.req.port)), token));
+        if self.file_clip_bidir {
+            self.ensure_file_link();
+        }
         if self.privacy {
             self.viewer_cmd("privacy_on"); // the host turned it off with the old session
         }
@@ -635,18 +793,14 @@ impl MacSession {
         }
     }
 
-    /// Runs `job` on the file connection, opening it first if need be (off this thread).
-    fn file_job(&mut self, job: FileJob) {
-        let Some((addr, token)) = self.file_target else {
-            return self.toast("未连接，无法传输文件");
-        };
+    /// Ensures the file connection is open (or connecting) so the host can reach our ClipShelf.
+    fn ensure_file_link(&mut self) {
+        let Some((addr, token)) = self.file_target else { return };
         if let Some((g, link)) = &self.files {
             if *g == self.conn_gen && !link.is_closed() {
-                let link = link.clone();
-                return self.run_file_job(&link, job);
+                return;
             }
         }
-        self.file_jobs.push(job);
         if std::mem::replace(&mut self.files_connecting, true) {
             return;
         }
@@ -692,6 +846,7 @@ impl MacSession {
         let jobs = std::mem::take(&mut self.file_jobs);
         match r {
             Ok(link) if gen == self.conn_gen => {
+                net_ffi::set_viewer_link(self.id, Some(link.clone()));
                 for j in jobs {
                     self.run_file_job(&link, j);
                 }
@@ -715,6 +870,17 @@ impl MacSession {
                 if !link.send(paths) {
                     self.toast("文件传输连接已断开");
                 }
+            }
+            FileJob::Paste(paths, key) => match link.paste(paths, key) {
+                PasteStart::Sending | PasteStart::Again => {}
+                PasteStart::Busy => self.toast("这些文件还在传往对方电脑，传完会自动粘贴"),
+                PasteStart::Closed => self.toast("文件传输连接已断开"),
+            },
+            FileJob::Offer(clip, gen) => {
+                let mut obj = net_ffi::clip_json(&clip);
+                obj["gen"] = json!(gen);
+                let j = cstr(&obj.to_string());
+                unsafe { ls_viewer_offer_files(self.id, j.as_ptr()) };
             }
             FileJob::Pull => {
                 self.toast("正在接收对方复制的文件…");
@@ -890,8 +1056,31 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                     sess.file_job(FileJob::Send(paths));
                 }
             }
+            Ok(v) if v["event"] == "paste_files" => {
+                let paths: Vec<PathBuf> = v["paths"]
+                    .as_array()
+                    .map(|a| a.iter().filter_map(|p| p.as_str()).map(PathBuf::from).collect())
+                    .unwrap_or_default();
+                if !paths.is_empty() {
+                    eprintln!("paste: {} item(s) copied here", paths.len());
+                    sess.file_job(FileJob::Paste(paths, v["key"].as_u64().unwrap_or(0)));
+                }
+            }
+            Ok(v) if v["event"] == "host_copied" => {
+                if let Some(clip) = net_ffi::clip_from_json(&v["clip"]) {
+                    let gen = v["clip"]["gen"].as_u64().unwrap_or(0);
+                    sess.on_host_copied(clip, gen);
+                }
+            }
+            Ok(v) if v["event"] == "host_text" => {
+                sess.file_jobs.retain(|j| !matches!(j, FileJob::Offer(..)));
+            }
+            Ok(v) if v["event"] == "ensure_file_link" => sess.ensure_file_link(),
             Ok(v) if v["event"] == "files_link" => sess.on_files_link(),
-            Ok(v) if v["event"] == "file_msg" => sess.on_file_msg(&v),
+            Ok(v) if v["event"] == "file_events" => sess.on_file_events(),
+            Ok(v) if v["event"] == "file_cancel" => {
+                sess.cancel_files(Some(if v["dir"] == "recv" { Dir::Recv } else { Dir::Send }));
+            }
             Ok(v) if v["event"] == "edge_pos" => {
                 if let Some(pos) = v["pos"].as_f64() {
                     sess.req.settings.edge_pos = (pos as f32).clamp(0.0, 1.0);
@@ -956,6 +1145,7 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         }
     }
     let _ = ACTIVE_VIEWER.compare_exchange(id, 0, Relaxed, Relaxed);
+    net_ffi::set_viewer_link(id, None);
     if let Some((_, l)) = sess.files.take() {
         l.close();
     }

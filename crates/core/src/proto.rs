@@ -41,6 +41,24 @@ pub const F_CURSOR_IN_VIDEO: u8 = 1 << 0;
 pub const F_AUDIO: u8 = 1 << 1;
 pub const F_CLIPBOARD: u8 = 1 << 2;
 pub const F_TELEMETRY: u8 = 1 << 3;
+/// Copy-paste of files (FILE_BATCH purposes, FILE_PASTE / FILE_LIST / FILE_GET, Clipboard format 1).
+/// Asked for together with F_CLIPBOARD; granted by hosts that support it.
+pub const F_FILE_CLIP: u8 = 1 << 4;
+/// The viewer may browse the host's files and download what it picks (FILE_DIR / FILE_FETCH).
+/// Always asked for; granted by hosts that answer them.
+pub const F_FILE_BROWSE: u8 = 1 << 5;
+/// Bidirectional virtual file clipboard: both sides announce copied files via T_CLIPBOARD format 1
+/// and serve FILE_LIST / FILE_GET symmetrically over the file connection.
+/// Asked for together with F_CLIPBOARD | F_FILE_CLIP; ignored by older hosts.
+pub const F_FILE_CLIP_BIDIR: u8 = 1 << 6;
+/// Optional 4:4:4 chroma subsampling (crisper small text & code over LAN); ignored by older hosts.
+pub const F_CHROMA_444: u8 = 1 << 7;
+
+/// Clipboard (0x0A) formats.
+pub const CLIP_TEXT: u8 = 0;
+/// Bidirectional (H -> C under F_FILE_CLIP; C -> H under F_FILE_CLIP_BIDIR): files on the
+/// sender's clipboard (ids for FILE_LIST / FILE_GET), see files::ClipFiles. Empty tops = withdraw.
+pub const CLIP_FILES: u8 = 1;
 
 // Telemetry / StreamTargets schema & flag bits
 /// 2 = schema 1 + u32 pkts_expected_big, u32 pkts_missing_big (frames > BIG_FRAME_PKTS fragments).
@@ -70,7 +88,54 @@ pub const FILE_BATCH_END: u8 = 0x45;
 pub const FILE_CANCEL: u8 = 0x46;
 /// UTF-8 text to show the person on the other side (e.g. "nothing copied").
 pub const FILE_NOTICE: u8 = 0x47;
+/// Client -> host: u32 req, u32 batch id: paste a FILE_FOR_PASTE batch received before once more.
+/// Answered with FILE_REQ_FAILED when the host no longer has it (the client then sends it again).
+pub const FILE_PASTE: u8 = 0x48;
+/// Bidirectional: u32 req, u32 clip id: list the copied files (FILE_LISTING / FILE_REQ_FAILED).
+pub const FILE_LIST: u8 = 0x49;
+/// Bidirectional: u32 req, u8 flags (bit0: last part), u32 n, n x (u8 kind, u64 size,
+/// u64 modified (ms since 1970, 0 unknown), str16 path). Folders come before their contents.
+pub const FILE_LISTING: u8 = 0x4A;
+/// Bidirectional: u32 req, u32 clip id, u32 index (into the listing; FILE_GET_ALL = every copied
+/// item as one FILE_FOR_FETCH batch), u64 offset, optional trailing u64 max_len (0 or absent =
+/// until EOF, for single-file stream reads).
+pub const FILE_GET: u8 = 0x4B;
+/// Bidirectional: u32 req, str16 why: FILE_PASTE / FILE_LIST / FILE_GET / FILE_DIR / FILE_FETCH
+/// can't be served.
+pub const FILE_REQ_FAILED: u8 = 0x4C;
+pub const FILE_GET_ALL: u32 = u32::MAX;
+/// Client -> host: u32 req, u8 flags (FILE_DIR_HIDDEN), str16 path ("" = the top level: places
+/// and drives / volumes). Answered with FILE_DIR_LIST or FILE_REQ_FAILED.
+pub const FILE_DIR: u8 = 0x4D;
+/// Host -> client: u32 req, u8 flags (bit0 last part, bit1 has a parent), str16 dir (as listed,
+/// "" top level), str16 parent, u32 n, n x (u8 kind (FILE_ENTRY_*), u64 size, u64 modified (ms
+/// since 1970, 0 unknown), str16 name, str16 path). Long listings come in several parts.
+pub const FILE_DIR_LIST: u8 = 0x4E;
+/// Client -> host: u32 req, u16 n, n x str16 path: send these (files, folders) as one batch into
+/// the client's Downloads (FILE_FOR_SAVE + u32 req). FILE_REQ_FAILED if it can't.
+pub const FILE_FETCH: u8 = 0x4F;
+/// FILE_DIR flags: list hidden files too.
+pub const FILE_DIR_HIDDEN: u8 = 1;
+/// FILE_DIR_LIST entry kinds: a file, a folder, a drive / volume, a place (home, Desktop, ...).
+pub const FILE_ENTRY_FILE: u8 = 0;
+pub const FILE_ENTRY_FOLDER: u8 = 1;
+pub const FILE_ENTRY_DRIVE: u8 = 2;
+pub const FILE_ENTRY_PLACE: u8 = 3;
+/// FILE_BATCH trailer, u8 purpose: into Downloads (+ u32 req when FILE_FETCH asked for it) /
+/// staged and pasted on the host / the host's copied files asked for with FILE_GET (+ u32 req) /
+/// one file of them, streamed (+ u32 req).
+pub const FILE_FOR_SAVE: u8 = 0;
+pub const FILE_FOR_PASTE: u8 = 1;
+pub const FILE_FOR_FETCH: u8 = 2;
+pub const FILE_FOR_STREAM: u8 = 3;
 pub const FILE_CHUNK: usize = 256 * 1024;
+/// FILE_BATCH_END status: complete / failed on the sending side / cancelled by its user.
+pub const FILE_END_OK: u8 = 0;
+pub const FILE_END_FAILED: u8 = 1;
+pub const FILE_END_CANCELLED: u8 = 2;
+/// FILE_CANCEL reason: the receiver can't take it (disk full, ...) / its user cancelled.
+pub const FILE_CANCEL_ERROR: u8 = 0;
+pub const FILE_CANCEL_USER: u8 = 1;
 
 // UDP
 pub const U_VIDEO: u8 = 0x10;

@@ -18,6 +18,8 @@ enum {
     UULAN_EV_PRIVACY = 4,       // a=state (P.privacyOff / On / Unsupported)
     UULAN_EV_STREAM_SIZE = 5,   // a=w b=h c=first frame id; sent right before that frame
     UULAN_EV_CLOSED = 6,        // data = reason (UTF-8); once, never after uulan_net_close
+    UULAN_EV_CLIPBOARD_FILES = 7, // a=clip id, data = JSON {id, label, files, total, tops: [[name, is_dir]]}
+    UULAN_EV_NOTICE = 8,        // data = UTF-8 text for the user (shown as a toast)
 };
 
 typedef void (*uulan_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t id, bool key);
@@ -41,17 +43,79 @@ void uulan_net_close(const UulanNet *h);
 void uulan_net_free(UulanNet *h);
 
 void uulan_net_key(const UulanNet *h, uint16_t scancode, bool down);
+/// Would this key down (a scancode as sent, after any Ctrl/Cmd swap) paste on the host, given the
+/// keys held now? (Ctrl+V on Windows, Cmd+V on a Mac.)
+bool uulan_net_is_paste(const UulanNet *h, uint16_t scancode);
 void uulan_net_mouse_move(const UulanNet *h, uint16_t x, uint16_t y);
 void uulan_net_mouse_relative(const UulanNet *h, int32_t dx, int32_t dy);
 void uulan_net_mouse_button(const UulanNet *h, uint8_t button, bool down, uint16_t x, uint16_t y, bool here);
 void uulan_net_scroll(const UulanNet *h, int16_t dx, int16_t dy);
 void uulan_net_release_all(const UulanNet *h);
 void uulan_net_clipboard(const UulanNet *h, const char *text);
+/// Announces copied files on the viewer's clipboard to the host (JSON {id, label, files, total,
+/// tops: [[name, is_dir]]}; empty tops withdraws).
+void uulan_net_clipboard_files(const UulanNet *h, const char *clip_json);
+/// Withdraws any files previously announced by the viewer to the host.
+void uulan_net_withdraw_clipboard_files(const UulanNet *h);
 void uulan_net_viewport(const UulanNet *h, uint32_t w, uint32_t hgt);
 void uulan_net_visible(const UulanNet *h, bool visible);
 void uulan_net_privacy(const UulanNet *h, bool on);
 void uulan_net_file_pull(const UulanNet *h);
 void uulan_net_request_keyframe(const UulanNet *h, bool throttled);
+
+/// Decodes a T_CLIPBOARD format-1 payload (bytes after format byte 1) into clip JSON
+/// {id, label, files, total, tops: [[name, is_dir]]}, or NULL if invalid. Free with uulan_free_string.
+char *uulan_clip_decode(const uint8_t *data, size_t len);
+
+/// Blocking, off the main thread: has the host send the files it copied (`clip`, from
+/// UULAN_EV_CLIPBOARD_FILES) to a staged folder here, over viewer `viewer`'s file connection.
+/// JSON {"paths": [...]} (the copied items, in order) or {"error": "..."}.
+char *uulan_files_fetch(uint64_t viewer, uint32_t clip);
+/// Blocking, off the main thread: lists the files in `clip` over viewer `viewer`'s file connection.
+/// JSON {"entries": [{rel, dir, size, modified_ms}]} or {"error": "..."}.
+char *uulan_files_list_clip(uint64_t viewer, uint32_t clip);
+/// Cancels an incoming file batch on viewer `viewer`'s file connection.
+bool uulan_files_cancel_recv(uint64_t viewer);
+
+/// Viewer, off the main thread: registers local copied files on viewer `viewer`'s ClipShelf and
+/// returns clip JSON {id, label, files, total, tops} (or NULL on empty/error). Free with uulan_free_string.
+char *uulan_viewer_offer_files(uint64_t viewer, const char *paths_json);
+/// Clears viewer `viewer`'s ClipShelf.
+void uulan_viewer_clear_files(uint64_t viewer);
+/// Opens (or replaces) viewer `viewer`'s file connection directly (for standalone sessions / selftest).
+bool uulan_viewer_file_connect(uint64_t viewer, const char *host, uint16_t port, uint32_t token, char **err);
+/// Closes viewer `viewer`'s file connection and clears its ClipShelf.
+void uulan_viewer_file_close(uint64_t viewer);
+
+/// Blocking, off the main thread: what is in the host's folder `path` ("" the top level: places,
+/// drives / volumes). JSON {"dir", "parent" (null at the top level), "entries": [{name, path,
+/// kind ("file" / "folder" / "drive" / "place"), size, modified_ms}]} or {"error": "..."}.
+char *uulan_files_list_dir(uint64_t viewer, const char *path, bool hidden);
+/// Has the host send `paths_json` (a JSON array of paths from uulan_files_list_dir) into this
+/// Mac's Downloads; false if the file connection is gone. Errors come later, as toasts.
+bool uulan_files_download(uint64_t viewer, const char *paths_json);
+
+/// Host, off the main thread: files were copied on this Mac (`paths_json`: JSON array of paths).
+/// Keeps them for the viewer and returns the Clipboard message payload that announces them
+/// (*len bytes; free with uulan_free_bytes).
+uint8_t *uulan_host_offer_files(const char *paths_json, size_t *len);
+void uulan_free_bytes(uint8_t *p, size_t len);
+/// Clears the host's ClipShelf.
+void uulan_host_clear_files(void);
+/// Host: accepts an incoming file connection socket for `token` (takes ownership of `fd`).
+bool uulan_host_file_accept(int32_t fd, uint32_t token);
+/// Host: ends the file connection for `token` and clears the host's ClipShelf.
+void uulan_host_session_end(uint32_t token);
+/// Host, off the main thread: lists the files in viewer's `clip` over host's file connection.
+/// JSON {"entries": [{rel, dir, size, modified_ms}]} or {"error": "..."}.
+char *uulan_host_files_list(uint32_t token, uint32_t clip);
+/// Host, off the main thread: fetches viewer's `clip` into a staged folder over host's file connection.
+/// JSON {"paths": [...]} or {"error": "..."}.
+char *uulan_host_files_fetch(uint32_t token, uint32_t clip);
+/// Host: cancels an incoming file batch on host's file connection.
+bool uulan_host_files_cancel_recv(uint32_t token);
+/// Host: sends a notice text to the viewer over the file connection.
+void uulan_host_notice(uint32_t token, const char *text);
 
 void uulan_net_stats(const UulanNet *h, uint64_t *frames, uint64_t *bytes, uint64_t *rtt_us);
 bool uulan_net_audio_format(const UulanNet *h, uint32_t *rate, uint16_t *channels);

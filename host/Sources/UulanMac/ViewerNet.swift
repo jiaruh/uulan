@@ -68,8 +68,12 @@ enum ViewerEvent {
     case cursorShape(id: UInt32, hotX: Int, hotY: Int, w: Int, h: Int, bgra: [UInt8])
     case cursorSet(UInt32)
     case clipboard(String)
+    /// Files were copied on the host: JSON {id, label, files, total, tops} (uulan.h).
+    case clipboardFiles(String)
     /// The host's privacy screen state (P.privacyOff / On / Unsupported).
     case privacy(UInt8)
+    /// Something the user should read (the host is on its lock screen…): shown as a toast.
+    case notice(String)
     /// The stream changed size; frames from `first` on are encoded at w×h (sent right before it).
     case streamSize(w: Int, h: Int, first: UInt32)
     /// The session is over (host closed it, network error). Sent once, not after close().
@@ -226,6 +230,9 @@ final class ViewerSession {
     /// `sc`: PC Set-1 scancode (0xE0xx = extended). Repeats are recognised on the Rust side.
     func key(_ sc: UInt16, down: Bool, isRepeat: Bool = false) { uulan_net_key(h, sc, down) }
 
+    /// Would this key down (as sent, after any Ctrl/Cmd swap) paste on the host, given the keys held?
+    func isPaste(_ sc: UInt16) -> Bool { uulan_net_is_paste(h, sc) }
+
     /// 0..65535 over the stream.
     func mouseMove(_ x: UInt16, _ y: UInt16) { uulan_net_mouse_move(h, x, y) }
 
@@ -243,6 +250,79 @@ final class ViewerSession {
     func releaseAll() { uulan_net_release_all(h) }
 
     func clipboard(_ text: String) { uulan_net_clipboard(h, text) }
+
+    func clipboardFiles(_ clipJson: String) { uulan_net_clipboard_files(h, clipJson) }
+
+    func withdrawClipboardFiles() { uulan_net_withdraw_clipboard_files(h) }
+
+    // MARK: bidirectional file clipboard FFI helpers
+
+    static func decodeClip(_ bytes: [UInt8]) -> [String: Any]? {
+        let jsonStr: String? = bytes.withUnsafeBufferPointer { buf in
+            takeString(uulan_clip_decode(buf.baseAddress, buf.count))
+        }
+        guard let jsonStr,
+              let obj = (try? JSONSerialization.jsonObject(with: Data(jsonStr.utf8))) as? [String: Any]
+        else { return nil }
+        return obj
+    }
+
+    static func offerViewerFiles(viewerId: UInt64, paths: [String]) -> String? {
+        guard !paths.isEmpty,
+              let data = try? JSONSerialization.data(withJSONObject: paths),
+              let json = String(data: data, encoding: .utf8)
+        else { return nil }
+        return takeString(uulan_viewer_offer_files(viewerId, json))
+    }
+
+    static func clearViewerFiles(viewerId: UInt64) {
+        uulan_viewer_clear_files(viewerId)
+    }
+
+    static func connectViewerFileLink(viewerId: UInt64, host: String, port: UInt16, token: UInt32) throws {
+        var err: UnsafeMutablePointer<CChar>?
+        guard uulan_viewer_file_connect(viewerId, host, port, token, &err) else {
+            throw ViewerError(takeString(err) ?? "无法建立文件连接")
+        }
+    }
+
+    static func closeViewerFileLink(viewerId: UInt64) {
+        uulan_viewer_file_close(viewerId)
+    }
+
+    static func fetchViewerClip(viewerId: UInt64, clip: UInt32) -> Result<[String], ViewerError> {
+        parseClipFetchResult(uulan_files_fetch(viewerId, clip))
+    }
+
+    static func listViewerClip(viewerId: UInt64, clip: UInt32) -> Result<[[String: Any]], ViewerError> {
+        parseClipListResult(uulan_files_list_clip(viewerId, clip))
+    }
+
+    static func fetchHostClip(token: UInt32, clip: UInt32) -> Result<[String], ViewerError> {
+        parseClipFetchResult(uulan_host_files_fetch(token, clip))
+    }
+
+    static func listHostClip(token: UInt32, clip: UInt32) -> Result<[[String: Any]], ViewerError> {
+        parseClipListResult(uulan_host_files_list(token, clip))
+    }
+
+    private static func parseClipFetchResult(_ ptr: UnsafeMutablePointer<CChar>?) -> Result<[String], ViewerError> {
+        let text = takeString(ptr) ?? ""
+        let o = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        if let paths = o?["paths"] as? [String], !paths.isEmpty {
+            return .success(paths)
+        }
+        return .failure(ViewerError(o?["error"] as? String ?? "对方电脑没有回应"))
+    }
+
+    private static func parseClipListResult(_ ptr: UnsafeMutablePointer<CChar>?) -> Result<[[String: Any]], ViewerError> {
+        let text = takeString(ptr) ?? ""
+        let o = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
+        if let entries = o?["entries"] as? [[String: Any]] {
+            return .success(entries)
+        }
+        return .failure(ViewerError(o?["error"] as? String ?? "对方电脑没有回应"))
+    }
 
     /// The window's video area in physical pixels.
     func viewport(_ width: Int, _ height: Int) {
@@ -297,8 +377,12 @@ private func viewerEventCallback(_ ctx: UnsafeMutableRawPointer?, _ kind: UInt32
         s.deliver(.cursorSet(a))
     case Int(UULAN_EV_CLIPBOARD):
         s.deliver(.clipboard(String(decoding: bytes, as: UTF8.self)))
+    case Int(UULAN_EV_CLIPBOARD_FILES):
+        s.deliver(.clipboardFiles(String(decoding: bytes, as: UTF8.self)))
     case Int(UULAN_EV_PRIVACY):
         s.deliver(.privacy(UInt8(truncatingIfNeeded: a)))
+    case Int(UULAN_EV_NOTICE):
+        s.deliver(.notice(String(decoding: bytes, as: UTF8.self)))
     case Int(UULAN_EV_STREAM_SIZE):
         s.deliver(.streamSize(w: Int(a), h: Int(b), first: c))
     case Int(UULAN_EV_CLOSED):

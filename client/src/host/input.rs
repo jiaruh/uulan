@@ -261,6 +261,25 @@ impl Injector {
         send(&[Self::key_input(sc, down)]);
     }
 
+    /// Ctrl+V, for files the viewer pasted (just put on the clipboard). A Ctrl the viewer holds
+    /// stays down.
+    pub fn paste(&self) {
+        let held = {
+            let st = self.state.lock().unwrap();
+            st.keys.contains(&0x1D) || st.keys.contains(&0xE01D)
+        };
+        let mut v = Vec::with_capacity(4);
+        if !held {
+            v.push(Self::key_input(0x1D, true));
+        }
+        v.push(Self::key_input(0x2F, true));
+        v.push(Self::key_input(0x2F, false));
+        if !held {
+            v.push(Self::key_input(0x1D, false));
+        }
+        send(&v);
+    }
+
     /// Lifts everything the viewer holds (focus lost, disconnect).
     pub fn release_all(&self) {
         let mut st = self.state.lock().unwrap();

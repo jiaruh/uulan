@@ -1,9 +1,15 @@
 //! Clipboard sync on the host: a message-only window listens for clipboard changes (and owns
-//! what we write, which SetClipboardData requires).
+//! what we write, which SetClipboardData requires). Text goes both ways; files copied here are
+//! announced to the viewer (`ClipFiles`), and files copied on the viewer are offered here as
+//! virtual files (`FileGroupDescriptorW` + `FileContents` `IStream` via `win::clipfiles::OleClip`,
+//! or staged `CF_HDROP` for older viewers).
 
-use crate::win::clipboard::{get_text, sequence, set_text};
+use crate::files::ClipFiles;
+use crate::win::clipboard::{clear, get_text, has_files, sequence, set_files, set_text};
+use crate::win::clipfiles::{is_our_seq, is_writing, ClipLink, OleClip};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, AtomicU64, Ordering::{Relaxed, SeqCst}};
 use std::sync::{Arc, Mutex};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -12,18 +18,38 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const WM_SET_TEXT: u32 = WM_APP + 1;
+const WM_SET_FILES: u32 = WM_APP + 2;
+const TIMER_CLIP_RETRY: usize = 1;
 /// Larger texts are not synced (a TCP message is capped at 1 MiB).
 const MAX_BYTES: usize = 900 * 1024;
 
-#[derive(Default)]
+type Then = Box<dyn FnOnce() + Send>;
+
 pub struct Clipboard {
     hwnd: AtomicIsize,
-    pending: Mutex<Option<String>>,
+    write_gen: AtomicU64,
+    pending: Mutex<Option<(u64, String)>>,
+    pending_files: Mutex<Option<(u64, Vec<PathBuf>, Then)>>,
+    ole: OleClip,
+}
+
+/// What changed on this PC's clipboard.
+pub enum Copied {
+    Text(String),
+    Files(Vec<PathBuf>),
+    ClearFiles,
 }
 
 struct State {
-    send: Box<dyn Fn(String)>,
+    send: Box<dyn Fn(Copied)>,
+    /// Files copied here are announced (the viewer can paste them).
+    files: bool,
     own_seq: u32,
+    last_seen_seq: u32,
+    /// What we wrote last was a staged CF_HDROP file list (older viewer fallback).
+    own_files: bool,
+    /// Last clipboard change we sent to the viewer was a file list.
+    announced_files: bool,
     shared: Arc<Clipboard>,
 }
 
@@ -34,7 +60,10 @@ thread_local! {
 impl Clipboard {
     /// Text from the viewer.
     pub fn apply(&self, text: String) {
-        *self.pending.lock().unwrap() = Some(text);
+        let gen = self.write_gen.fetch_add(1, SeqCst) + 1;
+        self.ole.invalidate();
+        *self.pending_files.lock().unwrap() = None;
+        *self.pending.lock().unwrap() = Some((gen, text));
         let h = self.hwnd.load(Relaxed);
         if h != 0 {
             unsafe {
@@ -43,7 +72,41 @@ impl Clipboard {
         }
     }
 
+    /// Virtual files copied on the viewer: offered on this PC's clipboard via OLE IDataObject.
+    pub fn offer_files(&self, clip: ClipFiles, link: ClipLink) {
+        self.write_gen.fetch_add(1, SeqCst);
+        *self.pending.lock().unwrap() = None;
+        *self.pending_files.lock().unwrap() = None;
+        self.ole.offer(clip, link);
+    }
+
+    /// Withdraws virtual files previously offered from the viewer.
+    pub fn withdraw_files(&self) {
+        self.write_gen.fetch_add(1, SeqCst);
+        *self.pending.lock().unwrap() = None;
+        *self.pending_files.lock().unwrap() = None;
+        self.ole.withdraw();
+    }
+
+    /// Older-viewer fallback: staged files from the viewer put as CF_HDROP, then `then` (Ctrl+V).
+    pub fn paste_files(&self, paths: Vec<PathBuf>, then: Then) {
+        let gen = self.write_gen.fetch_add(1, SeqCst) + 1;
+        self.ole.invalidate();
+        *self.pending.lock().unwrap() = None;
+        *self.pending_files.lock().unwrap() = Some((gen, paths, then));
+        let h = self.hwnd.load(Relaxed);
+        if h != 0 {
+            unsafe {
+                let _ = PostMessageW(HWND(h as *mut _), WM_SET_FILES, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
     pub fn stop(&self) {
+        self.write_gen.fetch_add(1, SeqCst);
+        *self.pending.lock().unwrap() = None;
+        *self.pending_files.lock().unwrap() = None;
+        self.ole.shutdown();
         let h = self.hwnd.swap(0, Relaxed);
         if h != 0 {
             unsafe {
@@ -53,9 +116,17 @@ impl Clipboard {
     }
 }
 
-/// Starts the clipboard thread; `send` gets this PC's new clipboard text.
-pub fn start(send: impl Fn(String) + Send + 'static) -> Arc<Clipboard> {
-    let shared = Arc::new(Clipboard::default());
+/// Starts the clipboard thread; `send` gets this PC's new clipboard text, and the files copied
+/// here when `files` is on.
+pub fn start(files: bool, send: impl Fn(Copied) + Send + 'static) -> Arc<Clipboard> {
+    let ole = OleClip::new(Arc::new(|msg| super::log(format!("clip files: {msg}"))));
+    let shared = Arc::new(Clipboard {
+        hwnd: AtomicIsize::new(0),
+        write_gen: AtomicU64::new(0),
+        pending: Mutex::new(None),
+        pending_files: Mutex::new(None),
+        ole,
+    });
     let s2 = shared.clone();
     let _ = std::thread::Builder::new().name("host-clipboard".into()).spawn(move || unsafe {
         let class = w!("uulan.host.clipboard");
@@ -79,14 +150,26 @@ pub fn start(send: impl Fn(String) + Send + 'static) -> Arc<Clipboard> {
             super::log("clipboard: no message window");
             return;
         };
+        let seq = sequence();
         STATE.with(|st| {
-            *st.borrow_mut() = Some(State { send: Box::new(send), own_seq: sequence(), shared: s2.clone() })
+            *st.borrow_mut() = Some(State {
+                send: Box::new(send),
+                files,
+                own_seq: seq,
+                last_seen_seq: seq,
+                own_files: false,
+                announced_files: false,
+                shared: s2.clone(),
+            })
         });
         s2.hwnd.store(hwnd.0 as isize, Relaxed);
         let _ = AddClipboardFormatListener(hwnd);
-        // Text that arrived before the window existed.
+        // Text / files that arrived before the window existed.
         if s2.pending.lock().unwrap().is_some() {
             let _ = PostMessageW(hwnd, WM_SET_TEXT, WPARAM(0), LPARAM(0));
+        }
+        if s2.pending_files.lock().unwrap().is_some() {
+            let _ = PostMessageW(hwnd, WM_SET_FILES, WPARAM(0), LPARAM(0));
         }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -97,32 +180,100 @@ pub fn start(send: impl Fn(String) + Send + 'static) -> Arc<Clipboard> {
     shared
 }
 
+unsafe fn handle_clipboard_update(hwnd: HWND) {
+    if is_writing() {
+        let _ = SetTimer(hwnd, TIMER_CLIP_RETRY, 10, None);
+        return;
+    }
+    STATE.with(|st| {
+        let mut st = st.borrow_mut();
+        let Some(s) = st.as_mut() else { return };
+        let seq = sequence();
+        if seq == s.own_seq || seq == s.last_seen_seq || is_our_seq(seq) {
+            return;
+        }
+        s.last_seen_seq = seq;
+        s.own_files = false;
+        let files = if s.files && has_files() { crate::win::shell::clipboard_files() } else { Vec::new() };
+        if !files.is_empty() {
+            s.announced_files = true;
+            (s.send)(Copied::Files(files));
+        } else if let Some(t) = get_text(hwnd).filter(|t| !t.is_empty() && t.len() <= MAX_BYTES) {
+            s.announced_files = false;
+            (s.send)(Copied::Text(t));
+        } else if s.announced_files {
+            s.announced_files = false;
+            (s.send)(Copied::ClearFiles);
+        }
+    });
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_CLIPBOARDUPDATE => {
+            handle_clipboard_update(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_CLIP_RETRY => {
+            let _ = KillTimer(hwnd, TIMER_CLIP_RETRY);
+            handle_clipboard_update(hwnd);
+            LRESULT(0)
+        }
+        WM_SET_FILES => {
+            let job = STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                let s = st.as_mut()?;
+                let (gen, paths, then) = s.shared.pending_files.lock().unwrap().take()?;
+                if gen != s.shared.write_gen.load(SeqCst) {
+                    return None;
+                }
+                match set_files(hwnd, &paths) {
+                    Some(seq) => {
+                        s.own_seq = seq;
+                        s.last_seen_seq = seq;
+                        s.own_files = true;
+                        s.announced_files = false;
+                        Some(then)
+                    }
+                    None => {
+                        super::log("paste: can't put the files on the clipboard (held by another program?)");
+                        None
+                    }
+                }
+            });
+            if let Some(then) = job {
+                then();
+            }
+            LRESULT(0)
+        }
+        WM_SET_TEXT => {
             STATE.with(|st| {
-                if let Some(s) = st.borrow().as_ref() {
-                    if sequence() != s.own_seq {
-                        if let Some(t) = get_text(hwnd).filter(|t| !t.is_empty() && t.len() <= MAX_BYTES) {
-                            (s.send)(t);
+                if let Some(s) = st.borrow_mut().as_mut() {
+                    let item = s.shared.pending.lock().unwrap().take();
+                    if let Some((gen, text)) = item {
+                        if gen == s.shared.write_gen.load(SeqCst) {
+                            if let Some(seq) = set_text(hwnd, &text) {
+                                s.own_seq = seq;
+                                s.last_seen_seq = seq;
+                                s.own_files = false;
+                                s.announced_files = false;
+                            }
                         }
                     }
                 }
             });
             LRESULT(0)
         }
-        WM_SET_TEXT => {
+        WM_CLOSE => {
+            // Files the viewer pasted are staged for the session only: don't leave them listed.
             STATE.with(|st| {
-                if let Some(s) = st.borrow_mut().as_mut() {
-                    let text = s.shared.pending.lock().unwrap().take();
-                    if let Some(seq) = text.and_then(|t| set_text(hwnd, &t)) {
-                        s.own_seq = seq;
+                if let Some(s) = st.borrow().as_ref() {
+                    s.shared.ole.withdraw();
+                    if s.own_files && sequence() == s.own_seq {
+                        clear(hwnd);
                     }
                 }
             });
-            LRESULT(0)
-        }
-        WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)
         }

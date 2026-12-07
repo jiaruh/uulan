@@ -16,9 +16,9 @@ use chrome::{Btn, TITLE_H};
 use super::renderer::fit;
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
-    WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PING,
+    WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
 };
-use crate::files::{Dir, FileEvent, FileLink};
+use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use std::path::PathBuf;
 use crate::config::Settings;
 use crate::net::{Client, Closer, Event, InputSender, SessionInfo, Stats};
@@ -30,7 +30,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::*;
@@ -90,10 +90,19 @@ const VIEW_CLASS: windows::core::PCWSTR = w!("uulan.view");
 const VIDEO_CLASS: windows::core::PCWSTR = w!("uulan.video");
 const BAR_CLASS: windows::core::PCWSTR = w!("uulan.bar");
 const EDGE_CLASS: windows::core::PCWSTR = w!("uulan.edge");
+const TIMER_CLIP_RETRY: usize = 4;
 
 enum FileJob {
     Send(Vec<PathBuf>),
+    /// Copied here, pasted in the session (the clipboard's sequence number tells copies apart).
+    Paste(Vec<PathBuf>, u64),
+    /// Copied here on a bidirectional session: announce to the host once FileLink is ready.
+    Announce(crate::files::ClipFiles),
+    /// Copied on the host: offered on this PC's clipboard.
+    Offer(crate::files::ClipFiles),
     Pull,
+    /// 从对方下载…: the window that browses the host's files.
+    Browse,
 }
 
 struct Conn {
@@ -169,6 +178,18 @@ struct Ui {
     menu_open: Cell<bool>,
     clip_seq: Cell<u32>,
     clip_listening: Cell<bool>,
+    /// Files copied on this PC for a bidirectional session, served to the host via FileLink.
+    local_shelf: Arc<crate::files::Shelf>,
+    /// Clipboard sequence number of the last local file copy announced in the current session.
+    announced_file_seq: Cell<Option<u32>>,
+    /// True when the last clipboard announcement sent to the host was a non-empty file clip.
+    announced_files: Cell<bool>,
+    latest_local_clip_id: Cell<u32>,
+    /// 4:4:4 failed to decode or show on this PC: stream 4:2:0 for the rest of this window.
+    no_444: Cell<bool>,
+    /// Virtual file clipboard owner for files copied on the host.
+    ole_clip: super::clipfiles::OleClip,
+    clip_notices: Arc<Mutex<VecDeque<String>>>,
     bar_label: RefCell<String>,
     bar_size: Cell<(i32, i32)>,
     stats_short: RefCell<String>,
@@ -374,6 +395,16 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
         let scale = dpi as f32 / 96.0;
 
         let req = cfg.req;
+        let clip_notices = Arc::new(Mutex::new(VecDeque::new()));
+        let ole_clip = {
+            let notices = clip_notices.clone();
+            let raw_hwnd = hwnd.0 as isize;
+            super::clipfiles::OleClip::new(Arc::new(move |msg| {
+                super::log_crumb(&format!("clip files: {msg}"));
+                notices.lock().unwrap().push_back(msg);
+                post(raw_hwnd, WM_APP_CLIP_NOTICE, 0);
+            }))
+        };
         let ui = Rc::new(Ui {
             hwnd,
             video_wnd,
@@ -424,6 +455,13 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             menu_open: Cell::new(false),
             clip_seq: Cell::new(clipboard::sequence()),
             clip_listening: Cell::new(false),
+            local_shelf: Arc::new(crate::files::Shelf::default()),
+            announced_file_seq: Cell::new(None),
+            announced_files: Cell::new(false),
+            latest_local_clip_id: Cell::new(0),
+            no_444: Cell::new(false),
+            ole_clip,
+            clip_notices,
             bar_label: RefCell::new(String::new()),
             bar_size: Cell::new((0, 0)),
             stats_short: RefCell::new(String::new()),
@@ -658,6 +696,9 @@ impl Ui {
             self.clip_listening.set(info.clipboard);
             self.clip_seq.set(clipboard::sequence());
         }
+        self.announced_file_seq.set(None);
+        self.announced_files.set(false);
+        self.local_shelf.clear();
         self.video.set((info.width, info.height));
         {
             let mut r = self.req.borrow_mut();
@@ -672,6 +713,7 @@ impl Ui {
             input.privacy(true); // the host turned it off with the old session
         }
         *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
+        self.sync_local_files_if_needed();
         self.refresh_cursor();
         self.update_title();
         self.update_bar();
@@ -684,6 +726,14 @@ impl Ui {
         if let Some((_, l)) = self.files.borrow_mut().take() {
             l.close(); // belongs to the old session's token
         }
+        self.file_jobs.borrow_mut().clear();
+        // Files the host copied can't be pasted from this session any more, nor its files browsed.
+        self.ole_clip.withdraw();
+        self.local_shelf.clear();
+        self.announced_file_seq.set(None);
+        self.announced_files.set(false);
+        self.latest_local_clip_id.set(0);
+        super::browse::close();
         *self.shared.audio.lock().unwrap() = None;
         self.buttons.set(0);
     }
@@ -840,10 +890,15 @@ impl Ui {
                     }
                 }
                 Event::Clipboard(text) => {
+                    self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+                    self.ole_clip.invalidate();
                     if let Some(seq) = clipboard::set_text(self.hwnd, &text) {
                         self.clip_seq.set(seq);
+                        self.announced_file_seq.set(None);
+                        self.announced_files.set(false);
                     }
                 }
+                Event::ClipboardFiles(clip) => self.on_host_copied(clip),
                 Event::StreamTargets { .. } => {
                     // Live target_fps / target_kbps are already stored atomically on Stats by tcp-rx.
                 }
@@ -906,6 +961,7 @@ impl Ui {
         let current = self.conn.borrow().as_ref().map(|c| c.gen) == Some(gen);
         match r {
             Ok(link) if current => {
+                link.set_shelf(self.local_shelf.clone());
                 for j in jobs {
                     self.run_file_job(&link, j);
                 }
@@ -929,6 +985,21 @@ impl Ui {
                 if !link.send(paths) {
                     self.set_notice("文件传输连接已断开");
                 }
+            }
+            FileJob::Paste(paths, key) => match link.paste(paths, key) {
+                PasteStart::Sending | PasteStart::Again => {}
+                PasteStart::Busy => self.set_notice("这些文件还在传往对方电脑，传完会自动粘贴"),
+                PasteStart::Closed => self.set_notice("文件传输连接已断开"),
+            },
+            FileJob::Announce(clip) => {
+                if clip.id == self.latest_local_clip_id.get() && self.announced_files.get() {
+                    if let Some(i) = self.input() {
+                        i.clipboard_files(&clip);
+                    }
+                }
+            }
+            FileJob::Offer(clip) => {
+                self.ole_clip.offer(clip, super::clipfiles::ClipLink::Ready(link.clone()));
             }
             FileJob::Pull => {
                 if let Some(i) = self.input() {
@@ -979,18 +1050,89 @@ impl Ui {
         }
     }
 
-    fn on_clipboard_update(&self) {
+    fn announce_local_files(&self, paths: Vec<PathBuf>, seq: u32) {
+        let clip = self.local_shelf.offer(paths);
+        super::log_crumb(&format!(
+            "local clip files: {} ({:?} files, {:?} bytes), clip {}, seq={seq}",
+            clip.label(),
+            clip.files,
+            clip.total,
+            clip.id
+        ));
+        self.announced_file_seq.set(Some(seq));
+        self.announced_files.set(true);
+        self.latest_local_clip_id.set(clip.id);
+        self.file_job(FileJob::Announce(clip));
+    }
+
+    /// Checks whether the local clipboard already holds files not yet announced to this host
+    /// (called right after connecting and whenever the viewer window regains focus).
+    fn sync_local_files_if_needed(&self) {
+        if super::clipfiles::is_writing() {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_CLIP_RETRY, 10, None);
+            }
+            return;
+        }
         let seq = clipboard::sequence();
-        if seq == self.clip_seq.get() {
+        if super::clipfiles::is_our_seq(seq) {
+            return;
+        }
+        let bidir = self.conn.borrow().as_ref().is_some_and(|c| c.info.clipboard && c.info.file_clip_bidir);
+        if !bidir || !self.req.borrow().settings.clipboard || !clipboard::has_files() {
+            return;
+        }
+        if self.announced_file_seq.get() == Some(seq) {
+            return;
+        }
+        let paths = shell::clipboard_files();
+        if !paths.is_empty() {
+            self.clip_seq.set(seq);
+            self.announce_local_files(paths, seq);
+        }
+    }
+
+    fn on_clipboard_update(&self) {
+        if super::clipfiles::is_writing() {
+            unsafe {
+                let _ = SetTimer(self.hwnd, TIMER_CLIP_RETRY, 10, None);
+            }
+            return;
+        }
+        let seq = clipboard::sequence();
+        if seq == self.clip_seq.get() || super::clipfiles::is_our_seq(seq) {
             return; // our own write
         }
         self.clip_seq.set(seq);
-        let enabled = self.conn.borrow().as_ref().is_some_and(|c| c.info.clipboard);
-        if enabled {
-            if let (Some(text), Some(input)) = (clipboard::get_text(self.hwnd), self.input()) {
-                if !text.is_empty() {
-                    input.clipboard(&text);
-                }
+        let (clip_on, bidir) = self
+            .conn
+            .borrow()
+            .as_ref()
+            .map_or((false, false), |c| (c.info.clipboard, c.info.file_clip_bidir));
+        let enabled = clip_on && self.req.borrow().settings.clipboard;
+        if !enabled {
+            return;
+        }
+        if bidir && clipboard::has_files() {
+            let paths = shell::clipboard_files();
+            if !paths.is_empty() {
+                self.announce_local_files(paths, seq);
+                return;
+            }
+        }
+        if let (Some(text), Some(input)) = (clipboard::get_text(self.hwnd), self.input()) {
+            if !text.is_empty() {
+                self.announced_file_seq.set(None);
+                self.announced_files.set(false);
+                input.clipboard(&text);
+                return;
+            }
+        }
+        if bidir && self.announced_files.replace(false) {
+            self.announced_file_seq.set(None);
+            self.local_shelf.clear();
+            if let Some(input) = self.input() {
+                input.clipboard_files(&crate::files::ClipFiles::empty());
             }
         }
     }
@@ -1566,6 +1708,14 @@ impl Ui {
             post(self.hwnd.0 as isize, WM_APP_HOTKEY, sc as usize);
             return true;
         }
+        if !up && self.pastes_files(sc) {
+            let mut sw = self.swallowed.borrow_mut();
+            if !sw.contains(&sc) {
+                sw.push(sc); // its key-up stays here too
+                post(self.hwnd.0 as isize, WM_APP_PASTE, 0);
+            }
+            return true;
+        }
         if (sc == 0x12 || sc == 0x32) && KEY_DIAG.fetch_add(1, Relaxed) < 40 {
             super::log_crumb(&format!(
                 "key diag: sc=0x{sc:02x} vk=0x{:02x} up={up} flags=0x{:x} tracked_mods={} input={}",
@@ -1834,8 +1984,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            ui.active.set((wparam.0 & 0xFFFF) as u32 != WA_INACTIVE);
+            let active = (wparam.0 & 0xFFFF) as u32 != WA_INACTIVE;
+            ui.active.set(active);
             ui.invalidate_title();
+            if active {
+                ui.sync_local_files_if_needed();
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_SIZE => {
@@ -1942,6 +2096,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_SETFOCUS => {
             Ui::resync_mods();
             ui.clip();
+            ui.sync_local_files_if_needed();
             LRESULT(0)
         }
         WM_KILLFOCUS => {
@@ -1960,7 +2115,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == 3 {
+            if wparam.0 == TIMER_CLIP_RETRY {
+                let _ = KillTimer(hwnd, TIMER_CLIP_RETRY);
+                ui.on_clipboard_update();
+                ui.sync_local_files_if_needed();
+            } else if wparam.0 == 3 {
                 let _ = KillTimer(hwnd, 3);
                 ui.send_viewport();
             } else if wparam.0 == 1 {
@@ -2033,6 +2192,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             ui.on_file_events();
             LRESULT(0)
         }
+        WM_APP_PASTE => {
+            ui.on_paste_key();
+            LRESULT(0)
+        }
+        WM_APP_NO_444 => {
+            ui.on_no_444();
+            LRESULT(0)
+        }
+        WM_APP_CLIP_NOTICE => {
+            let msgs: Vec<String> = ui.clip_notices.lock().unwrap().drain(..).collect();
+            for m in msgs {
+                ui.set_notice(&m);
+            }
+            LRESULT(0)
+        }
         WM_DROPFILES => {
             ui.on_drop(shell::dropped(wparam.0));
             LRESULT(0)
@@ -2046,6 +2220,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if ui.clip_listening.get() {
                 clipboard::listen(hwnd, false);
             }
+            ui.ole_clip.shutdown();
+            ui.local_shelf.clear();
             PostQuitMessage(0);
             LRESULT(0)
         }

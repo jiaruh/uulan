@@ -58,6 +58,18 @@ enum P {
     static let flagAudio: UInt8 = 1 << 1
     static let flagClipboard: UInt8 = 1 << 2
     static let flagTelemetry: UInt8 = 1 << 3
+    /// Files copied on either side paste on the other (needs flagClipboard; PROTOCOL.md).
+    static let flagFileClip: UInt8 = 1 << 4
+    /// The viewer may browse this Mac's files and download them (the file connection's FILE_DIR /
+    /// FILE_FETCH, answered in Rust).
+    static let flagFileBrowse: UInt8 = 1 << 5
+    /// Bidirectional virtual file clipboard (C->H as well as H->C; needs flagFileClip).
+    static let flagFileClipBidir: UInt8 = 1 << 6
+    /// 4:4:4 chroma subsampling (HEVC Main 4:4:4 / AYUV).
+    static let flagChroma444: UInt8 = 1 << 7
+    /// Clipboard message formats (the payload's first byte; a payload without one is text).
+    static let clipText: UInt8 = 0
+    static let clipFiles: UInt8 = 1
 
     // UDP
     static let video: UInt8 = 0x10

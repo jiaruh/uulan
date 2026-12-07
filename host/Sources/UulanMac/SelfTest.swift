@@ -1,5 +1,7 @@
+import AppKit
 import CoreGraphics
 import CoreMedia
+import CUulan
 import Darwin
 import Foundation
 import VideoToolbox
@@ -135,14 +137,16 @@ private final class SelfTest {
         return hostSession
     }
 
-    private func params(password pw: String? = nil, port p: UInt16? = nil, hevc: Bool) -> ViewerParams {
+    private func params(password pw: String? = nil, port p: UInt16? = nil, hevc: Bool,
+                        clipboard: Bool = false, chroma444: Bool = false) -> ViewerParams {
         var v = ViewerParams(host: "127.0.0.1", password: pw ?? password)
         v.port = p ?? port
         v.fps = 60
         v.kbps = 20_000
         v.hevc = hevc
         v.audio = true
-        v.clipboard = false
+        v.clipboard = clipboard
+        v.chroma444 = chroma444
         return v
     }
 
@@ -330,6 +334,12 @@ private final class SelfTest {
         let freed = wait(3) { alive() == 0 }
         check(freed, "会话对象释放", freed ? "3 个都释放了" : "还剩 \(alive()) 个")
 
+        // Session D: bidirectional virtual file clipboard loopback (C->H and H->C).
+        runBidirFileClipTest(host: host, hevc: hevc)
+
+        // Session E: HEVC 4:4:4 end-to-end hardware encode & decode loopback.
+        runHevc444Test(host: host, hevc: hevc)
+
         host.server.shutdown()   // flushes the telemetry log
         latency(opts.telemetryLogPath)
         return finish()
@@ -381,6 +391,7 @@ private final class Probe {
     var lastKeyUs: UInt64 = 0
     var cursorShapes = 0
     var sizes: [(Int, Int, UInt32)] = []
+    var clipFiles: [String] = []
     var closed: [String] = []
     let decoder: SelfTestDecoder
 
@@ -412,6 +423,7 @@ private final class Probe {
             lock.lock(); defer { lock.unlock() }
             switch ev {
             case .cursorShape: cursorShapes += 1
+            case let .clipboardFiles(json): clipFiles.append(json)
             case let .streamSize(w, h, first): sizes.append((w, h, first))
             case let .closed(why): closed.append(why)
             default: break
