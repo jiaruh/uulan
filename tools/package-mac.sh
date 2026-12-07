@@ -50,10 +50,27 @@ else
 fi
 codesign --verify --strict $tmp
 
-# Swap in; a running copy keeps its (moved) files until it exits.
-rm -rf $APP.old
-[[ -e $APP ]] && mv $APP $APP.old
-mv $tmp $APP
-rm -rf $APP.old
+# Swap in. For a running app macOS checks Screen Recording against its executable, which must
+# still exist, and the bundle at the path it was launched from, which must carry the same
+# signature identity. Delete the old bundle and the running uulan fails every capture until it
+# is restarted; rename it and put the new one in its place and it keeps working. So a bundle
+# uulan still runs from is kept as dist/.uulan.app.old-* and removed by a later run once unused.
+pids_of() { lsof -t $1/Contents/MacOS/uulan 2>/dev/null | tr '\n' ' ' }
+for stale in $DIST/.uulan.app.old-*(N) $APP.old(N); do
+  if [[ -z $(pids_of $stale) ]]; then rm -rf $stale; fi
+done
+running=
+if [[ -e $APP ]]; then
+  running=$(pids_of $APP)
+  prev=$DIST/.uulan.app.old-$(date +%s)
+  mv $APP $prev
+  mv $tmp $APP
+  if [[ -z $running ]]; then rm -rf $prev; fi
+else
+  mv $tmp $APP
+fi
 cp $BIN $DIST/.uulan.tmp && mv -f $DIST/.uulan.tmp $DIST/uulan
 echo "dist/uulan.app $version ($build), ${UULAN_BUNDLE_ID:-io.github.jizizr.uulan}, $how"
+if [[ -n $running ]]; then
+  echo "uulan (pid ${running% }) still runs the previous build: quit and reopen it to use this one"
+fi
