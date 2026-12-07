@@ -13,6 +13,7 @@ pub(crate) mod d3d11va;
 mod decode_test;
 mod decoder;
 mod hevc;
+pub(crate) mod instance;
 mod renderer;
 pub(crate) mod shell;
 mod window;

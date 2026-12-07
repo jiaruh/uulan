@@ -20,6 +20,9 @@ pub fn app_icon_rgba(size: u32, badge: bool) -> Vec<u8> {
     icon::rgba(size, badge)
 }
 pub use state::{parse_target, AppState, Msg, Page, TrayCmd};
+
+/// Sends to the app's state from any thread (`Launch::on_ready`).
+pub type MsgSender = futures::channel::mpsc::UnboundedSender<Msg>;
 pub use theme::{apply as theme_apply, init as theme_init};
 pub use view::{apply_theme as view_apply_theme, MainView};
 
@@ -80,6 +83,9 @@ pub struct Launch {
     pub connect: Option<SessionRequest>,
     /// Start in the tray / menu bar without opening the main window.
     pub background: bool,
+    /// Called once the app runs, with a way to reach it from other threads (Windows: a later
+    /// launch's command line, win/instance.rs).
+    pub on_ready: Option<Box<dyn FnOnce(MsgSender)>>,
 }
 
 gpui_kit::assets::icon_assets!(ExtraIcons, [Monitor, ScreenShare, Sun, Moon, SunMoon]);
@@ -120,6 +126,7 @@ pub fn run(platform: Platform, mut launch: Launch) {
         gpui_kit::init(cx);
         theme::init(cx);
         let background = launch.background;
+        let on_ready = launch.on_ready.take();
         let state = cx.new(|cx| AppState::new(platform, cx));
         let appearance = state.read(cx).cfg.ui.appearance;
         theme::apply(appearance, cx);
@@ -132,6 +139,9 @@ pub fn run(platform: Platform, mut launch: Launch) {
         }
         #[cfg(any(windows, target_os = "macos"))]
         tray::install(&state, cx);
+        if let Some(f) = on_ready {
+            f(state.read(cx).sender());
+        }
     });
 }
 

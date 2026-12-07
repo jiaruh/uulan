@@ -268,9 +268,16 @@ fn main() {
         }
         return;
     }
+    // Windows: one app per sign-in; a second launch hands its command line to the running one.
+    #[cfg(windows)]
+    let launch_args = args.clone();
     if args.is_empty() || args == ["--background"] {
+        #[cfg(windows)]
+        if !win::instance::claim(&launch_args) {
+            return;
+        }
         let background = !args.is_empty();
-        uulan_ui::run(platform(), uulan_ui::Launch { background, ..Default::default() });
+        uulan_ui::run(platform(), uulan_ui::Launch { background, on_ready: on_ready(), ..Default::default() });
         return;
     }
     let cli = match parse_args(args) {
@@ -287,7 +294,36 @@ fn main() {
         }
         return;
     }
-    uulan_ui::run(platform(), uulan_ui::Launch { connect: Some(cli.req), ..Default::default() });
+    #[cfg(windows)]
+    if !win::instance::claim(&launch_args) {
+        return;
+    }
+    uulan_ui::run(platform(), uulan_ui::Launch { connect: Some(cli.req), on_ready: on_ready(), ..Default::default() });
+}
+
+/// Windows: later launches (Start menu, shortcut, `uulan <host>`) reach this app instead of
+/// starting a second one: no arguments shows the window, a host connects to it.
+#[cfg(windows)]
+fn on_ready() -> Option<Box<dyn FnOnce(uulan_ui::MsgSender)>> {
+    use uulan_ui::{Msg, TrayCmd};
+    Some(Box::new(|tx: uulan_ui::MsgSender| {
+        win::instance::on_launch(move |args| {
+            if args.is_empty() {
+                let _ = tx.unbounded_send(Msg::Tray(TrayCmd::ShowWindow));
+            } else if args == ["--background"] {
+                // Started at sign-in again: it is in the tray already.
+            } else if let Ok(Some(cli)) = parse_args(args) {
+                if !cli.headless {
+                    let _ = tx.unbounded_send(Msg::Connect(cli.req));
+                }
+            }
+        });
+    }))
+}
+
+#[cfg(not(windows))]
+fn on_ready() -> Option<Box<dyn FnOnce(uulan_ui::MsgSender)>> {
+    None
 }
 
 /// What the shared UI needs from this platform.

@@ -30,6 +30,8 @@ pub enum Msg {
     SessionDone(SessionEnd),
     HostStatus(Option<String>),
     Tray(TrayCmd),
+    /// Connect (Windows: `uulan <host>` started while the app was already running).
+    Connect(SessionRequest),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -248,6 +250,8 @@ impl AppState {
             Msg::SessionDone(end) => self.finish(end),
             Msg::HostStatus(p) => self.host_peer = p,
             Msg::Tray(c) => self.tray(c, cx),
+            Msg::Connect(req) if self.running.is_none() => self.start_session(req, true, cx),
+            Msg::Connect(req) => self.set_message(true, format!("已经有一个会话在进行，没有连接 {}", req.addr)),
         }
         cx.notify();
     }
