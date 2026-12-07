@@ -701,8 +701,10 @@ fn video_loop(
     let mut was_hidden = false;
     let mut last_log = Instant::now();
     let mut prev = [0u64; 9];
+    let mut cold_snapshot_tried = false;
+    let mut secure_desktop = false;
     while !ctl.stop.load(Relaxed) {
-        let hevc = enc_slot.as_ref().map_or(false, |e| e.hevc);
+        let (hevc, chroma_444) = enc_slot.as_ref().map_or((false, false), |e| (e.hevc, e.chroma_444));
         // Window-sized stream: re-create the encoder at the new size, continuing the frame ids.
         if ctl.viewport_changed.load(Relaxed) && last_resize.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
             ctl.viewport_changed.store(false, Relaxed);

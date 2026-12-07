@@ -15,6 +15,11 @@ use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::Graphics::Gdi::{
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HGDIOBJ,
+    SRCCOPY,
+};
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 /// NV12 surfaces handed to the encoder in turn (an async encoder may still read the previous ones).
@@ -86,6 +91,8 @@ pub struct Capture {
     rotation: DXGI_MODE_ROTATION,
     /// Our copy of the newest desktop image (the duplication surface must be released quickly).
     src: Option<(ID3D11Texture2D, u32, u32)>,
+    /// True when `src` came from GDI snapshot (already rotated to desktop orientation).
+    src_rotated: bool,
     vp: Option<Vp>,
     pub vendor: u32,
     pub adapter: String,
@@ -122,6 +129,7 @@ impl Capture {
                 retry_at: None,
                 rotation: DXGI_MODE_ROTATION_IDENTITY,
                 src: None,
+                src_rotated: false,
                 vp: None,
                 vendor: desc.VendorId,
                 adapter: String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string(),
@@ -242,6 +250,7 @@ impl Capture {
             self.src = Some((t.unwrap(), d.Width, d.Height));
         }
         self.ctx.CopyResource(&self.src.as_ref().unwrap().0, &tex);
+        self.src_rotated = false;
         let mut now = 0i64;
         let _ = QueryPerformanceCounter(&mut now);
         let age_us = ((now - info.LastPresentTime).max(0) as i128 * 1_000_000 / self.qpc_freq as i128) as u64;
@@ -359,16 +368,19 @@ impl Capture {
         v.VideoProcessorSetStreamSourceRect(&vp, 0, true, Some(&src));
         v.VideoProcessorSetStreamDestRect(&vp, 0, true, Some(&dst));
         v.VideoProcessorSetOutputTargetRect(&vp, false, None);
-        // Desktop Duplication hands out the unrotated scan-out image of a rotated monitor.
-        let rot = match self.rotation {
-            DXGI_MODE_ROTATION_ROTATE90 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_90),
-            DXGI_MODE_ROTATION_ROTATE180 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_180),
-            DXGI_MODE_ROTATION_ROTATE270 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_270),
-            _ => None,
-        };
-        if let Some(r) = rot {
-            v.VideoProcessorSetStreamRotation(&vp, 0, true, r);
+        // Desktop Duplication hands out the unrotated scan-out image of a rotated monitor,
+        // whereas GDI BitBlt already returns the rotated desktop image.
+        if !rotated {
+            let rot = match self.rotation {
+                DXGI_MODE_ROTATION_ROTATE90 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_90),
+                DXGI_MODE_ROTATION_ROTATE180 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_180),
+                DXGI_MODE_ROTATION_ROTATE270 => Some(D3D11_VIDEO_PROCESSOR_ROTATION_270),
+                _ => None,
+            };
+            if let Some(r) = rot {
+                v.VideoProcessorSetStreamRotation(&vp, 0, true, r);
+            }
         }
-        Ok(Vp { _en: en, vp, in_size, out_size, input: input.unwrap(), outs, next: 0 })
+        Ok(Vp { _en: en, vp, in_size, out_size, format, rotated, input: input.unwrap(), outs, next: 0 })
     }
 }
