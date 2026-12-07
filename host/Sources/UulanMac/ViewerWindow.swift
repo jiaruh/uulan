@@ -420,6 +420,25 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
+    /// 从对方下载…: the host's files in a sheet on the viewer window; what is picked comes to Downloads.
+    func browseFiles() {
+        guard !closed, !menuOpen else { return }
+        menuOpen = true
+        releaseKeys()
+        unlockMouse()
+        let sheet = RemoteFilesSheet(viewerId: viewerId, hostName: session.info.hostName, start: browsePath)
+        sheet.onDownload = { [weak self] label in self?.showToast("正在请对方发送\(label)…") }
+        sheet.present(on: window) { [weak self] last in
+            guard let self else { return }
+            self.menuOpen = false
+            self.browsePath = last
+            if !self.closed {
+                self.window.makeFirstResponder(self.view)
+                if self.gameMode && self.window.isKeyWindow { self.lockMouse() }
+            }
+        }
+    }
+
     /// Sends a remote key combo verbatim (press in order, release in reverse), bypassing swapCmdCtrl.
     func sendCombo(_ scancodes: [UInt16]) {
         guard !closed, !scancodes.isEmpty else { return }

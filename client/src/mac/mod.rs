@@ -886,6 +886,7 @@ impl MacSession {
                 self.toast("正在接收对方复制的文件…");
                 self.viewer_cmd("file_pull");
             }
+            FileJob::Browse => self.viewer_cmd("browse_files"),
         }
     }
 

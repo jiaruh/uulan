@@ -810,6 +810,12 @@ struct Entry {
     abs: PathBuf,
     size: u64,
     dir: bool,
+    /// Last modified, ms since 1970 (0 unknown).
+    modified_ms: u64,
+}
+
+fn modified_ms(md: &fs::Metadata) -> u64 {
+    md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Files and folders under `paths`, folders before their contents. Symlinks inside folders are
@@ -829,13 +835,14 @@ fn collect(paths: &[PathBuf], stop: &dyn Fn() -> bool) -> Vec<Entry> {
             }
             let name = k.file_name().to_string_lossy().into_owned();
             let rel = format!("{rel}/{name}");
+            let modified_ms = modified_ms(&md);
             if md.is_dir() {
-                out.push(Entry { rel: rel.clone(), abs: k.path(), size: 0, dir: true });
+                out.push(Entry { rel: rel.clone(), abs: k.path(), size: 0, dir: true, modified_ms });
                 if depth < 64 {
-                    walk(&k.path(), &rel, out, depth + 1);
+                    walk(&k.path(), &rel, out, depth + 1, stop);
                 }
             } else if md.is_file() {
-                out.push(Entry { rel, abs: k.path(), size: md.len(), dir: false });
+                out.push(Entry { rel, abs: k.path(), size: md.len(), dir: false, modified_ms });
             }
         }
     }
@@ -843,11 +850,12 @@ fn collect(paths: &[PathBuf], stop: &dyn Fn() -> bool) -> Vec<Entry> {
     for p in paths {
         let Some(name) = p.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
         let Ok(md) = fs::metadata(p) else { continue };
+        let modified_ms = modified_ms(&md);
         if md.is_dir() {
-            out.push(Entry { rel: name.clone(), abs: p.clone(), size: 0, dir: true });
-            walk(p, &name, &mut out, 1);
+            out.push(Entry { rel: name.clone(), abs: p.clone(), size: 0, dir: true, modified_ms });
+            walk(p, &name, &mut out, 1, stop);
         } else if md.is_file() {
-            out.push(Entry { rel: name, abs: p.clone(), size: md.len(), dir: false });
+            out.push(Entry { rel: name, abs: p.clone(), size: md.len(), dir: false, modified_ms });
         }
     }
     out
@@ -2466,6 +2474,13 @@ mod tests {
         let d = std::env::temp_dir().join(format!("uulan-files-{tag}-{}-{n}", std::process::id()));
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// Names in `d` (to check nothing was left behind).
+    fn listing(d: &Path) -> Vec<String> {
+        let mut v: Vec<String> = fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        v.sort();
+        v
     }
 
     #[test]

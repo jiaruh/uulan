@@ -458,6 +458,7 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "privacy_off": v.session.privacy(false)
         case "file_pull": v.session.filePull()
         case "pick_files": v.pickFiles()
+        case "browse_files": v.browseFiles()
         default: log("viewer: unknown command \(c)")
         }
     }

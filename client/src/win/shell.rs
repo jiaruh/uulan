@@ -30,6 +30,71 @@ pub fn downloads(token: Option<HANDLE>) -> PathBuf {
     }
 }
 
+/// The top level of what the viewer may browse here: the user's home, Desktop, Documents and
+/// Downloads (of `token`'s user; None: this process's), then the drives.
+pub fn browse_places(token: Option<HANDLE>) -> Vec<uulan_core::files::DirEntry> {
+    use uulan_core::files::{place, DirEntry, EntryKind};
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW};
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Profile};
+    let known = |id: &windows::core::GUID| unsafe {
+        let p = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, token.unwrap_or_default()).ok()?;
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as *const _));
+        s.filter(|s| !s.is_empty()).map(PathBuf::from)
+    };
+    let mut out = Vec::new();
+    if let Some(home) = known(&FOLDERID_Profile) {
+        let name = home.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "主文件夹".into());
+        out.extend(place(&name, &home, EntryKind::Place));
+    }
+    for (name, id) in [("桌面", &FOLDERID_Desktop), ("文档", &FOLDERID_Documents), ("下载", &FOLDERID_Downloads)] {
+        if let Some(p) = known(id) {
+            out.extend(place(name, &p, EntryKind::Place));
+        }
+    }
+    let mask = unsafe { GetLogicalDrives() };
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let wroot = HSTRING::from(root.as_str());
+        // DRIVE_REMOVABLE 2, DRIVE_FIXED 3, DRIVE_REMOTE 4, DRIVE_CDROM 5, DRIVE_RAMDISK 6
+        let kind = unsafe { GetDriveTypeW(&wroot) };
+        let default = match kind {
+            2 => "可移动磁盘",
+            3 => "本地磁盘",
+            4 => "网络驱动器",
+            5 => "光驱",
+            6 => "RAM 磁盘",
+            _ => continue,
+        };
+        let mut label = [0u16; 261];
+        let ok = unsafe { GetVolumeInformationW(&wroot, Some(&mut label), None, None, None, None) }.is_ok();
+        let label = if ok { String::from_utf16_lossy(&label[..label.iter().position(|&c| c == 0).unwrap_or(0)]) } else { String::new() };
+        let label = if label.is_empty() { default.to_string() } else { label };
+        out.push(DirEntry { name: format!("{label} ({letter}:)"), path: root, kind: EntryKind::Drive, size: 0, modified_ms: 0 });
+    }
+    out
+}
+
+/// The temp folder of the user `token` belongs to (None: this process's), for files staged to be
+/// pasted: %LOCALAPPDATA%\Temp. A host running as SYSTEM must not use its own (users can't read
+/// it).
+pub fn user_temp(token: Option<HANDLE>) -> PathBuf {
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, token.unwrap_or_default()) {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if !s.is_empty() {
+                return PathBuf::from(s).join("Temp");
+            }
+        }
+    }
+    std::env::temp_dir()
+}
+
 unsafe fn hdrop_paths(h: HDROP) -> Vec<PathBuf> {
     let n = DragQueryFileW(h, u32::MAX, None);
     let mut out = Vec::with_capacity(n as usize);

@@ -559,6 +559,9 @@ impl Handle {
         unsafe {
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if super::browse::pre_translate(&msg) {
+                    continue;
+                }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -1007,7 +1010,73 @@ impl Ui {
                     i.file_pull();
                 }
             }
+            FileJob::Browse => {
+                self.focus_lost();
+                // Popup menus and this window follow the title bar's appearance.
+                let dark = !chrome::title_light();
+                chrome::prepare_menu(false, 96);
+                let host = self.conn.borrow().as_ref().map(|c| c.info.host_name.clone()).unwrap_or_default();
+                let notice = Box::new(|label: String| {
+                    if let Some(ui) = ui() {
+                        ui.set_notice(&format!("正在请对方发送{label}…"));
+                    }
+                });
+                super::browse::open(self.hwnd, link.clone(), &format!("从「{host}」下载"), dark, notice);
+            }
         }
+    }
+
+    /// 从对方下载…: needs a host that answers FILE_DIR.
+    fn browse_files(&self) {
+        let browse = self.conn.borrow().as_ref().map(|c| c.info.file_browse);
+        match browse {
+            Some(true) => self.file_job(FileJob::Browse),
+            Some(false) => self.set_notice("对方的 uulan 版本较旧，不能浏览它的文件；请先更新对方，或在对方电脑上复制文件后用「接收对方复制的文件」"),
+            None => self.set_notice("未连接，无法传输文件"),
+        }
+    }
+
+    /// Files were copied on the host: offered on this PC's clipboard (pasted on demand), or
+    /// withdrawn when `clip.tops` is empty.
+    fn on_host_copied(&self, clip: crate::files::ClipFiles) {
+        let on = self.conn.borrow().as_ref().is_some_and(|c| c.info.file_clip) && self.req.borrow().settings.clipboard;
+        if !on {
+            return;
+        }
+        self.file_jobs.borrow_mut().retain(|j| !matches!(j, FileJob::Offer(_)));
+        if clip.tops.is_empty() {
+            self.ole_clip.withdraw();
+        } else {
+            self.file_job(FileJob::Offer(clip));
+        }
+    }
+
+    /// The paste key goes to the host as a paste of the files copied here (instead of the key),
+    /// only when connected to an older host without bidirectional virtual file clipboard.
+    /// Called from the keyboard hook: quick checks only.
+    fn pastes_files(&self, sc: u16) -> bool {
+        let c = self.conn.borrow();
+        let Some(c) = c.as_ref() else { return false };
+        !c.info.file_clip_bidir
+            && c.info.file_clip
+            && self.req.borrow().settings.clipboard
+            && clipboard::has_files()
+            && c.input.is_paste(sc, c.info.host_os)
+    }
+
+    /// WM_APP_PASTE: send what is on the clipboard to be pasted on the host.
+    fn on_paste_key(&self) {
+        let paths = shell::clipboard_files();
+        if paths.is_empty() {
+            // The clipboard changed meanwhile: let the host paste what it has after all.
+            if let Some(i) = self.input() {
+                i.key(0x2F, true);
+                i.key(0x2F, false);
+            }
+            return;
+        }
+        super::log_crumb(&format!("paste: {} item(s) copied here", paths.len()));
+        self.file_job(FileJob::Paste(paths, clipboard::sequence() as u64));
     }
 
     fn on_file_events(&self) {
