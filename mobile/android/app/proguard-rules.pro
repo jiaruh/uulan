@@ -1,0 +1,3 @@
+-keep class com.uulan.app.core.UulanNative { *; }
+-keep interface com.uulan.app.core.UulanCallback { *; }
+-keepclassmembers class * implements com.uulan.app.core.UulanCallback { *; }

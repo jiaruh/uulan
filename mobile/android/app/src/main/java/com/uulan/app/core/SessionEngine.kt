@@ -1,0 +1,1091 @@
+package com.uulan.app.core
+
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.graphics.Bitmap
+import android.net.Uri
+import android.net.wifi.WifiManager
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.provider.OpenableColumns
+import com.uulan.app.input.Keys
+import com.uulan.app.media.AudioPlayer
+import com.uulan.app.media.DeviceCodecSummary
+import com.uulan.app.media.DeviceCodecs
+import com.uulan.app.media.VideoDecoder
+import com.uulan.app.model.AddressParser
+import com.uulan.app.model.AppConfig
+import com.uulan.app.model.DiscoveredHost
+import com.uulan.app.model.MobileControlPrefs
+import com.uulan.app.model.MobilePrefsStore
+import com.uulan.app.model.RemoteCombo
+import com.uulan.app.model.RemoteDirListing
+import com.uulan.app.model.SavedHost
+import com.uulan.app.model.SessionInfo
+import com.uulan.app.model.StatsSnapshot
+import com.uulan.app.model.StreamSettings
+import com.uulan.app.model.TransferItem
+import com.uulan.app.model.UiConfig
+import com.uulan.app.service.FileTransferService
+import com.uulan.app.service.SessionService
+import com.uulan.app.service.WifiLatency
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
+
+data class RemoteCursor(
+    val id: Int,
+    val hotX: Int,
+    val hotY: Int,
+    val bitmap: Bitmap?,
+)
+
+data class ActiveSessionState(
+    val info: SessionInfo,
+    val host: String,
+    val port: Int,
+    val password: String,
+    val nativeWidth: Int,
+    val nativeHeight: Int,
+    val settings: StreamSettings,
+    val reconnecting: Boolean = false,
+    val privacyOn: Boolean = false,
+    val privacySupported: Boolean = true,
+    val gameMode: Boolean = false,
+    val combos: List<RemoteCombo> = emptyList(),
+    val stats: StatsSnapshot = StatsSnapshot(),
+    val transfers: List<TransferItem> = emptyList(),
+    val notice: String? = null,
+    val streamWidth: Int = info.width,
+    val streamHeight: Int = info.height,
+)
+
+data class MainUiState(
+    val config: AppConfig = AppConfig(),
+    val mobilePrefs: MobileControlPrefs = MobileControlPrefs(),
+    val discovered: List<DiscoveredHost> = emptyList(),
+    val discovering: Boolean = false,
+    val connecting: Boolean = false,
+    val connectError: String? = null,
+    val codecSummary: DeviceCodecSummary? = null,
+    val session: ActiveSessionState? = null,
+)
+
+class SessionEngine private constructor(context: Context) {
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mobileStore = MobilePrefsStore(appContext)
+    private val wifiLatency = WifiLatency(appContext)
+    private val clipboardManager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+
+    // Received files go to Download/uulan. Android 8-9 only allow that with a storage
+    // permission this app doesn't ask for, and Android 10 only with requestLegacyExternalStorage:
+    // when the folder can't be written, the app's own Download folder instead (no permission).
+    private val downloadDir: File = run {
+        val public = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "uulan")
+        public.mkdirs()
+        if (public.isDirectory && public.canWrite()) {
+            public
+        } else {
+            (appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: File(appContext.filesDir, "Download"))
+                .apply { mkdirs() }
+        }
+    }
+
+    private val _state = MutableStateFlow(
+        MainUiState(
+            mobilePrefs = mobileStore.load(),
+        ),
+    )
+    val state: StateFlow<MainUiState> = _state.asStateFlow()
+
+    private val _cursor = MutableStateFlow(RemoteCursor(0, 0, 0, null))
+    val cursor: StateFlow<RemoteCursor> = _cursor.asStateFlow()
+
+    @Volatile var videoDecoder: VideoDecoder? = null
+        private set
+
+    private var audioPlayer: AudioPlayer? = null
+    private val handleRef = AtomicLong(0L)
+    private var activeViewerId: Long = 0L
+    private var fileConnected: Boolean = false
+    private val cursorCache = ConcurrentHashMap<Int, RemoteCursor>()
+    private var statsJob: Job? = null
+    private var noticeJob: Job? = null
+
+    @Volatile private var lastRemoteClipboardText: String? = null
+    @Volatile private var viewportWidth: Int = 0
+    @Volatile private var viewportHeight: Int = 0
+    @Volatile private var closingEpoch: Long = 0L
+    @Volatile private var intentionalClose = false
+
+    private var lastStatFrames = 0L
+    private var lastStatBytes = 0L
+    private var lastStatAt = 0L
+
+    init {
+        scope.launch {
+            runCatching {
+                UulanNative.init(appContext.filesDir.absolutePath, downloadDir.absolutePath)
+                val loadedRaw = AppConfig.fromJsonString(UulanNative.configLoad())
+                val codecs = DeviceCodecs.inspect()
+                val loaded = if (!codecs.hevc444Available && loadedRaw.settings.chroma444) {
+                    val sanitized = loadedRaw.copy(settings = loadedRaw.settings.copy(chroma444 = false))
+                    runCatching { UulanNative.configSave(sanitized.toJsonString()) }
+                    sanitized
+                } else {
+                    loadedRaw
+                }
+                _state.update { it.copy(config = loaded, codecSummary = codecs) }
+                refreshDiscovery()
+            }
+        }
+    }
+
+    fun refreshDiscovery() {
+        if (_state.value.discovering) return
+        _state.update { it.copy(discovering = true) }
+        scope.launch {
+            val wifi = appContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            val lock = runCatching { wifi?.createMulticastLock("uulan:discover") }.getOrNull()
+            runCatching { lock?.acquire() }
+            try {
+                val savedArr = JSONArray().apply {
+                    _state.value.config.hosts.forEach { h ->
+                        put(JSONObject().apply {
+                            put("addr", h.addr)
+                            put("port", h.port)
+                        })
+                    }
+                }.toString()
+                val raw = runCatching { UulanNative.discover(0, savedArr, 800) }.getOrDefault("[]")
+                val list = DiscoveredHost.listFromJson(raw)
+                _state.update { it.copy(discovered = list, discovering = false) }
+            } finally {
+                runCatching { if (lock?.isHeld == true) lock.release() }
+            }
+        }
+    }
+
+    fun hevc444Supported(): Boolean =
+        _state.value.codecSummary?.hevc444Available ?: DeviceCodecs.hasHardwareHevc444()
+
+    private fun sanitizeSettings(
+        settings: StreamSettings,
+        hevc444Available: Boolean = hevc444Supported(),
+    ): StreamSettings = if (hevc444Available || !settings.chroma444) {
+        settings
+    } else {
+        settings.copy(chroma444 = false)
+    }
+
+    fun updateSettings(transform: (StreamSettings) -> StreamSettings) {
+        val nextSettings = sanitizeSettings(transform(_state.value.config.settings))
+        val next = _state.value.config.copy(settings = nextSettings)
+        saveConfig(next)
+    }
+
+    fun updateUiConfig(transform: (UiConfig) -> UiConfig) {
+        val next = _state.value.config.copy(ui = transform(_state.value.config.ui))
+        saveConfig(next)
+    }
+
+    fun updateMobilePrefs(transform: (MobileControlPrefs) -> MobileControlPrefs) {
+        val next = transform(_state.value.mobilePrefs)
+        mobileStore.save(next)
+        _state.update { it.copy(mobilePrefs = next) }
+    }
+
+    fun removeSavedHost(host: SavedHost) {
+        val nextHosts = _state.value.config.hosts.filterNot { it.addr == host.addr && it.port == host.port }
+        saveConfig(_state.value.config.copy(hosts = nextHosts))
+    }
+
+    fun clearConnectError() {
+        _state.update { it.copy(connectError = null) }
+    }
+
+    private fun saveConfig(config: AppConfig) {
+        _state.update { it.copy(config = config) }
+        scope.launch {
+            runCatching { UulanNative.configSave(config.toJsonString()) }
+        }
+    }
+
+    fun savedPasswordFor(addr: String, port: Int): String =
+        _state.value.config.hosts.firstOrNull { it.addr == addr && it.port == port }?.password.orEmpty()
+
+    fun connectEndpoint(
+        rawAddr: String,
+        password: String,
+        rememberPassword: Boolean,
+        hostNameHint: String = "",
+        nativeWidth: Int = 0,
+        nativeHeight: Int = 0,
+        presetSettings: StreamSettings? = null,
+    ) {
+        val parsed = AddressParser.parseHostPort(rawAddr) ?: run {
+            _state.update { it.copy(connectError = "地址格式无效，请使用 IP 或 IP:端口") }
+            return
+        }
+        val baseSettings = sanitizeSettings(presetSettings ?: _state.value.config.settings)
+        val savedDisplayId = _state.value.config.hosts
+            .firstOrNull { it.addr == parsed.host && it.port == parsed.port }?.displayId ?: 0
+        connectInternal(
+            host = parsed.host,
+            port = parsed.port,
+            password = password,
+            rememberPassword = rememberPassword,
+            hostNameHint = hostNameHint,
+            displayId = savedDisplayId,
+            nativeWidth = nativeWidth,
+            nativeHeight = nativeHeight,
+            settings = baseSettings,
+        )
+    }
+
+    private fun connectInternal(
+        host: String,
+        port: Int,
+        password: String,
+        rememberPassword: Boolean,
+        hostNameHint: String,
+        displayId: Int,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        settings: StreamSettings,
+    ) {
+        if (_state.value.connecting) return
+        _state.update { it.copy(connecting = true, connectError = null) }
+
+        scope.launch {
+            val hevcAvail = _state.value.codecSummary?.hevcAvailable ?: DeviceCodecs.hasHardwareHevc()
+            val opened = openConnection(
+                host = host,
+                port = port,
+                password = password,
+                displayId = displayId,
+                nativeWidth = nativeWidth,
+                nativeHeight = nativeHeight,
+                settings = settings,
+                hevcAvailable = hevcAvail,
+                viewportW = viewportWidth,
+                viewportH = viewportHeight,
+            )
+            opened.fold(
+                onSuccess = { (handle, info) ->
+                    val combos = loadCombos(info.hostOs)
+                    val updatedHosts = updateSavedHosts(
+                        existing = _state.value.config.hosts,
+                        host = host,
+                        port = port,
+                        name = info.hostName.ifBlank { hostNameHint.ifBlank { host } },
+                        password = if (rememberPassword) password else savedPasswordFor(host, port),
+                        displayId = info.displayId,
+                        os = info.hostOs,
+                    )
+                    val newConfig = _state.value.config.copy(settings = settings, hosts = updatedHosts)
+                    saveConfig(newConfig)
+
+                    installSession(
+                        handle = handle,
+                        info = info,
+                        host = host,
+                        port = port,
+                        password = password,
+                        nativeWidth = nativeWidth,
+                        nativeHeight = nativeHeight,
+                        settings = settings,
+                        combos = combos,
+                    )
+                    _state.update { it.copy(connecting = false, connectError = null) }
+                    syncLocalClipboardIfChanged()
+                },
+                onFailure = { err ->
+                    _state.update {
+                        it.copy(
+                            connecting = false,
+                            connectError = err.message ?: "连接失败",
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    private fun openConnection(
+        host: String,
+        port: Int,
+        password: String,
+        displayId: Int,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        settings: StreamSettings,
+        hevcAvailable: Boolean,
+        viewportW: Int,
+        viewportH: Int,
+    ): Result<Pair<Long, SessionInfo>> = runCatching {
+        val hevc444Avail = hevc444Supported()
+        val effectiveSettings = sanitizeSettings(settings, hevc444Avail)
+        val baseParamsJson = UulanNative.buildParams(
+            effectiveSettings.toJson().toString(),
+            password,
+            displayId,
+            nativeWidth,
+            nativeHeight,
+            hevcAvailable,
+        )
+        val merged = runCatching { JSONObject(baseParamsJson) }.getOrElse {
+            JSONObject(
+                effectiveSettings.toConnectParamsJson(
+                    host = host,
+                    port = port,
+                    password = password,
+                    displayId = displayId,
+                    nativeWidth = nativeWidth,
+                    nativeHeight = nativeHeight,
+                    hevcAvailable = hevcAvailable,
+                    viewportW = viewportW,
+                    viewportH = viewportH,
+                ),
+            )
+        }.apply {
+            put("host", host)
+            put("port", port)
+            put("password", password)
+            put("display_id", displayId)
+            put("viewport_w", viewportW)
+            put("viewport_h", viewportH)
+        }
+        val handle = UulanNative.netConnect(merged.toString())
+        val infoRaw = UulanNative.netInfo(handle)
+        val info = SessionInfo.fromJson(infoRaw) ?: run {
+            UulanNative.netClose(handle)
+            UulanNative.netFree(handle)
+            error("无法解析会话握手信息")
+        }
+        handle to info
+    }
+
+    private fun installSession(
+        handle: Long,
+        info: SessionInfo,
+        host: String,
+        port: Int,
+        password: String,
+        nativeWidth: Int,
+        nativeHeight: Int,
+        settings: StreamSettings,
+        combos: List<RemoteCombo>,
+    ) {
+        teardownMediaAndNet()
+        intentionalClose = false
+        val epoch = ++closingEpoch
+        handleRef.set(handle)
+        activeViewerId = info.token.toLong() and 0xFFFFFFFFL
+        fileConnected = false
+        cursorCache.clear()
+        _cursor.value = RemoteCursor(0, 0, 0, null)
+        lastStatFrames = 0L
+        lastStatBytes = 0L
+        lastStatAt = SystemClock.elapsedRealtime()
+
+        val decoder = VideoDecoder(
+            onRequestKeyframe = { throttled ->
+                val h = handleRef.get()
+                if (h != 0L) UulanNative.netRequestKeyframe(h, throttled)
+            },
+            onSize = { w, h ->
+                _state.update { s ->
+                    val sess = s.session ?: return@update s
+                    s.copy(
+                        session = sess.copy(
+                            streamWidth = w,
+                            streamHeight = h,
+                            stats = sess.stats.copy(width = w, height = h),
+                        ),
+                    )
+                }
+            },
+        ).apply {
+            configureStream(info.hevc, info.fps)
+        }
+        videoDecoder = decoder
+
+        if (info.audio && settings.audio) {
+            audioPlayer = AudioPlayer(handle)
+        }
+
+        UulanNative.viewerBindNet(activeViewerId, handle)
+        val callback = object : UulanCallback {
+            override fun onFrame(data: java.nio.ByteBuffer, frameId: Int, isKey: Boolean) {
+                if (handleRef.get() != handle) return
+                videoDecoder?.enqueueFrame(data, frameId, isKey, info.hevc, info.fps)
+            }
+
+            override fun onEvent(kind: Int, a: Int, b: Int, c: Int, d: Int, e: Int, data: ByteArray?) {
+                if (handleRef.get() != handle) return
+                handleEvent(kind, a, b, c, d, e, data, epoch)
+            }
+
+            override fun onClosed() {
+                // Handled by EV_CLOSED or explicit close.
+            }
+        }
+        UulanNative.netStart(handle, callback)
+
+        _state.update {
+            it.copy(
+                session = ActiveSessionState(
+                    info = info,
+                    host = host,
+                    port = port,
+                    password = password,
+                    nativeWidth = nativeWidth,
+                    nativeHeight = nativeHeight,
+                    settings = settings,
+                    combos = combos,
+                    stats = StatsSnapshot(
+                        width = info.width,
+                        height = info.height,
+                        codecLabel = info.codecLabel,
+                        fps = info.fps,
+                    ),
+                ),
+            )
+        }
+
+        mainHandler.post {
+            SessionService.start(appContext, info.hostName.ifBlank { host })
+            wifiLatency.hold(true)
+        }
+        startStatsPolling(handle)
+    }
+
+    private fun startStatsPolling(handle: Long) {
+        statsJob?.cancel()
+        statsJob = scope.launch {
+            val out = LongArray(3)
+            while (handleRef.get() == handle) {
+                delay(500)
+                if (handleRef.get() != handle) break
+                if (UulanNative.netStats(handle, out)) {
+                    val now = SystemClock.elapsedRealtime()
+                    val dtMs = (now - lastStatAt).coerceAtLeast(1L)
+                    val dFrames = (out[0] - lastStatFrames).coerceAtLeast(0L)
+                    val dBytes = (out[1] - lastStatBytes).coerceAtLeast(0L)
+                    val fps = if (lastStatAt > 0L) ((dFrames * 1000.0) / dtMs).toInt() else 0
+                    val mbps = if (lastStatAt > 0L) (dBytes * 8.0) / (dtMs * 1000.0) else 0.0
+                    lastStatFrames = out[0]
+                    lastStatBytes = out[1]
+                    lastStatAt = now
+                    val rttMs = (out[2] / 1000L).toInt()
+                    val decMs = videoDecoder?.decodeMs ?: 0.0
+                    _state.update { s ->
+                        val sess = s.session ?: return@update s
+                        s.copy(
+                            session = sess.copy(
+                                stats = sess.stats.copy(
+                                    width = sess.streamWidth,
+                                    height = sess.streamHeight,
+                                    codecLabel = sess.info.codecLabel,
+                                    fps = fps,
+                                    rttMs = rttMs,
+                                    mbps = mbps,
+                                    decodeMs = decMs,
+                                ),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun handleEvent(
+        kind: Int,
+        a: Int,
+        b: Int,
+        c: Int,
+        d: Int,
+        e: Int,
+        data: ByteArray?,
+        epoch: Long,
+    ) {
+        when (kind) {
+            UulanNative.EV_CURSOR_SHAPE -> {
+                if (data == null || d <= 0 || e <= 0 || data.size < d * e * 4) return
+                val pixels = IntArray(d * e)
+                var idx = 0
+                for (i in pixels.indices) {
+                    val blue = data[idx].toInt() and 0xFF
+                    val green = data[idx + 1].toInt() and 0xFF
+                    val red = data[idx + 2].toInt() and 0xFF
+                    val alpha = data[idx + 3].toInt() and 0xFF
+                    pixels[i] = (alpha shl 24) or (red shl 16) or (green shl 8) or blue
+                    idx += 4
+                }
+                val bmp = Bitmap.createBitmap(pixels, d, e, Bitmap.Config.ARGB_8888)
+                val cur = RemoteCursor(id = a, hotX = b, hotY = c, bitmap = bmp)
+                cursorCache[a] = cur
+                _cursor.value = cur
+            }
+
+            UulanNative.EV_CURSOR_SET -> {
+                cursorCache[a]?.let { _cursor.value = it }
+            }
+
+            UulanNative.EV_CLIPBOARD -> {
+                val text = data?.toString(Charsets.UTF_8) ?: return
+                lastRemoteClipboardText = text
+                mainHandler.post {
+                    runCatching {
+                        clipboardManager?.setPrimaryClip(ClipData.newPlainText("uulan", text))
+                    }
+                }
+            }
+
+            UulanNative.EV_PRIVACY -> {
+                val on = a == UulanNative.PRIVACY_ON
+                val supported = a != UulanNative.PRIVACY_UNSUPPORTED
+                _state.update { s ->
+                    val sess = s.session ?: return@update s
+                    s.copy(session = sess.copy(privacyOn = on, privacySupported = supported))
+                }
+                val msg = when (a) {
+                    UulanNative.PRIVACY_ON -> "已开启隐私屏"
+                    UulanNative.PRIVACY_OFF -> "已关闭隐私屏"
+                    else -> "被控端系统不支持隐私屏"
+                }
+                showNotice(msg)
+            }
+
+            UulanNative.EV_STREAM_SIZE -> {
+                if (a > 0 && b > 0) {
+                    _state.update { s ->
+                        val sess = s.session ?: return@update s
+                        s.copy(session = sess.copy(streamWidth = a, streamHeight = b))
+                    }
+                }
+            }
+
+            UulanNative.EV_NOTICE -> {
+                val msg = data?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() } ?: return
+                showNotice(msg)
+            }
+
+            UulanNative.EV_TRANSFER -> {
+                val json = data?.toString(Charsets.UTF_8) ?: "[]"
+                val items = TransferItem.listFromJson(json)
+                _state.update { s ->
+                    val sess = s.session ?: return@update s
+                    s.copy(session = sess.copy(transfers = items))
+                }
+                val activeDetail = items.firstOrNull()?.let { "${it.title} ${it.detail}" }.orEmpty()
+                mainHandler.post {
+                    FileTransferService.update(appContext, items.isNotEmpty(), activeDetail)
+                }
+            }
+
+            UulanNative.EV_CLOSED -> {
+                if (intentionalClose || closingEpoch != epoch) return
+                val reason = data?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() } ?: "连接已断开"
+                disconnect(reason)
+            }
+        }
+    }
+
+    fun showNotice(message: String) {
+        _state.update { s ->
+            val sess = s.session ?: return@update s
+            s.copy(session = sess.copy(notice = message))
+        }
+        noticeJob?.cancel()
+        noticeJob = scope.launch {
+            delay(3000)
+            _state.update { s ->
+                val sess = s.session ?: return@update s
+                if (sess.notice == message) s.copy(session = sess.copy(notice = null)) else s
+            }
+        }
+    }
+
+    fun reconnectWith(
+        newSettings: StreamSettings? = null,
+        newDisplayId: Int? = null,
+        pendingNotice: String = "正在应用新设置…",
+        doneNotice: String = "已应用新设置",
+    ) {
+        val current = _state.value.session ?: return
+        if (current.reconnecting) return
+        val prevSettings = current.settings
+        val prevDisplayId = current.info.displayId
+        val targetSettings = sanitizeSettings(newSettings ?: prevSettings)
+        val targetDisplayId = newDisplayId ?: prevDisplayId
+        val wasPrivacy = current.privacyOn
+
+        _state.update { s ->
+            val sess = s.session ?: return@update s
+            s.copy(session = sess.copy(reconnecting = true, notice = pendingNotice))
+        }
+
+        scope.launch {
+            intentionalClose = true
+            teardownMediaAndNet()
+            val hevcAvail = _state.value.codecSummary?.hevcAvailable ?: DeviceCodecs.hasHardwareHevc()
+            val res = openConnection(
+                host = current.host,
+                port = current.port,
+                password = current.password,
+                displayId = targetDisplayId,
+                nativeWidth = current.nativeWidth,
+                nativeHeight = current.nativeHeight,
+                settings = targetSettings,
+                hevcAvailable = hevcAvail,
+                viewportW = viewportWidth,
+                viewportH = viewportHeight,
+            )
+            res.fold(
+                onSuccess = { (newHandle, newInfo) ->
+                    val combos = loadCombos(newInfo.hostOs)
+                    val updatedHosts = updateSavedHosts(
+                        existing = _state.value.config.hosts,
+                        host = current.host,
+                        port = current.port,
+                        name = newInfo.hostName,
+                        password = savedPasswordFor(current.host, current.port),
+                        displayId = newInfo.displayId,
+                        os = newInfo.hostOs,
+                    )
+                    saveConfig(_state.value.config.copy(settings = targetSettings, hosts = updatedHosts))
+                    installSession(
+                        handle = newHandle,
+                        info = newInfo,
+                        host = current.host,
+                        port = current.port,
+                        password = current.password,
+                        nativeWidth = current.nativeWidth,
+                        nativeHeight = current.nativeHeight,
+                        settings = targetSettings,
+                        combos = combos,
+                    )
+                    if (wasPrivacy) {
+                        UulanNative.netPrivacy(newHandle, true)
+                    }
+                    showNotice(doneNotice)
+                },
+                onFailure = {
+                    // Automatic rollback to last working parameters.
+                    val rollback = openConnection(
+                        host = current.host,
+                        port = current.port,
+                        password = current.password,
+                        displayId = prevDisplayId,
+                        nativeWidth = current.nativeWidth,
+                        nativeHeight = current.nativeHeight,
+                        settings = prevSettings,
+                        hevcAvailable = hevcAvail,
+                        viewportW = viewportWidth,
+                        viewportH = viewportHeight,
+                    )
+                    rollback.fold(
+                        onSuccess = { (rbHandle, rbInfo) ->
+                            val combos = loadCombos(rbInfo.hostOs)
+                            installSession(
+                                handle = rbHandle,
+                                info = rbInfo,
+                                host = current.host,
+                                port = current.port,
+                                password = current.password,
+                                nativeWidth = current.nativeWidth,
+                                nativeHeight = current.nativeHeight,
+                                settings = prevSettings,
+                                combos = combos,
+                            )
+                            if (wasPrivacy) UulanNative.netPrivacy(rbHandle, true)
+                            showNotice("新设置无法生效，已恢复原设置")
+                        },
+                        onFailure = { err ->
+                            disconnect(err.message ?: "重连失败")
+                        },
+                    )
+                },
+            )
+        }
+    }
+
+    fun disconnect(errorReason: String? = null) {
+        intentionalClose = true
+        teardownMediaAndNet()
+        _state.update {
+            it.copy(
+                session = null,
+                connecting = false,
+                connectError = errorReason,
+            )
+        }
+        mainHandler.post {
+            wifiLatency.hold(false)
+            SessionService.stop(appContext)
+            FileTransferService.update(appContext, false)
+        }
+    }
+
+    private fun teardownMediaAndNet() {
+        statsJob?.cancel()
+        statsJob = null
+        val h = handleRef.getAndSet(0L)
+        val vid = activeViewerId
+        activeViewerId = 0L
+        fileConnected = false
+        audioPlayer?.stop()
+        audioPlayer = null
+        videoDecoder?.stop()
+        videoDecoder = null
+        if (vid != 0L) {
+            runCatching { UulanNative.viewerFileClose(vid) }
+        }
+        if (h != 0L) {
+            runCatching { UulanNative.netClose(h) }
+            runCatching { UulanNative.netFree(h) }
+        }
+    }
+
+    // ---- Foreground / visibility / viewport ----
+
+    fun onAppForeground(foreground: Boolean) {
+        val h = handleRef.get()
+        if (h != 0L) {
+            UulanNative.netVisible(h, foreground)
+            if (foreground) {
+                UulanNative.netRequestKeyframe(h, false)
+                syncLocalClipboardIfChanged()
+            } else {
+                UulanNative.netReleaseAll(h)
+            }
+        }
+        wifiLatency.hold(foreground && h != 0L)
+    }
+
+    fun updateViewport(w: Int, h: Int) {
+        viewportWidth = w
+        viewportHeight = h
+        val handle = handleRef.get()
+        if (handle != 0L && w > 0 && h > 0) {
+            UulanNative.netViewport(handle, w, h)
+        }
+    }
+
+    // ---- Input helpers ----
+
+    fun sendKey(scancode: Int, down: Boolean) {
+        val h = handleRef.get()
+        if (h != 0L) UulanNative.netKey(h, scancode, down)
+    }
+
+    fun sendCombo(scancodes: List<Int>) {
+        val h = handleRef.get()
+        if (h == 0L) return
+        for (code in scancodes) UulanNative.netKey(h, code, true)
+        for (code in scancodes.reversed()) UulanNative.netKey(h, code, false)
+    }
+
+    fun sendText(text: String) {
+        val h = handleRef.get()
+        if (h == 0L || text.isEmpty()) return
+        for (ch in text) {
+            val mapped = Keys.forChar(ch)
+            if (mapped != null) {
+                val (code, shift) = mapped
+                if (shift) UulanNative.netKey(h, Keys.SHIFT, true)
+                UulanNative.netKey(h, code, true)
+                UulanNative.netKey(h, code, false)
+                if (shift) UulanNative.netKey(h, Keys.SHIFT, false)
+            } else {
+                // Non-ASCII text (e.g. Chinese IME): sync via clipboard and paste.
+                UulanNative.netClipboard(h, text)
+                val pasteMod = if (_state.value.session?.info?.hostOs == UulanNative.OS_MAC) Keys.WIN else Keys.CTRL
+                UulanNative.netKey(h, pasteMod, true)
+                UulanNative.netKey(h, 0x2F, true) // V
+                UulanNative.netKey(h, 0x2F, false)
+                UulanNative.netKey(h, pasteMod, false)
+                return
+            }
+        }
+    }
+
+    fun sendMouseMove(xU16: Int, yU16: Int) {
+        val h = handleRef.get()
+        if (h != 0L) UulanNative.netMouseMove(h, xU16.coerceIn(0, 65535), yU16.coerceIn(0, 65535))
+    }
+
+    fun sendMouseRelative(dx: Int, dy: Int) {
+        val h = handleRef.get()
+        if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netMouseRelative(h, dx, dy)
+    }
+
+    fun sendMouseButton(button: Int, down: Boolean, xU16: Int, yU16: Int, here: Boolean = false) {
+        val h = handleRef.get()
+        if (h != 0L) {
+            UulanNative.netMouseButton(
+                h,
+                button,
+                down,
+                xU16.coerceIn(0, 65535),
+                yU16.coerceIn(0, 65535),
+                here,
+            )
+        }
+    }
+
+    fun sendScroll(dx: Int, dy: Int) {
+        val h = handleRef.get()
+        if (h != 0L && (dx != 0 || dy != 0)) UulanNative.netScroll(h, dx, dy)
+    }
+
+    fun releaseAllInput() {
+        val h = handleRef.get()
+        if (h != 0L) UulanNative.netReleaseAll(h)
+    }
+
+    fun requestKeyframe(throttled: Boolean = false) {
+        val h = handleRef.get()
+        if (h != 0L) UulanNative.netRequestKeyframe(h, throttled)
+    }
+
+    fun togglePrivacy() {
+        val sess = _state.value.session ?: return
+        val h = handleRef.get()
+        if (h != 0L) UulanNative.netPrivacy(h, !sess.privacyOn)
+    }
+
+    fun toggleGameMode() {
+        val sess = _state.value.session ?: return
+        val next = !sess.gameMode
+        _state.update { s ->
+            val cur = s.session ?: return@update s
+            s.copy(session = cur.copy(gameMode = next))
+        }
+        if (next && !sess.settings.cursorInVideo) {
+            reconnectWith(newSettings = sess.settings.copy(cursorInVideo = true))
+        } else {
+            showNotice(if (next) "已开启游戏模式" else "已关闭游戏模式")
+        }
+    }
+
+    fun toggleShowStats() {
+        val next = !_state.value.config.settings.showStats
+        updateSettings { it.copy(showStats = next) }
+        _state.update { s ->
+            val sess = s.session ?: return@update s
+            s.copy(session = sess.copy(settings = sess.settings.copy(showStats = next)))
+        }
+    }
+
+    fun toggleSwapCtrlCmd() {
+        val next = !_state.value.config.settings.swapCtrlCmd
+        updateSettings { it.copy(swapCtrlCmd = next) }
+        _state.update { s ->
+            val sess = s.session ?: return@update s
+            s.copy(session = sess.copy(settings = sess.settings.copy(swapCtrlCmd = next)))
+        }
+    }
+
+    fun updateEdgePos(pos: Float) {
+        val clamped = pos.coerceIn(0f, 1f)
+        updateSettings { it.copy(edgePos = clamped) }
+        _state.update { s ->
+            val sess = s.session ?: return@update s
+            s.copy(session = sess.copy(settings = sess.settings.copy(edgePos = clamped)))
+        }
+    }
+
+    // ---- Clipboard & File Transfer ----
+
+    fun syncLocalClipboardIfChanged() {
+        val h = handleRef.get()
+        val sess = _state.value.session ?: return
+        if (h == 0L || !sess.info.clipboard) return
+        mainHandler.post {
+            val clip = clipboardManager?.primaryClip ?: return@post
+            if (clip.itemCount == 0) return@post
+            val text = clip.getItemAt(0).coerceToText(appContext)?.toString() ?: return@post
+            if (text.isNotEmpty() && text != lastRemoteClipboardText) {
+                lastRemoteClipboardText = text
+                scope.launch {
+                    val cur = handleRef.get()
+                    if (cur != 0L) UulanNative.netClipboard(cur, text)
+                }
+            }
+        }
+    }
+
+    fun sendClipboardText(text: String) {
+        val h = handleRef.get()
+        if (h == 0L || text.isEmpty()) return
+        lastRemoteClipboardText = text
+        scope.launch {
+            UulanNative.netClipboard(h, text)
+            showNotice("已发送剪贴板文本")
+        }
+    }
+
+    fun pullRemoteClipboardFiles() {
+        val h = handleRef.get()
+        if (h == 0L) return
+        scope.launch {
+            if (!ensureFileConnection()) return@launch
+            UulanNative.netFilePull(h)
+            showNotice("正在接收对方复制的文件…")
+        }
+    }
+
+    private fun ensureFileConnection(): Boolean {
+        val sess = _state.value.session ?: return false
+        val vid = activeViewerId
+        if (vid == 0L) return false
+        if (fileConnected) return true
+        val err = UulanNative.viewerFileConnect(vid, sess.host, sess.port, sess.info.token)
+        return if (err == null) {
+            fileConnected = true
+            true
+        } else {
+            showNotice(err)
+            false
+        }
+    }
+
+    suspend fun listRemoteDir(path: String, showHidden: Boolean = false): RemoteDirListing {
+        val vid = activeViewerId
+        if (vid == 0L) return RemoteDirListing(error = "会话未连接")
+        if (!ensureFileConnection()) return RemoteDirListing(error = "无法建立文件连接")
+        val raw = UulanNative.filesListDir(vid, path, showHidden)
+        return RemoteFileEntryListing.parse(raw)
+    }
+
+    fun downloadRemoteFiles(paths: List<String>) {
+        if (paths.isEmpty()) return
+        scope.launch {
+            if (!ensureFileConnection()) return@launch
+            val vid = activeViewerId
+            val arr = JSONArray().apply { paths.forEach { put(it) } }.toString()
+            if (UulanNative.filesDownload(vid, arr)) {
+                showNotice("已开始下载到 Download/uulan")
+            } else {
+                showNotice("下载请求失败")
+            }
+        }
+    }
+
+    fun sendUris(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        scope.launch {
+            if (!ensureFileConnection()) return@launch
+            val stageRoot = File(appContext.cacheDir, "uulan-send/${UUID.randomUUID()}").apply { mkdirs() }
+            val stagedPaths = ArrayList<String>()
+            for (uri in uris) {
+                val name = resolveDisplayName(uri) ?: "file_${stagedPaths.size}"
+                val target = File(stageRoot, name)
+                val ok = runCatching {
+                    appContext.contentResolver.openInputStream(uri)?.use { input ->
+                        target.outputStream().use { output -> input.copyTo(output) }
+                    }
+                }.isSuccess
+                if (ok && target.exists()) {
+                    stagedPaths.add(target.absolutePath)
+                }
+            }
+            if (stagedPaths.isEmpty()) {
+                showNotice("无法读取所选文件")
+                return@launch
+            }
+            val arr = JSONArray().apply { stagedPaths.forEach { put(it) } }.toString()
+            if (UulanNative.filesSend(activeViewerId, arr)) {
+                showNotice("正在发送 ${stagedPaths.size} 个文件…")
+            } else {
+                showNotice("发送文件失败")
+            }
+        }
+    }
+
+    fun cancelAllTransfers() {
+        val vid = activeViewerId
+        if (vid != 0L) {
+            scope.launch {
+                UulanNative.filesCancelAll(vid)
+            }
+        }
+    }
+
+    fun downloadDirPath(): String = downloadDir.absolutePath
+
+    private fun resolveDisplayName(uri: Uri): String? {
+        runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return c.getString(idx)?.replace('/', '_')
+                }
+            }
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')?.replace('/', '_')
+    }
+
+    private fun loadCombos(hostOs: Int): List<RemoteCombo> {
+        val raw = runCatching { UulanNative.combos(hostOs) }.getOrNull()
+        val parsed = if (!raw.isNullOrBlank()) RemoteCombo.listFromJson(raw) else emptyList()
+        return parsed.ifEmpty { RemoteCombo.fallbackForHostOs(hostOs) }
+    }
+
+    private fun updateSavedHosts(
+        existing: List<SavedHost>,
+        host: String,
+        port: Int,
+        name: String,
+        password: String,
+        displayId: Int,
+        os: Int,
+    ): List<SavedHost> {
+        val nowSec = System.currentTimeMillis() / 1000L
+        val entry = SavedHost(
+            addr = host,
+            port = port,
+            name = name,
+            password = password,
+            displayId = displayId,
+            lastUsed = nowSec,
+            os = os,
+        )
+        return listOf(entry) + existing.filterNot { it.addr == host && it.port == port }.take(19)
+    }
+
+    companion object {
+        @Volatile private var instance: SessionEngine? = null
+
+        fun get(context: Context): SessionEngine =
+            instance ?: synchronized(this) {
+                instance ?: SessionEngine(context).also { instance = it }
+            }
+    }
+}
+
+private object RemoteFileEntryListing {
+    fun parse(raw: String): RemoteDirListing = com.uulan.app.model.RemoteFileEntry.parseListing(raw)
+}

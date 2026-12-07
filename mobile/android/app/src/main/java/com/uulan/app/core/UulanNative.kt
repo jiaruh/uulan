@@ -1,0 +1,151 @@
+package com.uulan.app.core
+
+/**
+ * Callbacks invoked from native threads (`udp-rx` for frames, `viewer-events` for events).
+ */
+interface UulanCallback {
+    /** [data] is a direct buffer over native memory, valid during this call only: copy it out. */
+    fun onFrame(data: java.nio.ByteBuffer, frameId: Int, isKey: Boolean)
+
+    fun onEvent(kind: Int, a: Int, b: Int, c: Int, d: Int, e: Int, data: ByteArray?)
+
+    fun onClosed()
+}
+
+/**
+ * JNI bridge to `libuulan_mobile.so` (`crates/mobile-ffi`).
+ */
+object UulanNative {
+    init {
+        System.loadLibrary("uulan_mobile")
+    }
+
+    const val EV_CURSOR_SHAPE = 1
+    const val EV_CURSOR_SET = 2
+    const val EV_CLIPBOARD = 3
+    const val EV_PRIVACY = 4
+    const val EV_STREAM_SIZE = 5
+    const val EV_CLOSED = 6
+    const val EV_CLIPBOARD_FILES = 7
+    const val EV_NOTICE = 8
+    const val EV_TRANSFER = 9
+
+    const val OS_MAC = 0
+    const val OS_WINDOWS = 1
+
+    const val PRIVACY_OFF = 0
+    const val PRIVACY_ON = 1
+    const val PRIVACY_UNSUPPORTED = 2
+
+    const val BUTTON_LEFT = 0
+    const val BUTTON_RIGHT = 1
+    const val BUTTON_MIDDLE = 2
+    const val BUTTON_X1 = 3
+    const val BUTTON_X2 = 4
+
+    @JvmStatic external fun init(dataDir: String, downloadDir: String)
+
+    @JvmStatic external fun discover(port: Int, savedJson: String?, timeoutMs: Int): String
+
+    @JvmStatic external fun configLoad(): String
+
+    @JvmStatic external fun configSave(json: String): Boolean
+
+    @JvmStatic external fun combos(hostOs: Int): String
+
+    @JvmStatic external fun streamOptions(): String
+
+    @JvmStatic external fun buildParams(
+        settingsJson: String,
+        password: String,
+        displayId: Int,
+        nativeW: Int,
+        nativeH: Int,
+        hevcAvailable: Boolean,
+    ): String
+
+    @JvmStatic external fun netConnect(paramsJson: String): Long
+
+    @JvmStatic external fun netInfo(handle: Long): String
+
+    @JvmStatic external fun netStart(handle: Long, callback: UulanCallback)
+
+    @JvmStatic external fun netClose(handle: Long)
+
+    @JvmStatic external fun netFree(handle: Long)
+
+    @JvmStatic external fun netKey(handle: Long, scancode: Int, down: Boolean)
+
+    @JvmStatic external fun netIsPaste(handle: Long, scancode: Int): Boolean
+
+    @JvmStatic external fun netMouseMove(handle: Long, x: Int, y: Int)
+
+    @JvmStatic external fun netMouseRelative(handle: Long, dx: Int, dy: Int)
+
+    @JvmStatic external fun netMouseButton(
+        handle: Long,
+        button: Int,
+        down: Boolean,
+        x: Int,
+        y: Int,
+        here: Boolean,
+    )
+
+    @JvmStatic external fun netScroll(handle: Long, dx: Int, dy: Int)
+
+    @JvmStatic external fun netReleaseAll(handle: Long)
+
+    @JvmStatic external fun netClipboard(handle: Long, text: String)
+
+    @JvmStatic external fun netClipboardFiles(handle: Long, clipJson: String)
+
+    @JvmStatic external fun netWithdrawClipboardFiles(handle: Long)
+
+    @JvmStatic external fun netViewport(handle: Long, w: Int, h: Int)
+
+    @JvmStatic external fun netVisible(handle: Long, visible: Boolean)
+
+    @JvmStatic external fun netPrivacy(handle: Long, on: Boolean)
+
+    @JvmStatic external fun netFilePull(handle: Long)
+
+    @JvmStatic external fun netRequestKeyframe(handle: Long, throttled: Boolean)
+
+    /** Writes `[frames, bytes, rttUs]` into [outStats] (length >= 3). */
+    @JvmStatic external fun netStats(handle: Long, outStats: LongArray): Boolean
+
+    /** Writes `[rate, channels]` into [outFmt] (length >= 2). */
+    @JvmStatic external fun netAudioFormat(handle: Long, outFmt: IntArray): Boolean
+
+    /** Fills up to [n] interleaved samples into [outPcm]; returns number of real samples. */
+    @JvmStatic external fun netAudioPop(handle: Long, outPcm: ShortArray, n: Int, prebufferMs: Int): Int
+
+    @JvmStatic external fun clipDecode(data: ByteArray): String?
+
+    /** Returns null on success, or error message on failure. */
+    @JvmStatic external fun viewerFileConnect(viewer: Long, host: String, port: Int, token: Int): String?
+
+    @JvmStatic external fun viewerFileClose(viewer: Long)
+
+    @JvmStatic external fun viewerBindNet(viewer: Long, handle: Long)
+
+    @JvmStatic external fun viewerOfferFiles(viewer: Long, pathsJson: String): String?
+
+    @JvmStatic external fun viewerClearFiles(viewer: Long)
+
+    @JvmStatic external fun filesListDir(viewer: Long, path: String, hidden: Boolean): String
+
+    @JvmStatic external fun filesDownload(viewer: Long, pathsJson: String): Boolean
+
+    @JvmStatic external fun filesSend(viewer: Long, pathsJson: String): Boolean
+
+    @JvmStatic external fun filesFetch(viewer: Long, clip: Int): String
+
+    @JvmStatic external fun filesListClip(viewer: Long, clip: Int): String
+
+    @JvmStatic external fun filesCancelRecv(viewer: Long): Boolean
+
+    @JvmStatic external fun filesCancelAll(viewer: Long): Boolean
+
+    @JvmStatic external fun filesTransferStatus(viewer: Long): String
+}
