@@ -105,8 +105,11 @@ impl AssetSource for AppAssets {
 }
 
 /// Runs the GPUI application until the user quits.
-pub fn run(platform: Platform, launch: Launch) {
-    let app = gpui_kit::application().with_assets(AppAssets);
+pub fn run(platform: Platform, mut launch: Launch) {
+    // Quit only through AppState::quit (tray 「退出」, or closing the main window with 「关闭窗口时留在
+    // 托盘」 off). GPUI's default on Windows quits once the last window is closed, which ended the app
+    // (and the host in it) even with that setting on, and left no tray icon to reopen it from.
+    let app = gpui_kit::application().with_assets(AppAssets).with_quit_mode(QuitMode::Explicit);
     // macOS: clicking the Dock icon (or launching again) brings the main window back.
     app.on_reopen(|cx| {
         if let Some(state) = cx.try_global::<StateGlobal>().map(|g| g.0.clone()) {
