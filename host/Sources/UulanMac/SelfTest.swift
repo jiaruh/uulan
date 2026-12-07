@@ -323,12 +323,12 @@ private final class SelfTest {
         }
 
         // Every ViewerSession is freed once its connection threads have ended.
-        weak let wa = a, wb = b, wc = c
+        let alive = { [weak a, weak b, weak c] in [a, b, c].compactMap { $0 }.count }
         a = nil
         b = nil
         c = nil
-        let freed = wait(3) { wa == nil && wb == nil && wc == nil }
-        check(freed, "会话对象释放", freed ? "3 个都释放了" : "还剩 \([wa, wb, wc].compactMap { $0 }.count) 个")
+        let freed = wait(3) { alive() == 0 }
+        check(freed, "会话对象释放", freed ? "3 个都释放了" : "还剩 \(alive()) 个")
 
         host.server.shutdown()   // flushes the telemetry log
         latency(opts.telemetryLogPath)
