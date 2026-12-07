@@ -1,5 +1,6 @@
 package com.uulan.app.ui
 
+import android.os.SystemClock
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -51,6 +52,8 @@ fun SessionScreen(
     var railWidthPx by remember { mutableIntStateOf(0) }
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
     var surfaceRef by remember { mutableStateOf<SessionSurfaceView?>(null) }
+    // When back last opened the controls: another back within BACK_AGAIN_MS disconnects.
+    var backOpenedAt by remember { mutableLongStateOf(0L) }
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
 
@@ -67,7 +70,13 @@ fun SessionScreen(
     }
 
     BackHandler {
+        val now = SystemClock.uptimeMillis()
         when {
+            showControlSidebar && backOpenedAt != 0L && now - backOpenedAt < BACK_AGAIN_MS -> {
+                backOpenedAt = 0L
+                showControlSidebar = false
+                engine.disconnect()
+            }
             showControlSidebar -> showControlSidebar = false
             showFilesSheet -> showFilesSheet = false
             showCombosSheet -> showCombosSheet = false
@@ -76,7 +85,11 @@ fun SessionScreen(
                 surfaceRef?.showSoftKeyboard(false)
             }
             showKeyboardBar -> showKeyboardBar = false
-            else -> showControlSidebar = true
+            else -> {
+                showControlSidebar = true
+                backOpenedAt = now
+                engine.showNotice("再返回一次断开连接")
+            }
         }
     }
 
@@ -296,3 +309,6 @@ fun SessionScreen(
         )
     }
 }
+
+/** How soon a second back gesture must follow the one that opened the controls to disconnect. */
+private const val BACK_AGAIN_MS = 2000L
