@@ -5,7 +5,9 @@
 //!
 //! A handle lives from `uulan_net_connect` to `uulan_net_free`. `uulan_net_close` ends the
 //! session; the handle stays valid (input is then dropped) until Swift frees it. Callbacks come
-//! from two threads of ours; `release` is called once both are done, after which none follow.
+//! from two threads of ours: frames from `udp-rx` (the receive thread itself, so the frame
+//! callback must not block), events from `viewer-events`. `release` is called once both are
+//! done, after which none follow.
 
 use serde_json::{json, Value};
 use std::ffi::{c_char, c_void, CStr, CString};
@@ -21,7 +23,8 @@ pub struct NetSession {
     stats: Arc<Stats>,
     audio: Arc<AudioQueue>,
     closer: Mutex<Option<Closer>>,
-    rx: Mutex<Option<(Receiver<Frame>, Receiver<Event>)>>,
+    /// Until `uulan_net_start`. Frames go to the sink; the channel is not used.
+    rx: Mutex<Option<(FrameSinkSlot, Receiver<Event>)>>,
     totals: Mutex<Totals>,
 }
 
@@ -143,7 +146,7 @@ pub unsafe extern "C" fn uulan_net_connect(params: *const c_char, err: *mut *mut
                 stats: c.stats,
                 audio: c.audio,
                 closer: Mutex::new(Some(c.closer)),
-                rx: Mutex::new(Some((c.frames, c.events))),
+                rx: Mutex::new(Some((c.frame_sink, c.events))),
                 totals: Mutex::new(Totals::default()),
             }))
         }
@@ -174,7 +177,8 @@ pub unsafe extern "C" fn uulan_net_info(h: *const NetSession) -> *mut c_char {
 }
 
 /// Starts video and the callbacks (once). Frames: access units in decode order, from a
-/// keyframe on; `data` is valid during the call only.
+/// keyframe on; `data` is valid during the call only. The frame callback runs on the receive
+/// thread: copy the data and queue it, nothing that waits.
 #[no_mangle]
 pub unsafe extern "C" fn uulan_net_start(
     h: *const NetSession,
@@ -185,33 +189,28 @@ pub unsafe extern "C" fn uulan_net_start(
 ) {
     let s = &*h;
     let ctx = Arc::new(Ctx { ptr: ctx, release });
-    let Some((frames, events)) = s.rx.lock().unwrap().take() else {
+    let Some((frame_sink, events)) = s.rx.lock().unwrap().take() else {
         return; // started before (or closed): `release` runs as `ctx` drops here
     };
     {
+        // On `udp-rx`, which holds `ctx` from here until it ends (the session closed).
         let ctx = ctx.clone();
         let stats = s.stats.clone();
-        let spawned = std::thread::Builder::new().name("viewer-frames".into()).spawn(move || {
-            net::raise_thread_priority();
-            for f in frames.iter() {
-                // The host re-sized the stream: from frame `first` on it has the new size.
-                let ps = stats.pending_size.load(Relaxed);
-                if ps != 0 && (f.id.wrapping_sub(ps as u32) as i32) >= 0 {
-                    let (w, hh) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
-                    on_event(ctx.ptr, EV_STREAM_SIZE, w, hh, ps as u32, 0, 0, std::ptr::null(), 0);
-                    let _ = stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
-                }
-                on_frame(ctx.ptr, f.data.as_ptr(), f.data.len(), f.id, f.key);
-                // Handed to the display layer (it decodes and shows asynchronously).
-                stats.record_rendered();
-                if let Some(c) = f.capture_us {
-                    stats.record_end_to_end(net::now_us().saturating_sub(c));
-                }
+        frame_sink.set(Box::new(move |f: Frame| {
+            // The host re-sized the stream: from frame `first` on it has the new size.
+            let ps = stats.pending_size.load(Relaxed);
+            if ps != 0 && (f.id.wrapping_sub(ps as u32) as i32) >= 0 {
+                let (w, hh) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
+                on_event(ctx.ptr, EV_STREAM_SIZE, w, hh, ps as u32, 0, 0, std::ptr::null(), 0);
+                let _ = stats.pending_size.compare_exchange(ps, 0, Relaxed, Relaxed);
             }
-        });
-        if let Err(e) = spawned {
-            log(&format!("viewer: no frame thread: {e}"));
-        }
+            on_frame(ctx.ptr, f.data.as_ptr(), f.data.len(), f.id, f.key);
+            // Handed to the display layer (it decodes and shows asynchronously).
+            stats.record_rendered();
+            if let Some(c) = f.capture_us {
+                stats.record_end_to_end(net::now_us().saturating_sub(c));
+            }
+        }));
     }
     {
         let ctx = ctx.clone();

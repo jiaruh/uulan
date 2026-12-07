@@ -98,7 +98,8 @@ final class ViewerSession {
     let params: ViewerParams
     let info: ViewerInfo
 
-    /// Video access units in decode order, starting at a keyframe (frame thread).
+    /// Video access units in decode order, starting at a keyframe. Called on the connection's
+    /// receive thread: queue the frame and return, never wait (NACK timing runs on that thread).
     var onFrame: ((VideoFrame) -> Void)?
     /// Control events (event thread).
     var onEvent: ((ViewerEvent) -> Void)?

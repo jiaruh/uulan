@@ -608,6 +608,9 @@ final class UdpServer {
         let txPaceUs = txDoneUs > txStartUs ? txDoneUs - txStartUs : 0
         lastFrameId = job.frameId
         lastSendUs = txDoneUs
+        // The viewer then knows the whole frame is sent and NACKs a lost last fragment at once,
+        // not a frame interval later when the next frame shows up.
+        sendHeartbeat()
 
         statsLock.lock()
         statFrames += 1
@@ -618,6 +621,7 @@ final class UdpServer {
         statsLock.unlock()
     }
 
+    /// U_HEARTBEAT with the last frame sent: right after each frame, and every 20 ms when idle.
     private func sendHeartbeat() {
         lock.lock()
         let addr = clientAddr

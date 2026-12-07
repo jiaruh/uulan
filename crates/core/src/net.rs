@@ -716,12 +716,34 @@ impl InputSender {
     }
 }
 
+/// Called on `udp-rx` with each complete frame, in place of sending it to `Client::frames`.
+/// It must not block: it runs between packets, and the NACK timers run on that thread. The Mac
+/// viewer only copies the frame and queues it for its display layer; going through the channel
+/// to a thread of its own cost it a wake-up per frame, which on a busy Mac now and then took
+/// several ms.
+pub type FrameSink = Box<dyn FnMut(Frame) + Send>;
+
+/// Where a consumer puts its FrameSink; `udp-rx` takes it with the next frame. Set it before
+/// `signal_video_ready`, so no frame goes to the channel first.
+#[derive(Clone, Default)]
+pub struct FrameSinkSlot(Arc<Mutex<Option<FrameSink>>>);
+
+impl FrameSinkSlot {
+    pub fn set(&self, sink: FrameSink) {
+        *self.0.lock().unwrap() = Some(sink);
+    }
+    fn take(&self) -> Option<FrameSink> {
+        self.0.lock().unwrap().take()
+    }
+}
+
 pub struct Client {
     pub info: SessionInfo,
     pub input: Arc<InputSender>,
     pub stats: Arc<Stats>,
     pub audio: Arc<AudioQueue>,
     pub frames: Receiver<Frame>,
+    pub frame_sink: FrameSinkSlot,
     pub events: Receiver<Event>,
     pub closer: Closer,
 }
@@ -857,7 +879,6 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let stats = Arc::new(Stats::default());
     stats.target_fps.store(info.fps.max(1), Relaxed);
     stats.target_kbps.store(info.bitrate_kbps, Relaxed);
-    let clock = Arc::new(ClockSync::default());
     let audio = Arc::new(AudioQueue::default());
     let stop = Arc::new(AtomicBool::new(false));
     let closer = Closer { stop: stop.clone(), tcp: tcp.try_clone()? };
@@ -897,7 +918,6 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     });
 
     let (ev_tx, ev_rx) = channel();
-    let (frame_tx, frame_rx) = channel();
 
     {
         let mut tcp = tcp;
@@ -948,42 +968,11 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         })?;
     }
 
-    {
-        let rx = UdpRx {
-            sock: udp,
-            host: host_udp,
-            token: info.token,
-            telemetry_enabled: info.telemetry,
-            telem_seq: 0,
-            frames: BTreeMap::new(),
-            next: None,
-            max_seen: 0,
-            waiting_key: false,
-            first_video_us: 0,
-            first_activity_us: 0,
-            hello_sent: false,
-            last_hello: 0,
-            last_ping: 0,
-            last_telemetry: 0,
-            last_tick: 0,
-            rtt_us: 0,
-            last_rx_us: 0,
-            alive_at_rx: 0,
-            repair_us: 0,
-            last_delivered: 0,
-            tx: frame_tx,
-            input: input.clone(),
-            stats: stats.clone(),
-            clock: clock.clone(),
-            audio: audio.clone(),
-            stop,
-            drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
-            rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
-        };
-        std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
-    }
+    let (rx, frame_rx) = UdpRx::new(udp, host_udp, info.token, info.telemetry, input.clone(), audio.clone(), stop);
+    let frame_sink = rx.sink_slot.clone();
+    std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
 
-    Ok(Client { info, input, stats, audio, frames: frame_rx, events: ev_rx, closer })
+    Ok(Client { info, input, stats, audio, frames: frame_rx, frame_sink, events: ev_rx, closer })
 }
 
 fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
@@ -1117,6 +1106,12 @@ struct UdpRx {
     frames: BTreeMap<u32, Asm>,
     next: Option<u32>,
     max_seen: u32,
+    /// Highest frame the host has finished sending (U_HEARTBEAT: hosts send one right after each
+    /// frame, and every 20 ms when idle). Whatever of it is still missing was lost, not still on
+    /// the wire, so it is NACKed at once instead of when the next frame shows up.
+    sent_through: u32,
+    /// Run `tick` now rather than at the next 1 ms (a heartbeat reported a frame still missing).
+    tick_now: bool,
     waiting_key: bool,
     first_video_us: u64,
     first_activity_us: u64,
@@ -1138,6 +1133,9 @@ struct UdpRx {
     /// sends its backlog first, so repairs take several RTTs and retrying sooner duplicates them.
     repair_us: u64,
     tx: Sender<Frame>,
+    sink_slot: FrameSinkSlot,
+    /// Taken from `sink_slot`: complete frames go here instead of to `tx`.
+    sink: Option<FrameSink>,
     input: Arc<InputSender>,
     stats: Arc<Stats>,
     clock: Arc<ClockSync>,
@@ -1151,6 +1149,56 @@ struct UdpRx {
 const ALIVE_GAP_US: u64 = 2000;
 
 impl UdpRx {
+    /// The receive side of a session (`run` it on a thread of its own) and where its frames go
+    /// unless a FrameSink is set.
+    fn new(
+        sock: UdpSocket,
+        host: SocketAddr,
+        token: u32,
+        telemetry_enabled: bool,
+        input: Arc<InputSender>,
+        audio: Arc<AudioQueue>,
+        stop: Arc<AtomicBool>,
+    ) -> (Self, Receiver<Frame>) {
+        let (tx, frames) = channel();
+        let rx = UdpRx {
+            sock,
+            host,
+            token,
+            telemetry_enabled,
+            telem_seq: 0,
+            frames: BTreeMap::new(),
+            next: None,
+            max_seen: 0,
+            sent_through: 0,
+            tick_now: false,
+            waiting_key: false,
+            first_video_us: 0,
+            first_activity_us: 0,
+            hello_sent: false,
+            last_hello: 0,
+            last_ping: 0,
+            last_telemetry: 0,
+            last_tick: 0,
+            rtt_us: 0,
+            last_rx_us: 0,
+            alive_at_rx: 0,
+            repair_us: 0,
+            last_delivered: 0,
+            tx,
+            sink_slot: FrameSinkSlot::default(),
+            sink: None,
+            stats: input.stats.clone(),
+            input,
+            clock: Arc::new(ClockSync::default()),
+            audio,
+            stop,
+            drop_rate: std::env::var("UULAN_DROP").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 100.0,
+            rng: 0x9E37_79B9_7F4A_7C15 ^ now_us(),
+        };
+        (rx, frames)
+    }
+
     fn alive_now(&self, now: u64) -> u64 {
         if self.last_rx_us == 0 {
             now
@@ -1289,7 +1337,8 @@ impl UdpRx {
             let now = now_us();
             let recv_us = t_recv.saturating_sub(loop_end);
             let mut work_us = now.saturating_sub(t_recv);
-            if now.saturating_sub(self.last_tick) >= 1000 {
+            if now.saturating_sub(self.last_tick) >= 1000 || self.tick_now {
+                self.tick_now = false;
                 self.last_tick = now;
                 self.tick(now);
                 let t = now_us();
@@ -1366,6 +1415,11 @@ impl UdpRx {
                         self.first_activity_us = now_us();
                     }
                     self.max_seen = self.max_seen.max(last);
+                    if last > self.sent_through {
+                        self.sent_through = last;
+                        // A frame up to `last` is not delivered yet: some of it was lost.
+                        self.tick_now = self.next.is_some_and(|n| n <= last);
+                    }
                 }
             }
             _ => {}
@@ -1497,7 +1551,16 @@ impl UdpRx {
         }
         self.stats.record_frame_rx();
         self.last_delivered = id;
-        let _ = self.tx.send(Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack });
+        let f = Frame { id, key: a.key, data, capture_us, first_pkt_us, assembled_us, had_nack };
+        if self.sink.is_none() {
+            self.sink = self.sink_slot.take();
+        }
+        match &mut self.sink {
+            Some(sink) => sink(f),
+            None => {
+                let _ = self.tx.send(f);
+            }
+        }
     }
 
     fn tick(&mut self, now: u64) {
@@ -1552,10 +1615,10 @@ impl UdpRx {
 
         // NACK only fragments that are really lost. A big frame is paced over several ms, so
         // "not here yet" means lost only when (a) a later fragment of the same frame arrived at
-        // least one tick ago (a hole), (b) a later frame has started (the host sends frames in
-        // order), or (c) the frame stopped making progress. NACKing packets still on the wire
-        // doubled the traffic of every large frame and made the loss look like 50-80 %.
-        // Retries and stalls count link-alive time.
+        // least one tick ago (a hole), (b) the host said it has sent the whole frame or a later
+        // frame has started (it sends frames in order), or (c) the frame stopped making
+        // progress. NACKing packets still on the wire doubled the traffic of every large frame
+        // and made the loss look like 50-80 %. Retries and stalls count link-alive time.
         let alive = self.alive_now(now);
         let rtt = self.rtt_us.max(1000);
         let retry = (2 * rtt).max(4000).max(self.repair_us * 3 / 2).min(60_000);
@@ -1566,14 +1629,16 @@ impl UdpRx {
             if a.complete() {
                 continue;
             }
-            // A newer frame has started, so this one's fragments should all be here — unless it
-            // is being repaired: retransmissions are still arriving behind newer frames.
+            // The host said it has sent all of this frame / a newer frame has started.
+            let sent = *id <= self.sent_through;
             let newer = *id < max_seen;
-            let overtaken = newer && a.last_nack == 0;
+            // Either way all its fragments went out, so one still missing that was never NACKed
+            // is lost (one NACKed has its own retry timer). Not in a frame NACKed whole: its
+            // resent fragments are still arriving behind newer frames, none marked as NACKed.
+            let all_out = (sent || newer) && !a.whole_frame_missed;
             if a.count == 0 {
                 // Known to exist (a later frame or the heartbeat said so) but nothing arrived.
-                if newer
-                    && now.saturating_sub(a.first_seen) >= 3000
+                if (sent || newer && now.saturating_sub(a.first_seen) >= 3000)
                     && (a.last_nack == 0 || alive.saturating_sub(a.last_nack) >= retry)
                 {
                     a.whole_frame_missed = true;
@@ -1584,7 +1649,7 @@ impl UdpRx {
                 continue;
             }
             let stalled = alive.saturating_sub(a.last_rx_alive.max(a.first_alive)) >= tail_stall;
-            let limit = if overtaken || stalled { a.count } else { a.prev_hi };
+            let limit = if all_out || stalled { a.count } else { a.prev_hi };
             a.prev_hi = a.hi;
             let mut missing = Vec::new();
             let mut newly = 0u32;
@@ -1667,6 +1732,178 @@ impl UdpRx {
                     self.stats.record_drop_net(1);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TOKEN: u32 = 7;
+
+    /// A receiver whose host is a socket of the test's: its NACKs arrive there.
+    fn receiver() -> (UdpRx, UdpSocket, Receiver<Frame>) {
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // Loopback packets arrive through the kernel's input thread, not during `send_to`.
+        host.set_read_timeout(Some(Duration::from_millis(20))).unwrap();
+        let stats = Arc::new(Stats::default());
+        stats.video_ready.store(true, Relaxed);
+        let input = Arc::new(InputSender {
+            tcp: Mutex::new(channel().0),
+            udp: UdpSocket::bind("127.0.0.1:0").unwrap(),
+            host_udp: host.local_addr().unwrap(),
+            token: TOKEN,
+            seq: AtomicU32::new(0),
+            pressed: Mutex::new(HashMap::new()),
+            stats,
+            last_kf_req_us: AtomicU64::new(0),
+            swap_ctrl_cmd: AtomicBool::new(false),
+        });
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default());
+        (rx, host, frames)
+    }
+
+    fn video(fid: u32, idx: u16, count: u16, key: bool) -> Vec<u8> {
+        let mut w = Writer::with_capacity(24 + 100);
+        w.udp_header(U_VIDEO, key as u8, TOKEN).u32(fid).u16(idx).u16(count).u64(0);
+        w.0.extend_from_slice(&[0x55; 100]);
+        w.0
+    }
+
+    fn heartbeat(fid: u32) -> Vec<u8> {
+        let mut w = Writer::with_capacity(12);
+        w.udp_header(U_HEARTBEAT, 0, TOKEN).u32(fid);
+        w.0
+    }
+
+    /// As `run` does: a packet, then a tick if one is due now.
+    fn recv(rx: &mut UdpRx, p: &[u8]) {
+        rx.handle(p);
+        if std::mem::take(&mut rx.tick_now) {
+            rx.tick(now_us());
+        }
+    }
+
+    /// The NACKs the host got (waits 20 ms for more): (frame, fragments; empty = the whole frame).
+    fn nacks(host: &UdpSocket) -> Vec<(u32, Vec<u16>)> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 2048];
+        while let Ok(n) = host.recv(&mut buf) {
+            let mut r = Reader::new(&buf[..n]);
+            let (_, Some(ty), _, _) = (r.u16(), r.u8(), r.u8(), r.u32()) else { continue };
+            if ty == U_NACK {
+                let (fid, count) = (r.u32().unwrap(), r.u16().unwrap());
+                out.push((fid, (0..count).map(|_| r.u16().unwrap()).collect()));
+            }
+        }
+        out
+    }
+
+    /// Keyframe 1 delivered; the session is streaming.
+    fn streaming() -> (UdpRx, UdpSocket, Receiver<Frame>) {
+        let (mut rx, host, frames) = receiver();
+        recv(&mut rx, &video(1, 0, 1, true));
+        rx.tick(now_us());
+        assert_eq!(frames.try_recv().unwrap().id, 1);
+        nacks(&host);
+        (rx, host, frames)
+    }
+
+    #[test]
+    fn frame_end_heartbeat_nacks_a_lost_last_fragment_at_once() {
+        let (mut rx, host, _frames) = streaming();
+        recv(&mut rx, &video(2, 0, 3, false));
+        recv(&mut rx, &video(2, 1, 3, false));
+        rx.tick(now_us());
+        assert_eq!(nacks(&host), vec![], "fragment 2 may still be on the wire");
+        recv(&mut rx, &heartbeat(2));
+        assert_eq!(nacks(&host), vec![(2, vec![2])]);
+    }
+
+    #[test]
+    fn frame_end_heartbeat_nacks_a_frame_lost_whole() {
+        let (mut rx, host, _frames) = streaming();
+        recv(&mut rx, &heartbeat(2));
+        assert_eq!(nacks(&host), vec![(2, vec![])]);
+    }
+
+    #[test]
+    fn frame_end_heartbeat_also_covers_a_frame_already_being_repaired() {
+        let (mut rx, host, _frames) = streaming();
+        for i in [0, 2] {
+            recv(&mut rx, &video(2, i, 6, false));
+        }
+        rx.tick(now_us());
+        recv(&mut rx, &video(2, 3, 6, false));
+        rx.tick(now_us());
+        assert_eq!(nacks(&host), vec![(2, vec![1])], "a hole below what arrived a tick ago");
+        recv(&mut rx, &video(2, 4, 6, false));
+        recv(&mut rx, &heartbeat(2));
+        // Fragment 1 waits for its retry timer; the lost last one goes out now.
+        assert_eq!(nacks(&host), vec![(2, vec![5])]);
+    }
+
+    #[test]
+    fn frame_resent_whole_is_not_nacked_again_while_it_arrives() {
+        let (mut rx, host, _frames) = streaming();
+        recv(&mut rx, &heartbeat(2));
+        assert_eq!(nacks(&host), vec![(2, vec![])]);
+        // Its resent fragments come in one by one, behind newer frames.
+        recv(&mut rx, &video(2, 0, 3, false));
+        recv(&mut rx, &heartbeat(3));
+        rx.tick(now_us());
+        assert!(nacks(&host).iter().all(|(id, _)| *id != 2));
+    }
+
+    #[test]
+    fn frame_sink_takes_frames_in_place_of_the_channel() {
+        let (mut rx, _host, frames) = receiver();
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let g = got.clone();
+        rx.sink_slot.set(Box::new(move |f: Frame| g.lock().unwrap().push(f.id)));
+        recv(&mut rx, &video(1, 0, 1, true));
+        rx.tick(now_us());
+        recv(&mut rx, &video(2, 0, 2, false));
+        recv(&mut rx, &video(2, 1, 2, false));
+        assert_eq!(*got.lock().unwrap(), vec![1, 2]);
+        assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
+    fn clipboard_files_event_round_trip() {
+        let clip = crate::files::ClipFiles {
+            id: 9,
+            tops: vec![("报告.pdf".into(), false), ("目录".into(), true)],
+            files: Some(3),
+            total: Some(5u64 << 30),
+        };
+        let encoded = clip.encode();
+        match parse_event(T_CLIPBOARD, &encoded) {
+            Some(Event::ClipboardFiles(c)) => assert_eq!(c, clip),
+            other => panic!("unexpected event: {}", other.is_some()),
+        }
+        let empty = crate::files::ClipFiles::empty();
+        match parse_event(T_CLIPBOARD, &empty.encode()) {
+            Some(Event::ClipboardFiles(c)) => assert!(c.tops.is_empty() && c.id == 0),
+            _ => panic!("expected empty ClipboardFiles"),
+        }
+        // F_FILE_CLIP_BIDIR and F_CHROMA_444 are distinct Hello flag bits.
+        let all = [
+            F_CURSOR_IN_VIDEO,
+            F_AUDIO,
+            F_CLIPBOARD,
+            F_TELEMETRY,
+            F_FILE_CLIP,
+            F_FILE_BROWSE,
+            F_FILE_CLIP_BIDIR,
+            F_CHROMA_444,
+        ];
+        let mut combined = 0u8;
+        for f in all {
+            assert_eq!(combined & f, 0);
+            combined |= f;
         }
     }
 }

@@ -584,14 +584,18 @@ impl Sender {
             self.udp.backlog.fetch_sub(unsent, Relaxed);
         }
         self.last_frame_id = e.frame_id;
-        self.last_send = Some(Instant::now());
+        // The viewer then knows the whole frame is sent and NACKs a lost last fragment at once,
+        // not a frame interval later when the next frame shows up.
+        self.heartbeat();
         let s = &self.udp.stats;
         s.frames.fetch_add(1, Relaxed);
         s.bytes.fetch_add(total as u64, Relaxed);
         s.cap_to_tx_sum_us.fetch_add(tx_start.saturating_sub(e.capture_us), Relaxed);
     }
 
+    /// U_HEARTBEAT with the last frame sent: right after each frame, and every 20 ms when idle.
     fn heartbeat(&mut self) {
+        self.last_send = Some(Instant::now());
         let (Some(to), cur) = self.udp.target() else { return };
         if cur == 0 {
             return;
@@ -599,6 +603,5 @@ impl Sender {
         let mut w = Writer::with_capacity(12);
         w.udp_header(U_HEARTBEAT, 0, cur).u32(self.last_frame_id);
         self.udp.send_raw(&w.0, to);
-        self.last_send = Some(Instant::now());
     }
 }

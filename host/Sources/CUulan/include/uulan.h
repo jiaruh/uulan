@@ -1,7 +1,7 @@
 // C functions the Rust app (client/, which links UulanMac) exports for the Swift code.
 // Implemented in client/src/mac/net_ffi.rs: the viewer's connection (uulan_core::net, shared
-// with the Windows viewer). Strings are UTF-8; strings returned here are freed with
-// uulan_free_string.
+// with the Windows viewer), and in client/src/mac/mod.rs: the host's copied files. Strings are
+// UTF-8; strings returned here are freed with uulan_free_string.
 #ifndef UULAN_H
 #define UULAN_H
 
@@ -33,6 +33,7 @@ UulanNet *uulan_net_connect(const char *params, char **err);
 /// HelloAck as JSON (see net_ffi.rs).
 char *uulan_net_info(const UulanNet *h);
 /// Starts video; callbacks come from two threads until `release(ctx)`, which is called once.
+/// `on_frame` runs on the receive thread: copy the frame, queue it and return.
 void uulan_net_start(const UulanNet *h, void *ctx, uulan_frame_cb on_frame, uulan_event_cb on_event,
                      uulan_release_cb release);
 /// Ends the session (no UULAN_EV_CLOSED follows). The handle stays valid until uulan_net_free.

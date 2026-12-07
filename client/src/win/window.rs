@@ -591,7 +591,8 @@ impl Ui {
     }
 
     fn install(&self, client: Client, gen: u32) {
-        let Client { info, input, stats, audio, frames, events, closer } = client;
+        // Frames go through the channel to the decoder thread (decoding must not run on udp-rx).
+        let Client { info, input, stats, audio, frames, frame_sink: _, events, closer } = client;
         {
             let shared = self.shared.clone();
             let hwnd = self.hwnd.0 as isize;

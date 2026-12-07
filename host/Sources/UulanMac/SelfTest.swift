@@ -443,7 +443,7 @@ private final class SelfTestDecoder {
     }
 
     /// Any thread. Decodes on a queue of its own, as the window's VideoRenderer does: the
-    /// connection's frame thread must not wait for the decoder.
+    /// connection's receive thread must not wait for the decoder.
     func decode(_ f: VideoFrame) {
         queue.async { [self] in decodeNow(f) }
     }
