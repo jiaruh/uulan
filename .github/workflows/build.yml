@@ -45,13 +45,19 @@ jobs:
       - name: Package
         run: tools/package-mac.sh
 
-      - name: Zip
-        run: ditto -c -k --keepParent dist/uulan.app uulan-macos-arm64.zip
+      # The installer package (install and update: quits the running app, starts it again) and
+      # the app as a zip.
+      - name: Installer package and zip
+        run: |
+          tools/package-mac-pkg.sh uulan-macos-arm64.pkg
+          ditto -c -k --keepParent dist/uulan.app uulan-macos-arm64.zip
 
       - uses: actions/upload-artifact@v4
         with:
           name: uulan-macos-arm64
-          path: uulan-macos-arm64.zip
+          path: |
+            uulan-macos-arm64.pkg
+            uulan-macos-arm64.zip
           if-no-files-found: error
 
   windows:
@@ -93,7 +99,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      # The whole history with tags: the notes list the commits since the previous tag.
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Tag matches the crate version
         run: |
@@ -108,12 +117,16 @@ jobs:
           path: assets
           merge-multiple: true
 
+      # 功能 / 修复 / 其他 from the commit subjects since the previous tag (tools/release-notes.sh).
+      - name: Release notes
+        run: tools/release-notes.sh "$GITHUB_REF_NAME" > notes.md && cat notes.md
+
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd assets
-          files="uulan-macos-arm64.zip uulan-windows-x64-setup.exe uulan-windows-x64.exe"
+          files="uulan-macos-arm64.pkg uulan-macos-arm64.zip uulan-windows-x64-setup.exe uulan-windows-x64.exe"
           sha256sum $files > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
-            --generate-notes $files SHA256SUMS
+            --notes-file ../notes.md $files SHA256SUMS
