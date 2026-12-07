@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UulanAppleCore
 
 /// Privacy screen on the Mac host: a black window over every screen, so people at this Mac see
 /// nothing of the remote session, left out of the capture (SCContentFilter excludingWindows) so

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import IOKit.pwr_mgt
+import UulanAppleCore
 
 /// While a viewer is connected the display must not sleep on idle: the person at the other end
 /// is looking at it even when they don't touch anything, and a sleeping display drops out of

@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import ScreenCaptureKit
+import UulanAppleCore
 
 /// ScreenCaptureKit capture that asks WindowServer for scaled 4:2:0 YUV directly,
 /// so scaling and color conversion run on the GPU and the buffer can go straight

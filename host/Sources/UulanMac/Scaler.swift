@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import Metal
+import UulanAppleCore
 
 /// Shrinks captured 4:2:0 frames to the stream size with area averaging on the GPU.
 /// ScreenCaptureKit's own scaling is cheap but soft and aliased on HiDPI text; capturing at full

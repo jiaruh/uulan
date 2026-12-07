@@ -1,138 +1,17 @@
 import AppKit
 import QuartzCore
+import UulanAppleCore
 
 // Native AppKit in-session chrome for the Mac viewer (UI_SPEC.md):
-// - ViewerUIModel: parsed JSON from crates/core/src/session_ui.rs (`ui_json`).
+// - ViewerUIModel: shared in UulanAppleCore (parsed JSON from crates/core/src/session_ui.rs).
 // - ViewerMenuBuilder: builds native NSMenu for Full / Quality / Keys without double shortcuts.
 // - ViewerToolbarController: compact titlebar NSToolbar (.unifiedCompact) for windowed mode.
 // - EdgeChromeView: fullscreen floating button near the top edge (draggable along it), opens the menu.
 // - ToastView: centered click-through translucent status toast.
 
-// MARK: - Model (parsed from session_ui::ui_json)
+// MARK: - AppKit Icon Helpers
 
-enum ViewerMenuEntry {
-    case separator
-    case sub(label: String, icon: String?, items: [ViewerMenuEntry])
-    case item(label: String, id: UInt32?, checked: Bool, enabled: Bool, keys: String?, hotkey: String?, icon: String?)
-}
-
-struct ViewerToolDef {
-    let tool: String
-    let label: String
-    let active: Bool
-    let id: UInt32?
-}
-
-/// One display of the host (session_ui::display_tabs): only when it has more than one.
-struct ViewerDisplayTab: Equatable {
-    let label: String
-    let short: String
-    let tip: String
-    let id: UInt32
-    let current: Bool
-}
-
-struct ViewerUIModel {
-    var menus: [String: [ViewerMenuEntry]] = [:]
-    var toolbar: [ViewerToolDef] = []
-    var displays: [ViewerDisplayTab] = []
-    var combos: [[UInt16]] = []
-    var showStats: Bool = false
-    var showToolbar: Bool = true
-    var edgePos: CGFloat = 0.5
-    var swapCtrlCmd: Bool = false
-
-    static func parse(json: String) -> ViewerUIModel? {
-        guard let obj = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else {
-            return nil
-        }
-        var m = ViewerUIModel()
-        if let menusObj = obj["menus"] as? [String: Any] {
-            for (k, v) in menusObj {
-                if let arr = v as? [[String: Any]] {
-                    m.menus[k] = parseEntries(arr)
-                }
-            }
-        }
-        if let arr = obj["toolbar"] as? [[String: Any]] {
-            m.toolbar = parseTools(arr)
-        }
-        if let arr = obj["displays"] as? [[String: Any]] {
-            m.displays = arr.compactMap { d in
-                guard let label = d["label"] as? String, let id = (d["id"] as? NSNumber)?.uint32Value else { return nil }
-                return ViewerDisplayTab(
-                    label: label,
-                    short: (d["short"] as? String) ?? label,
-                    tip: (d["tip"] as? String) ?? label,
-                    id: id,
-                    current: (d["current"] as? Bool) ?? false)
-            }
-        }
-        if let arr = obj["combos"] as? [[Any]] {
-            m.combos = arr.map { row in
-                row.compactMap { ($0 as? NSNumber)?.uint16Value }
-            }
-        }
-        if let b = obj["show_stats"] as? Bool { m.showStats = b }
-        if let b = obj["show_toolbar"] as? Bool { m.showToolbar = b }
-        if let n = obj["edge_pos"] as? NSNumber {
-            m.edgePos = CGFloat(max(0.0, min(1.0, n.doubleValue)))
-        }
-        if let b = obj["swap_ctrl_cmd"] as? Bool { m.swapCtrlCmd = b }
-        return m
-    }
-
-    private static func parseEntries(_ arr: [[String: Any]]) -> [ViewerMenuEntry] {
-        var out: [ViewerMenuEntry] = []
-        out.reserveCapacity(arr.count)
-        for d in arr {
-            if (d["separator"] as? Bool) == true {
-                out.append(.separator)
-                continue
-            }
-            guard let label = d["label"] as? String else { continue }
-            if let sub = d["items"] as? [[String: Any]] {
-                out.append(.sub(label: label, icon: d["icon"] as? String, items: parseEntries(sub)))
-                continue
-            }
-            let id = (d["id"] as? NSNumber)?.uint32Value
-            let checked = (d["checked"] as? Bool) ?? false
-            let enabled = (d["enabled"] as? Bool) ?? false
-            let keys = d["keys"] as? String
-            let hotkey = d["hotkey"] as? String
-            out.append(.item(label: label, id: id, checked: checked, enabled: enabled, keys: keys, hotkey: hotkey, icon: d["icon"] as? String))
-        }
-        return out
-    }
-
-    private static func parseTools(_ arr: [[String: Any]]) -> [ViewerToolDef] {
-        arr.compactMap { d in
-            guard let tool = d["tool"] as? String, let label = d["label"] as? String else { return nil }
-            let active = (d["active"] as? Bool) ?? false
-            let id = (d["id"] as? NSNumber)?.uint32Value
-            return ViewerToolDef(tool: tool, label: label, active: active, id: id)
-        }
-    }
-}
-
-// MARK: - Shared Styling & Icons
-
-enum ViewerChromeStyle {
-    static func symbolName(for tool: String, active: Bool) -> String {
-        switch tool {
-        case "quality": return "slider.horizontal.3"
-        case "keys": return "keyboard"
-        case "files": return "folder"
-        case "audio": return active ? "speaker.wave.2" : "speaker.slash"
-        case "stats": return active ? "chart.bar.fill" : "chart.bar"
-        case "fullscreen": return active ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"
-        case "minimize": return "minus"
-        case "disconnect": return "power"
-        case "more": return "ellipsis.circle"
-        default: return "circle"
-        }
-    }
-
+extension ViewerChromeStyle {
     static func symbolImage(_ name: String, pointSize: CGFloat = 12, weight: NSFont.Weight = .medium) -> NSImage? {
         let cfg = NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
         let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(cfg)
@@ -140,48 +19,11 @@ enum ViewerChromeStyle {
         return img
     }
 
-    /// session_ui::Icon names → SF Symbols (the full menu's top level).
-    static func menuSymbol(_ icon: String) -> String? {
-        switch icon {
-        case "display": return "display"
-        case "resolution": return "aspectratio"
-        case "fps": return "speedometer"
-        case "quality": return "photo"
-        case "codec": return "film"
-        case "audio": return "speaker.wave.2"
-        case "clipboard": return "doc.on.clipboard"
-        case "privacy": return "eye.slash"
-        case "game": return "gamecontroller"
-        case "files": return "folder"
-        case "keys": return "keyboard"
-        case "more": return "ellipsis.circle"
-        case "fullscreen": return "arrow.up.left.and.arrow.down.right"
-        case "exit_fullscreen": return "arrow.down.right.and.arrow.up.left"
-        case "minimize": return "minus.square"
-        case "disconnect": return "power"
-        default: return nil
-        }
-    }
-
     static func menuImage(_ icon: String?) -> NSImage? {
         guard let icon, let name = menuSymbol(icon) else { return nil }
         let img = NSImage(systemSymbolName: name, accessibilityDescription: nil)
         img?.isTemplate = true
         return img
-    }
-
-    static func menuKind(for tool: String) -> String? {
-        switch tool {
-        case "quality": return "quality"
-        case "keys": return "keys"
-        case "files": return "files"
-        case "more": return "full"
-        default: return nil
-        }
-    }
-
-    static func isHighlightToggle(_ tool: String) -> Bool {
-        tool == "stats"
     }
 }
 
@@ -881,14 +723,7 @@ final class ToastView: NSView {
 /// are listed) and the size / speed / time left. The rows come from Rust (files::Transfers).
 /// It takes the mouse over itself only; nothing on it reaches the remote computer.
 final class TransferBarView: NSView {
-    struct Row {
-        let dir: String
-        let title: String
-        let detail: String
-        /// 0...1; nil while the files are being listed.
-        let fraction: Double?
-        let cancelling: Bool
-    }
+    typealias Row = TransferRowModel
 
     private static let maxWidth: CGFloat = 460
     private static let minWidth: CGFloat = 240

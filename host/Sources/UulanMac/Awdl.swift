@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SystemConfiguration
+import UulanAppleCore
 
 /// Keeps AWDL (awdl0: AirDrop, AirPlay, Continuity) down while a session runs over Wi-Fi.
 ///

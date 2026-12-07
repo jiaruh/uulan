@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UulanAppleCore
 
 /// Two-way clipboard sync: plain text and file announcements both ways. Polls NSPasteboard
 /// (macOS has no change notification) and strictly guards against loopback via `changeCount`

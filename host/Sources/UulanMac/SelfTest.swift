@@ -4,6 +4,7 @@ import CoreMedia
 import CUulan
 import Darwin
 import Foundation
+import UulanAppleCore
 import VideoToolbox
 
 // `uulan --selftest [SECONDS]` (tools/selftest-mac.sh): this Mac's host and viewer against each

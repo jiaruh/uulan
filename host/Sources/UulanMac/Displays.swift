@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import SystemConfiguration
+import UulanAppleCore
 
 /// A display as advertised to clients (discovery + HelloAck).
 struct DisplayInfo {

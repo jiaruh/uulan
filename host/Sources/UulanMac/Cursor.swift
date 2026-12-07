@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import UulanAppleCore
 
 /// Polls the system cursor shape and pushes changes to the client, which draws it
 /// locally. The cursor itself therefore has zero network latency.

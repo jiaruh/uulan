@@ -1,128 +1,128 @@
 import Foundation
 
 /// Wire constants. Keep in sync with client/src/proto.rs and PROTOCOL.md.
-enum P {
-    static let version: UInt16 = 2
-    static let magic: UInt16 = 0x4C53
-    static let maxPayload = 1376
-    static let udpHeader = 8
-    static let videoHeader = 24
+public enum P {
+    public static let version: UInt16 = 2
+    public static let magic: UInt16 = 0x4C53
+    public static let maxPayload = 1376
+    public static let udpHeader = 8
+    public static let videoHeader = 24
 
     // TCP
-    static let hello: UInt8 = 0x01
-    static let helloAck: UInt8 = 0x02
-    static let key: UInt8 = 0x03
-    static let mouseButton: UInt8 = 0x04
-    static let scroll: UInt8 = 0x05
-    static let requestKeyframe: UInt8 = 0x06
-    static let cursorShape: UInt8 = 0x07
-    static let cursorSet: UInt8 = 0x08
-    static let releaseAll: UInt8 = 0x09
-    static let clipboard: UInt8 = 0x0A
+    public static let hello: UInt8 = 0x01
+    public static let helloAck: UInt8 = 0x02
+    public static let key: UInt8 = 0x03
+    public static let mouseButton: UInt8 = 0x04
+    public static let scroll: UInt8 = 0x05
+    public static let requestKeyframe: UInt8 = 0x06
+    public static let cursorShape: UInt8 = 0x07
+    public static let cursorSet: UInt8 = 0x08
+    public static let releaseAll: UInt8 = 0x09
+    public static let clipboard: UInt8 = 0x0A
     /// Host -> client before it closes a session: u8 reason (1 replaced by another viewer, 2 closed on the Mac).
-    static let bye: UInt8 = 0x0B
-    static let byeReplaced: UInt8 = 1
-    static let byeClosedOnHost: UInt8 = 2
+    public static let bye: UInt8 = 0x0B
+    public static let byeReplaced: UInt8 = 1
+    public static let byeClosedOnHost: UInt8 = 2
     /// Host -> client active target fps/bitrate update (12 B LE payload, when flagTelemetry granted).
-    static let streamTargets: UInt8 = 0x0C
-    static let streamTargetsSchema: UInt8 = 1
+    public static let streamTargets: UInt8 = 0x0C
+    public static let streamTargetsSchema: UInt8 = 1
     /// Client -> host: u8 1 = window visible, 0 = minimized (drop to `hiddenFps`).
-    static let visibility: UInt8 = 0x0D
+    public static let visibility: UInt8 = 0x0D
     /// Client -> host: u16 w, u16 h = the window's video area in physical pixels (0,0 = no limit).
     /// The host fits the stream inside it (same aspect ratio, never above the session size).
-    static let viewport: UInt8 = 0x0E
+    public static let viewport: UInt8 = 0x0E
     /// Host -> client: u16 w, u16 h, u32 first frame id encoded at that size (starts with a keyframe).
-    static let streamSize: UInt8 = 0x0F
+    public static let streamSize: UInt8 = 0x0F
     /// Client -> host: u8 1 = privacy screen on, 0 = off. Host -> client: u8 privacyOff / On /
     /// Unsupported after every change.
-    static let privacy: UInt8 = 0x20
-    static let privacyOff: UInt8 = 0
-    static let privacyOn: UInt8 = 1
-    static let privacyUnsupported: UInt8 = 2
+    public static let privacy: UInt8 = 0x20
+    public static let privacyOff: UInt8 = 0
+    public static let privacyOn: UInt8 = 1
+    public static let privacyUnsupported: UInt8 = 2
     /// Client -> host: send the files on your clipboard over the file connection.
-    static let filePull: UInt8 = 0x21
+    public static let filePull: UInt8 = 0x21
     /// First message of a file connection (u32 session token) instead of `hello`. The rest of
     /// that connection is handled in Rust (crates/core/src/files.rs). Reply: u8 0 ok,
     /// 1 no such session, 2 file transfer not available in this host.
-    static let fileHello: UInt8 = 0x40
-    static let hiddenFps = 10
-    static let reasonInit: UInt8 = 0
-    static let reasonEncode: UInt8 = 1
-    static let reasonDecode: UInt8 = 2
-    static let reasonNetwork: UInt8 = 3
-    static let reasonProbe: UInt8 = 4
-    static let reasonRollback: UInt8 = 5
+    public static let fileHello: UInt8 = 0x40
+    public static let hiddenFps = 10
+    public static let reasonInit: UInt8 = 0
+    public static let reasonEncode: UInt8 = 1
+    public static let reasonDecode: UInt8 = 2
+    public static let reasonNetwork: UInt8 = 3
+    public static let reasonProbe: UInt8 = 4
+    public static let reasonRollback: UInt8 = 5
 
     // Hello flags (client -> host) / granted flags (HelloAck)
-    static let flagCursorInVideo: UInt8 = 1 << 0
-    static let flagAudio: UInt8 = 1 << 1
-    static let flagClipboard: UInt8 = 1 << 2
-    static let flagTelemetry: UInt8 = 1 << 3
+    public static let flagCursorInVideo: UInt8 = 1 << 0
+    public static let flagAudio: UInt8 = 1 << 1
+    public static let flagClipboard: UInt8 = 1 << 2
+    public static let flagTelemetry: UInt8 = 1 << 3
     /// Files copied on either side paste on the other (needs flagClipboard; PROTOCOL.md).
-    static let flagFileClip: UInt8 = 1 << 4
+    public static let flagFileClip: UInt8 = 1 << 4
     /// The viewer may browse this Mac's files and download them (the file connection's FILE_DIR /
     /// FILE_FETCH, answered in Rust).
-    static let flagFileBrowse: UInt8 = 1 << 5
+    public static let flagFileBrowse: UInt8 = 1 << 5
     /// Bidirectional virtual file clipboard (C->H as well as H->C; needs flagFileClip).
-    static let flagFileClipBidir: UInt8 = 1 << 6
+    public static let flagFileClipBidir: UInt8 = 1 << 6
     /// 4:4:4 chroma subsampling (HEVC Main 4:4:4 / AYUV).
-    static let flagChroma444: UInt8 = 1 << 7
+    public static let flagChroma444: UInt8 = 1 << 7
     /// Clipboard message formats (the payload's first byte; a payload without one is text).
-    static let clipText: UInt8 = 0
-    static let clipFiles: UInt8 = 1
+    public static let clipText: UInt8 = 0
+    public static let clipFiles: UInt8 = 1
 
     // UDP
-    static let video: UInt8 = 0x10
-    static let udpHello: UInt8 = 0x11
-    static let mouseMove: UInt8 = 0x12
-    static let nack: UInt8 = 0x13
-    static let ping: UInt8 = 0x14
-    static let pong: UInt8 = 0x15
-    static let heartbeat: UInt8 = 0x16
-    static let mouseRelative: UInt8 = 0x17
-    static let audio: UInt8 = 0x18
-    static let telemetry: UInt8 = 0x19
-    static let telemetryPayloadLen = 104
-    static let telemetrySchema: UInt8 = 2   // 1 is still accepted
+    public static let video: UInt8 = 0x10
+    public static let udpHello: UInt8 = 0x11
+    public static let mouseMove: UInt8 = 0x12
+    public static let nack: UInt8 = 0x13
+    public static let ping: UInt8 = 0x14
+    public static let pong: UInt8 = 0x15
+    public static let heartbeat: UInt8 = 0x16
+    public static let mouseRelative: UInt8 = 0x17
+    public static let audio: UInt8 = 0x18
+    public static let telemetry: UInt8 = 0x19
+    public static let telemetryPayloadLen = 104
+    public static let telemetrySchema: UInt8 = 2   // 1 is still accepted
     /// Frames with more fragments than this count as large in the telemetry loss split.
-    static let bigFramePkts = 48
+    public static let bigFramePkts = 48
 
     // LAN discovery (UDP, port + 2)
-    static let discoverRequest: UInt8 = 0x30
-    static let discoverReply: UInt8 = 0x31
+    public static let discoverRequest: UInt8 = 0x30
+    public static let discoverReply: UInt8 = 0x31
 
     /// HelloAck / discovery trailer: the host's OS.
-    static let osMac: UInt8 = 0
-    static let osWindows: UInt8 = 1
+    public static let osMac: UInt8 = 0
+    public static let osWindows: UInt8 = 1
 
     /// TCP message length cap.
-    static let maxMessage = 1 << 20
+    public static let maxMessage = 1 << 20
 
-    static let audioRate = 48_000
-    static let audioChunkFrames = 240   // 5 ms
+    public static let audioRate = 48_000
+    public static let audioChunkFrames = 240   // 5 ms
 }
 
-struct Writer {
-    var bytes: [UInt8] = []
+public struct Writer {
+    public var bytes: [UInt8] = []
 
-    init(capacity: Int = 64) { bytes.reserveCapacity(capacity) }
+    public init(capacity: Int = 64) { bytes.reserveCapacity(capacity) }
 
-    mutating func u8(_ v: UInt8) { bytes.append(v) }
-    mutating func u16(_ v: UInt16) {
+    public mutating func u8(_ v: UInt8) { bytes.append(v) }
+    public mutating func u16(_ v: UInt16) {
         bytes.append(UInt8(truncatingIfNeeded: v))
         bytes.append(UInt8(truncatingIfNeeded: v >> 8))
     }
-    mutating func i16(_ v: Int16) { u16(UInt16(bitPattern: v)) }
-    mutating func u32(_ v: UInt32) {
+    public mutating func i16(_ v: Int16) { u16(UInt16(bitPattern: v)) }
+    public mutating func u32(_ v: UInt32) {
         for i in 0..<4 { bytes.append(UInt8(truncatingIfNeeded: v >> (8 * UInt32(i)))) }
     }
-    mutating func u64(_ v: UInt64) {
+    public mutating func u64(_ v: UInt64) {
         for i in 0..<8 { bytes.append(UInt8(truncatingIfNeeded: v >> (8 * UInt64(i)))) }
     }
-    mutating func raw<S: Sequence>(_ b: S) where S.Element == UInt8 { bytes.append(contentsOf: b) }
+    public mutating func raw<S: Sequence>(_ b: S) where S.Element == UInt8 { bytes.append(contentsOf: b) }
 
     /// u8 length + UTF-8 (truncated to 255 bytes on a character boundary).
-    mutating func str8(_ s: String) {
+    public mutating func str8(_ s: String) {
         var utf8 = Array(s.utf8)
         if utf8.count > 255 {
             utf8 = Array(utf8[0..<255])
@@ -133,52 +133,52 @@ struct Writer {
     }
 
     /// UDP common header.
-    mutating func udpHeader(type: UInt8, flags: UInt8, token: UInt32) {
+    public mutating func udpHeader(type: UInt8, flags: UInt8, token: UInt32) {
         u16(P.magic); u8(type); u8(flags); u32(token)
     }
 }
 
-struct Reader {
-    let b: [UInt8]
-    var pos: Int
+public struct Reader {
+    public let b: [UInt8]
+    public var pos: Int
 
-    init(_ b: [UInt8], pos: Int = 0) { self.b = b; self.pos = pos }
+    public init(_ b: [UInt8], pos: Int = 0) { self.b = b; self.pos = pos }
 
-    var remaining: Int { b.count - pos }
+    public var remaining: Int { b.count - pos }
 
-    mutating func u8() -> UInt8? {
+    public mutating func u8() -> UInt8? {
         guard pos + 1 <= b.count else { return nil }
         defer { pos += 1 }
         return b[pos]
     }
-    mutating func u16() -> UInt16? {
+    public mutating func u16() -> UInt16? {
         guard pos + 2 <= b.count else { return nil }
         defer { pos += 2 }
         return UInt16(b[pos]) | UInt16(b[pos + 1]) << 8
     }
-    mutating func i16() -> Int16? { u16().map { Int16(bitPattern: $0) } }
-    mutating func u32() -> UInt32? {
+    public mutating func i16() -> Int16? { u16().map { Int16(bitPattern: $0) } }
+    public mutating func u32() -> UInt32? {
         guard pos + 4 <= b.count else { return nil }
         var v: UInt32 = 0
         for i in 0..<4 { v |= UInt32(b[pos + i]) << (8 * UInt32(i)) }
         pos += 4
         return v
     }
-    mutating func u64() -> UInt64? {
+    public mutating func u64() -> UInt64? {
         guard pos + 8 <= b.count else { return nil }
         var v: UInt64 = 0
         for i in 0..<8 { v |= UInt64(b[pos + i]) << (8 * UInt64(i)) }
         pos += 8
         return v
     }
-    mutating func bytes(_ n: Int) -> [UInt8]? {
+    public mutating func bytes(_ n: Int) -> [UInt8]? {
         guard n >= 0, pos + n <= b.count else { return nil }
         defer { pos += n }
         return Array(b[pos..<pos + n])
     }
 }
 
-enum Clock {
+public enum Clock {
     private static let timebase: mach_timebase_info_data_t = {
         var tb = mach_timebase_info_data_t()
         mach_timebase_info(&tb)
@@ -186,61 +186,61 @@ enum Clock {
     }()
 
     /// Monotonic microseconds (same base as mach_absolute_time).
-    static func nowUs() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
+    public static func nowUs() -> UInt64 { clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000 }
 
-    static func machToUs(_ t: UInt64) -> UInt64 {
+    public static func machToUs(_ t: UInt64) -> UInt64 {
         // ticks * numer / denom = ns. No overflow for years of uptime.
         t &* UInt64(timebase.numer) / UInt64(timebase.denom) / 1000
     }
 }
 
-func log(_ s: String) {
+public func log(_ s: String) {
     let ts = String(format: "%.3f", Date().timeIntervalSince1970.truncatingRemainder(dividingBy: 100_000))
     print("[\(ts)] \(s)")
 }
 
 /// Parsed UDP 0x19 Telemetry packet (104 B LE payload for schema 1, 112 B for schema 2).
-struct ClientTelemetry {
-    let schema: UInt8
-    let flags: UInt8
-    let intervalMs: UInt16
-    let seq: UInt32
-    let lastFrameId: UInt32
-    let rttMinUs: UInt32
-    let rttP95Us: UInt32
-    let capToRxAvgUs: UInt32
-    let capToRxP95Us: UInt32
-    let reasmAvgUs: UInt32
-    let reasmP95Us: UInt32
-    let queueAvgUs: UInt32
-    let queueP95Us: UInt32
-    let decodeAvgUs: UInt32
-    let decodeP95Us: UInt32
-    let presentAvgUs: UInt32
-    let presentP95Us: UInt32
-    let e2eAvgUs: UInt32
-    let e2eP95Us: UInt32
+public struct ClientTelemetry {
+    public let schema: UInt8
+    public let flags: UInt8
+    public let intervalMs: UInt16
+    public let seq: UInt32
+    public let lastFrameId: UInt32
+    public let rttMinUs: UInt32
+    public let rttP95Us: UInt32
+    public let capToRxAvgUs: UInt32
+    public let capToRxP95Us: UInt32
+    public let reasmAvgUs: UInt32
+    public let reasmP95Us: UInt32
+    public let queueAvgUs: UInt32
+    public let queueP95Us: UInt32
+    public let decodeAvgUs: UInt32
+    public let decodeP95Us: UInt32
+    public let presentAvgUs: UInt32
+    public let presentP95Us: UInt32
+    public let e2eAvgUs: UInt32
+    public let e2eP95Us: UInt32
     // Cumulative counters (u32 wrapping).
-    let framesRx: UInt32
-    let framesRendered: UInt32
-    let dropsNet: UInt32
-    let dropsDecode: UInt32
-    let nacksSent: UInt32
-    let keyframeReqs: UInt32
-    let pktsExpected: UInt32
-    let pktsMissingOrig: UInt32
+    public let framesRx: UInt32
+    public let framesRendered: UInt32
+    public let dropsNet: UInt32
+    public let dropsDecode: UInt32
+    public let nacksSent: UInt32
+    public let keyframeReqs: UInt32
+    public let pktsExpected: UInt32
+    public let pktsMissingOrig: UInt32
     // Window max queue depths.
-    let mftQueuedMax: UInt16
-    let decodeQueueMax: UInt16
+    public let mftQueuedMax: UInt16
+    public let decodeQueueMax: UInt16
     // Schema 2: the same loss counters for large frames only (0 from a schema-1 client).
-    var pktsExpectedBig: UInt32 = 0
-    var pktsMissingBig: UInt32 = 0
+    public var pktsExpectedBig: UInt32 = 0
+    public var pktsMissingBig: UInt32 = 0
 
-    var clockValid: Bool { flags & 0x01 != 0 }
-    var vsync: Bool { flags & 0x02 != 0 }
-    var tearing: Bool { flags & 0x04 != 0 }
+    public var clockValid: Bool { flags & 0x01 != 0 }
+    public var vsync: Bool { flags & 0x02 != 0 }
+    public var tearing: Bool { flags & 0x04 != 0 }
 
-    static func parse(from reader: inout Reader) -> ClientTelemetry? {
+    public static func parse(from reader: inout Reader) -> ClientTelemetry? {
         guard reader.remaining >= P.telemetryPayloadLen else { return nil }
         guard let schema = reader.u8(), schema >= 1,
               let flags = reader.u8(),
@@ -295,8 +295,8 @@ struct ClientTelemetry {
 }
 
 /// Encodes TCP 0x0C StreamTargets (exact 12 B LE payload).
-enum StreamTargetsPacket {
-    static func encode(reason: UInt8, fps: UInt16, kbps: UInt32, revision: UInt32) -> [UInt8] {
+public enum StreamTargetsPacket {
+    public static func encode(reason: UInt8, fps: UInt16, kbps: UInt32, revision: UInt32) -> [UInt8] {
         var w = Writer(capacity: 12)
         w.u8(P.streamTargetsSchema)
         w.u8(reason)
@@ -306,7 +306,7 @@ enum StreamTargetsPacket {
         return w.bytes
     }
 
-    static func reasonName(_ r: UInt8) -> String {
+    public static func reasonName(_ r: UInt8) -> String {
         switch r {
         case P.reasonInit: return "init"
         case P.reasonEncode: return "encode"
@@ -320,27 +320,35 @@ enum StreamTargetsPacket {
 }
 
 /// Compact per-stage duration sampler (microseconds) yielding count, avg, p95, max.
-struct StageSummary {
-    let count: Int
-    let sumUs: UInt64
-    let avgUs: UInt64
-    let p95Us: UInt64
-    let maxUs: UInt64
+public struct StageSummary {
+    public let count: Int
+    public let sumUs: UInt64
+    public let avgUs: UInt64
+    public let p95Us: UInt64
+    public let maxUs: UInt64
+
+    public init(count: Int, sumUs: UInt64, avgUs: UInt64, p95Us: UInt64, maxUs: UInt64) {
+        self.count = count
+        self.sumUs = sumUs
+        self.avgUs = avgUs
+        self.p95Us = p95Us
+        self.maxUs = maxUs
+    }
 }
 
-struct StageSampler {
+public struct StageSampler {
     private var samples: [UInt64] = []
     private var count = 0
     private var sumUs: UInt64 = 0
     private var maxUs: UInt64 = 0
     private let cap: Int
 
-    init(capacity: Int = 512) {
+    public init(capacity: Int = 512) {
         self.cap = capacity
         samples.reserveCapacity(min(capacity, 128))
     }
 
-    mutating func record(_ us: UInt64) {
+    public mutating func record(_ us: UInt64) {
         count += 1
         sumUs &+= us
         if us > maxUs { maxUs = us }
@@ -352,7 +360,7 @@ struct StageSampler {
         }
     }
 
-    mutating func take() -> StageSummary {
+    public mutating func take() -> StageSummary {
         defer {
             samples.removeAll(keepingCapacity: true)
             count = 0

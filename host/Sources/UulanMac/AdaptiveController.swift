@@ -1,4 +1,5 @@
 import Foundation
+import UulanAppleCore
 
 /// Per-interval deltas computed from cumulative u32 counters in ClientTelemetry.
 struct ClientTelemetryDelta {

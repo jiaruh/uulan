@@ -3,6 +3,7 @@ import CUulan
 import Darwin
 import Foundation
 import ScreenCaptureKit
+import UulanAppleCore
 
 struct HostOptions {
     var port: UInt16 = 47800

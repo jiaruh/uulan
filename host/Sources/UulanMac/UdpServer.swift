@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import UulanAppleCore
 
 /// UDP side: video/audio out, mouse/NACK/ping/telemetry in.
 /// Only packets carrying the current session token *and* coming from the

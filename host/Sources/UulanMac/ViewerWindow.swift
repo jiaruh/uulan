@@ -3,6 +3,7 @@ import CUulan
 import AVFoundation
 import CoreGraphics
 import QuartzCore
+import UulanAppleCore
 
 /// Mac keyboard -> PC Set-1 scancodes (the inverse of KeyMap, which the host side uses).
 enum ViewerKeys {
@@ -33,13 +34,7 @@ enum ViewerKeys {
 
     /// Command <-> Control, so Cmd+C on this Mac is Ctrl+C on a Windows host.
     static func swapCmdCtrl(_ sc: UInt16) -> UInt16 {
-        switch sc {
-        case 0x1D: return 0xE05B
-        case 0xE05B: return 0x1D
-        case 0xE01D: return 0xE05C
-        case 0xE05C: return 0xE01D
-        default: return sc
-        }
+        UulanScancode.swapCmdCtrl(sc)
     }
 }
 
@@ -183,8 +178,7 @@ final class ViewerView: NSView {
 /// native titlebar toolbar, fullscreen edge chrome, game mode, and in-place reconnect.
 final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private(set) var session: ViewerSession
-    private var lastGoodParams: ViewerParams
-    private var reconnectGen: UInt64 = 0
+    private let reconnectCoordinator: ViewerReconnectCoordinator
 
     let window: NSWindow
     private let view: ViewerView
@@ -273,7 +267,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     init(session: ViewerSession, swapPref: Bool = true, showStats: Bool = false, fullscreen: Bool = false,
          showToolbar: Bool = true, edgePos: CGFloat = 0.5) {
         self.session = session
-        self.lastGoodParams = session.params
+        self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
         let info = session.info
         // Cmd+C should mean Ctrl+C on Windows; a Mac host takes Command as it is.
         self.swapCmdCtrl = swapPref && info.hostOS == P.osWindows
@@ -353,9 +347,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         lastStats = (Clock.nowUs(), 0, 0)
         statsTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.updateStats() }
         scheduleViewport(delay: 0.05)
-        let codec = session.info.hevc
-            ? (session.info.chroma444 ? "HEVC 4:4:4" : "HEVC")
-            : (session.info.chroma444 ? "H.264 4:4:4" : "H.264")
+        let codec = ViewerCodecLabel.label(hevc: session.info.hevc, chroma444: session.info.chroma444)
         log("viewer: connected to \(session.info.hostName) (\(session.info.osName)) \(session.info.width)x\(session.info.height) " +
             "@ \(session.info.fps) fps, \(session.info.kbps / 1000) Mbit/s, \(codec)")
     }
@@ -382,16 +374,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     /// The batches under way (files::Transfers::to_json from Rust) for the transfer bar.
     func setTransfers(json: String) {
-        guard !closed,
-              let arr = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [[String: Any]]
-        else { return }
-        let rows = arr.map { r in
-            TransferBarView.Row(dir: r["dir"] as? String ?? "send",
-                                title: r["title"] as? String ?? "",
-                                detail: r["detail"] as? String ?? "",
-                                fraction: (r["fraction"] as? NSNumber)?.doubleValue,
-                                cancelling: (r["cancelling"] as? NSNumber)?.boolValue ?? false)
-        }
+        guard !closed, let rows = TransferRowModel.parseArray(json: json) else { return }
         view.transferBar.update(rows)
     }
 
@@ -705,7 +688,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         scheduleViewport(delay: 0.05)
         if !visible { next.visibility(false) }
         if gameMode && window.isKeyWindow && !menuOpen { lockMouse() }
-        let codec = info.hevc ? (info.chroma444 ? "HEVC 4:4:4" : "HEVC") : (info.chroma444 ? "H.264 4:4:4" : "H.264")
+        let codec = ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444)
         log("viewer: reconnected to \(info.hostName) (\(info.osName)) \(info.width)x\(info.height) " +
             "@ \(info.fps) fps, \(info.kbps / 1000) Mbit/s, \(codec)")
     }
@@ -713,60 +696,22 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     /// Reconnects in place without closing the window; rolls back to lastGoodParams on failure.
     func reconnect(to newParams: ViewerParams) {
         guard !closed else { return }
-        reconnectGen &+= 1
-        let gen = reconnectGen
-        var fallback = lastGoodParams
-        // The window stays: the host can start the stream at its size right away.
         let px = view.convertToBacking(view.bounds).size
-        let vp = (width: Int(px.width.rounded()), height: Int(px.height.rounded()))
-        var attempt = newParams
-        if vp.width >= 64, vp.height >= 64 {
-            attempt.viewport = vp
-            fallback.viewport = vp
-        }
-        detachCurrentSession()
-
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            do {
-                let next = try ViewerSession.connect(attempt)
-                DispatchQueue.main.async {
-                    guard let self, !self.closed, self.reconnectGen == gen else {
-                        next.close()
-                        return
-                    }
-                    self.lastGoodParams = newParams
-                    self.attachNewSession(next)
-                    self.onReconnected?(next.info)
-                }
-            } catch {
-                let errMsg = "\(error)"
-                log("viewer: reconnect failed: \(errMsg), rolling back")
-                DispatchQueue.main.async {
-                    guard let self, !self.closed, self.reconnectGen == gen else { return }
-                    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                        do {
-                            let restored = try ViewerSession.connect(fallback)
-                            DispatchQueue.main.async {
-                                guard let self, !self.closed, self.reconnectGen == gen else {
-                                    restored.close()
-                                    return
-                                }
-                                self.attachNewSession(restored)
-                                self.onReconnectFailed?(errMsg, true)
-                            }
-                        } catch {
-                            let err2 = "\(error)"
-                            log("viewer: rollback reconnect also failed: \(err2)")
-                            DispatchQueue.main.async {
-                                guard let self, !self.closed, self.reconnectGen == gen else { return }
-                                self.onReconnectFailed?(errMsg, false)
-                                self.disconnected("新设置无法生效且恢复连接失败：\(errMsg)")
-                            }
-                        }
-                    }
-                }
+        let vp: (width: Int, height: Int)? = (px.width >= 64 && px.height >= 64)
+            ? (width: Int(px.width.rounded()), height: Int(px.height.rounded()))
+            : nil
+        reconnectCoordinator.reconnect(
+            to: newParams,
+            viewport: vp,
+            detachCurrent: { self.detachCurrentSession() },
+            attachSession: { [weak self] next in self?.attachNewSession(next) },
+            onReconnected: { [weak self] info in self?.onReconnected?(info) },
+            onRollbackSucceeded: { [weak self] errMsg in self?.onReconnectFailed?(errMsg, true) },
+            onFatalFailure: { [weak self] errMsg in
+                self?.onReconnectFailed?(errMsg, false)
+                self?.disconnected("新设置无法生效且恢复连接失败：\(errMsg)")
             }
-        }
+        )
     }
 
     // MARK: session events (main thread)
@@ -811,6 +756,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         case let .streamSize(w, h, _):
             view.streamSize = CGSize(width: max(w, 1), height: max(h, 1))
             applyCursor()
+        case .transfer:
+            break
         case let .closed(reason):
             disconnected(reason)
         }
@@ -1101,14 +1048,15 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
         let w = Int(view.streamSize.width)
         let h = Int(view.streamSize.height)
-        let codec = session.info.hevc
-            ? (session.info.chroma444 ? "HEVC 4:4:4" : "HEVC")
-            : (session.info.chroma444 ? "H.264 4:4:4" : "H.264")
-        let rttMs = Double(st.rttUs) / 1000.0
-        let rttStr = rttMs < 1.0 && rttMs > 0 ? String(format: "%.1f", rttMs) : String(format: "%.0f", rttMs)
-        let mbpsStr = mbps < 10.0 ? String(format: "%.1f", mbps) : String(format: "%.0f", mbps)
-        // UI_SPEC.md: 宽×高 编码 · N fps · RTT N ms · N Mbit/s
-        lastStatsText = String(format: "%d×%d %@ · %.0f fps · RTT %@ ms · %@ Mbit/s", w, h, codec, fps, rttStr, mbpsStr)
+        lastStatsText = ViewerStatsFormatter.format(
+            width: w,
+            height: h,
+            hevc: session.info.hevc,
+            chroma444: session.info.chroma444,
+            fps: fps,
+            rttUs: st.rttUs,
+            mbps: mbps
+        )
         updateStatsDisplay()
     }
 
@@ -1190,7 +1138,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         guard !closed else { return }
         closed = true
         if let s = window.attachedSheet { window.endSheet(s) }
-        reconnectGen &+= 1
+        reconnectCoordinator.cancel()
         unlockMouse()
         if let m = monitor { NSEvent.removeMonitor(m) }
         monitor = nil

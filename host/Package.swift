@@ -1,20 +1,36 @@
 // swift-tools-version:5.9
 import PackageDescription
 
+// UulanAppleCore: cross-Apple (macOS + iOS/iPadOS) viewer protocol, video/audio pipeline,
+// scancode/UI models and reconnect coordinator.
 // UulanMac: the Mac host and viewer, as a static library for the Rust `uulan` app
 // (client/, which links it from build.rs).
 let package = Package(
     name: "UulanHost",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v14), .iOS(.v16)],
     products: [
+        .library(name: "UulanAppleCore", targets: ["UulanAppleCore"]),
         .library(name: "UulanMac", type: .static, targets: ["UulanMac"]),
     ],
     targets: [
         // The C interface of the Rust app's functions Swift calls (client/src/mac/net_ffi.rs).
         .target(name: "CUulan", path: "Sources/CUulan"),
         .target(
+            name: "UulanAppleCore",
+            dependencies: [
+                .target(name: "CUulan", condition: .when(platforms: [.macOS])),
+            ],
+            path: "Sources/UulanAppleCore",
+            linkerSettings: [
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreVideo"),
+                .linkedFramework("VideoToolbox"),
+            ]
+        ),
+        .target(
             name: "UulanMac",
-            dependencies: ["CUulan"],
+            dependencies: ["CUulan", "UulanAppleCore"],
             path: "Sources/UulanMac",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),
@@ -25,6 +41,6 @@ let package = Package(
                 .linkedFramework("IOKit"),
                 .linkedFramework("SystemConfiguration"),
             ]
-        )
+        ),
     ]
 )

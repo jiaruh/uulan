@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import Foundation
 import IOKit
+import UulanAppleCore
 
 /// Injects mouse/keyboard events received from the Windows client.
 /// Needs Accessibility permission.

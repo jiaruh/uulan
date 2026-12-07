@@ -11,8 +11,8 @@ private enum Hevc444Sample {
     static let slice: [UInt8] = [0x28, 0x01, 0xaf, 0x78, 0xeb, 0xae, 0xfb, 0xfe, 0x75, 0x57, 0xca, 0xc1, 0x71, 0x43, 0x16, 0xf5, 0xc2, 0x40, 0x91, 0x80]
 }
 
-/// Whether this Mac decodes HEVC 4:4:4 in hardware: the sample keyframe is decoded with a
-/// hardware-only decoder (what the encoder can do says nothing about the decoder).
+/// Whether this Apple device decodes HEVC 4:4:4 in hardware: the sample keyframe is decoded with
+/// a hardware-only decoder (what the encoder can do says nothing about the decoder).
 private let hevc444SupportCache: Bool = {
     guard VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) else { return false }
     typealias S = Hevc444Sample
@@ -29,7 +29,15 @@ private let hevc444SupportCache: Bool = {
         }
     }
     guard st == noErr, let fmt else { return false }
-    let spec = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as String: true] as CFDictionary
+    var specDict: [String: Any] = [:]
+    #if os(macOS)
+    specDict[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as String] = true
+    #else
+    if #available(iOS 17.0, *) {
+        specDict[kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder as String] = true
+    }
+    #endif
+    let spec: CFDictionary? = specDict.isEmpty ? nil : (specDict as CFDictionary)
     var session: VTDecompressionSession?
     guard VTDecompressionSessionCreate(
         allocator: nil, formatDescription: fmt, decoderSpecification: spec, imageBufferAttributes: nil,
@@ -62,24 +70,27 @@ private let hevc444SupportCache: Bool = {
     return dst == noErr && decoded
 }()
 
-/// Probes (and caches) whether this Mac can show an HEVC 4:4:4 stream (hardware decoding).
-func hevc444Supported() -> Bool { hevc444SupportCache }
+/// Probes (and caches) whether this Apple device can show an HEVC 4:4:4 stream (hardware decoding).
+public func hevc444Supported() -> Bool { hevc444SupportCache }
+
+/// Whether this device supports hardware HEVC decoding.
+public func hevcDecodeSupported() -> Bool { VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) }
 
 /// Annex-B access units (3- or 4-byte start codes, parameter sets in-band on keyframes)
 /// -> length-prefixed CMSampleBuffers with a format description built from those parameter sets.
-final class SampleBuilder {
-    let hevc: Bool
-    let chroma444: Bool
+public final class SampleBuilder {
+    public let hevc: Bool
+    public let chroma444: Bool
     private var paramSets: [[UInt8]] = []
-    private(set) var format: CMVideoFormatDescription?
+    public private(set) var format: CMVideoFormatDescription?
 
-    init(hevc: Bool, chroma444: Bool = false) {
+    public init(hevc: Bool, chroma444: Bool = false) {
         self.hevc = hevc
         self.chroma444 = chroma444
     }
 
     /// NAL unit ranges (without start codes).
-    static func nalRanges(_ d: [UInt8]) -> [Range<Int>] {
+    public static func nalRanges(_ d: [UInt8]) -> [Range<Int>] {
         var out: [Range<Int>] = []
         var starts: [(code: Int, nal: Int)] = []
         let n = d.count
@@ -106,7 +117,7 @@ final class SampleBuilder {
     private func isParamSet(_ t: Int) -> Bool { hevc ? (32...34).contains(t) : (t == 7 || t == 8) }
     private func isDelimiter(_ t: Int) -> Bool { hevc ? t == 35 : t == 9 }
 
-    func build(_ f: VideoFrame) -> CMSampleBuffer? {
+    public func build(_ f: VideoFrame) -> CMSampleBuffer? {
         let d = f.data
         var ps: [(Int, [UInt8])] = []
         var units: [Range<Int>] = []
@@ -209,8 +220,8 @@ private extension Array where Element == Data {
 
 /// Hardware decode + display through AVSampleBufferDisplayLayer, each frame shown as soon as it
 /// is decoded (no timebase).
-final class VideoRenderer {
-    let layer = AVSampleBufferDisplayLayer()
+public final class VideoRenderer {
+    public let layer = AVSampleBufferDisplayLayer()
     private let queue = DispatchQueue(label: "uulan.viewer.video", qos: .userInteractive)
     private var builder: SampleBuilder
     private var needKey = false
@@ -219,7 +230,7 @@ final class VideoRenderer {
     private var shown = 0
     private var failures = 0
 
-    init(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    public init(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
         builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
         self.requestKeyframe = requestKeyframe
         layer.videoGravity = .resizeAspect
@@ -227,22 +238,31 @@ final class VideoRenderer {
     }
 
     /// Any thread.
-    func push(_ f: VideoFrame) {
+    public func push(_ f: VideoFrame) {
         queue.async { [self] in enqueue(f) }
     }
 
     /// Frames handed to the layer since the last call.
-    func takeShown() -> (Int, Int) {
+    public func takeShown() -> (Int, Int) {
         lock.lock(); defer { shown = 0; lock.unlock() }
         return (shown, failures)
     }
 
     /// Resets decoder state and keyframe callback for an in-place reconnect (codec/resolution change).
-    func reset(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
+    public func reset(hevc: Bool, chroma444: Bool = false, requestKeyframe: @escaping () -> Void) {
         queue.sync {
-            layer.sampleBufferRenderer.flush(
-                removingDisplayedImage: builder.hevc != hevc || builder.chroma444 != chroma444,
-                completionHandler: nil)
+            let removeImage = builder.hevc != hevc || builder.chroma444 != chroma444
+            if #available(macOS 14.0, iOS 17.0, *) {
+                layer.sampleBufferRenderer.flush(
+                    removingDisplayedImage: removeImage,
+                    completionHandler: nil)
+            } else {
+                if removeImage {
+                    layer.flushAndRemoveImage()
+                } else {
+                    layer.flush()
+                }
+            }
             builder = SampleBuilder(hevc: hevc, chroma444: chroma444)
             self.requestKeyframe = requestKeyframe
             needKey = false
@@ -254,21 +274,39 @@ final class VideoRenderer {
     }
 
     private func enqueue(_ f: VideoFrame) {
-        let r = layer.sampleBufferRenderer
-        if r.status == .failed {
-            log("viewer: decoder failed (\(r.error.map { "\($0)" } ?? "?")), flushing")
-            r.flush()
-            needKey = true
-            lock.lock(); failures += 1; lock.unlock()
-            requestKeyframe()
+        if #available(macOS 14.0, iOS 17.0, *) {
+            let r = layer.sampleBufferRenderer
+            if r.status == .failed {
+                log("viewer: decoder failed (\(r.error.map { "\($0)" } ?? "?")), flushing")
+                r.flush()
+                needKey = true
+                lock.lock(); failures += 1; lock.unlock()
+                requestKeyframe()
+            }
+            if needKey && !f.key { return }
+            guard let sb = builder.build(f) else {
+                if builder.format == nil { needKey = true; requestKeyframe() }
+                return
+            }
+            needKey = false
+            r.enqueue(sb)
+            lock.lock(); shown += 1; lock.unlock()
+        } else {
+            if layer.status == .failed {
+                log("viewer: decoder failed (\(layer.error.map { "\($0)" } ?? "?")), flushing")
+                layer.flush()
+                needKey = true
+                lock.lock(); failures += 1; lock.unlock()
+                requestKeyframe()
+            }
+            if needKey && !f.key { return }
+            guard let sb = builder.build(f) else {
+                if builder.format == nil { needKey = true; requestKeyframe() }
+                return
+            }
+            needKey = false
+            layer.enqueue(sb)
+            lock.lock(); shown += 1; lock.unlock()
         }
-        if needKey && !f.key { return }
-        guard let sb = builder.build(f) else {
-            if builder.format == nil { needKey = true; requestKeyframe() }
-            return
-        }
-        needKey = false
-        r.enqueue(sb)
-        lock.lock(); shown += 1; lock.unlock()
     }
 }

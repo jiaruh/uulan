@@ -1,4 +1,5 @@
 import Foundation
+import UulanAppleCore
 
 /// Background JSONL telemetry logger with 16 KiB / 2 s buffered flushing and 20 MiB × 3 rotation.
 final class TelemetryLogger {

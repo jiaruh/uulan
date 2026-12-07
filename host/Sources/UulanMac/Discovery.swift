@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import SystemConfiguration
+import UulanAppleCore
 
 /// Answers LAN discovery broadcasts so clients can list this Mac without typing an IP.
 /// The reply carries no secrets: name, control port and the display list.

@@ -3,6 +3,7 @@ import ApplicationServices
 import CoreGraphics
 import Darwin
 import Foundation
+import UulanAppleCore
 
 /// Addresses for the log and the app's 本机 page ("192.168.1.20 (en0)").
 func localIPv4s() -> [String] {

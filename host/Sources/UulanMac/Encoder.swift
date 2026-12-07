@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import UulanAppleCore
 import VideoToolbox
 
 /// VideoToolbox encoder set up for latency, not compression ratio:

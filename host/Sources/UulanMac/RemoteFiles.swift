@@ -1,18 +1,9 @@
 import AppKit
 import CUulan
 import UniformTypeIdentifiers
+import UulanAppleCore
 
-/// One entry of a host folder (uulan_files_list_dir).
-private struct RemoteEntry {
-    let name: String
-    let path: String
-    /// "file", "folder", "drive" or "place".
-    let kind: String
-    let size: UInt64
-    let modified: Date?
-
-    var isFolder: Bool { kind != "file" }
-}
+typealias RemoteEntry = RemoteFileEntry
 
 /// The list in the sheet: Delete / ⌘↑ go up, ⌘↓ opens, ⌘R lists again, ⌘A picks everything.
 final class RemoteFilesTable: NSTableView {
@@ -213,25 +204,20 @@ final class RemoteFilesSheet: NSObject, NSTableViewDataSource, NSTableViewDelega
                     return String(cString: s)
                 }
             } ?? ""
-            let o = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any]
-            DispatchQueue.main.async { self?.listed(my, path, o) }
+            let listing = RemoteDirectoryListing.parse(json: text)
+            DispatchQueue.main.async { self?.listed(my, path, listing) }
         }
     }
 
-    private func listed(_ my: Int, _ path: String, _ o: [String: Any]?) {
+    private func listed(_ my: Int, _ path: String, _ listing: RemoteDirectoryListing?) {
         guard my == seq else { return }
         loading = false
         spinner.stopAnimation(nil)
-        if let list = o?["entries"] as? [[String: Any]] {
-            dir = o?["dir"] as? String ?? ""
-            parent = o?["parent"] as? String
+        if let listing, listing.error == nil {
+            dir = listing.dir
+            parent = listing.parent
             shown = dir
-            entries = list.map { e in
-                let ms = (e["modified_ms"] as? NSNumber)?.doubleValue ?? 0
-                return RemoteEntry(name: e["name"] as? String ?? "", path: e["path"] as? String ?? "",
-                                   kind: e["kind"] as? String ?? "file", size: (e["size"] as? NSNumber)?.uint64Value ?? 0,
-                                   modified: ms > 0 ? Date(timeIntervalSince1970: ms / 1000) : nil)
-            }
+            entries = listing.entries
             resort()
             let at = selectAfter.flatMap { p in entries.firstIndex { $0.path == p } } ?? 0
             if at < entries.count {
@@ -245,7 +231,7 @@ final class RemoteFilesSheet: NSObject, NSTableViewDataSource, NSTableViewDelega
             return go("")
         } else {
             // The folder shown stays (go elsewhere or try again).
-            setStatus(o?["error"] as? String ?? "对方电脑没有回应", error: true)
+            setStatus(listing?.error ?? "对方电脑没有回应", error: true)
         }
         selectAfter = nil
         pathField.stringValue = dir.isEmpty ? Self.top : dir

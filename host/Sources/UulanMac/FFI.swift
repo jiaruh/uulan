@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import SystemConfiguration
+import UulanAppleCore
 import VideoToolbox
 
 // C interface for the Rust `uulan` app (client/src/mac). The app owns NSApplication (GPUI);
@@ -29,6 +30,10 @@ public func ls_free(_ p: UnsafeMutablePointer<CChar>?) { free(p) }
 @_cdecl("ls_init")
 public func ls_init(_ selftest: Bool) {
     setvbuf(stdout, nil, _IOLBF, 0)
+    ViewerSession.onSessionStarted = { fd, host in
+        guard let hold = AwdlGuard.shared.hold(fd: fd, label: "connection to \(host)") else { return nil }
+        return { hold.release() }
+    }
     guard !selftest else { return }
     redirectOutputIfDetached()
     AwdlGuard.shared.restoreLeftover()
