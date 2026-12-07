@@ -218,9 +218,11 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
 - `uulan-macos-arm64.zip`：同一个应用，解压后把 `uulan.app` 拖进「应用程序」。第一次打开同样要「仍要打开」，
   或者在终端里执行 `xattr -dr com.apple.quarantine /Applications/uulan.app`。
 
-  发布版是 ad-hoc 签名，每个版本的签名都不同，而 macOS 的「屏幕录制」「辅助功能」权限认的是签名：更新以后旧的授权
-  不再生效，系统设置里却仍显示打开着。pkg 安装时会把这两项旧授权清掉，uulan 打开后重新申请，照提示再允许一次即可；
-  用 zip 更新的，要在系统设置里先把 uulan 从这两个列表里删掉（「−」），再重新添加。
+  macOS 的「屏幕录制」「辅助功能」权限认的是签名。发布版用 uulan 自己的证书签名（不是 Apple 开发者签名，所以第一次
+  打开还是会被拦），每个版本签名一致，更新后授权照样有效，不用重新允许。从签名还不固定的旧版本（最早发布的那份 0.4.0
+  安装包和更早的版本，都是 ad-hoc 签名）更新过来时要再允许一次：旧授权已经失效，系统设置里却仍显示打开着。pkg 安装时
+  会把失效的旧授权清掉，uulan 打开后直接提示；用 zip 更新的，要在系统设置里先把 uulan 从这两个列表里删掉（「−」），
+  再重新添加。
 - `uulan-windows-x64-setup.exe`：Windows 10 / 11 x64 的安装包，推荐用这个。装到 `C:\Program Files\uulan`，
   可以选装系统服务（锁屏和 UAC，见[系统服务](#windows-系统服务)）、开机启动和桌面快捷方式，并加一条防火墙规则「uulan」
   （专用和域网络）。**更新**：下载新版安装包直接运行，设置和上次的选择都会保留；安装时会关掉正在运行的 uulan
@@ -336,7 +338,9 @@ tools/package-mac.sh
 
 产出 `dist/uulan.app` 和裸二进制 `dist/uulan`。脚本会用钥匙串里第一个 Apple Development 或 Developer ID 证书签名，
 也可以用 `UULAN_SIGN_ID` 指定。签名固定时，更新后不用重新授权屏幕录制和辅助功能；没有证书时退回 ad-hoc 签名，
-每次更新都要重新授权。
+每次更新都要重新授权。发布版由 CI 用 uulan 自己的自签名证书「uulan Release Signing」签名，证书在仓库的 Secrets
+`MACOS_SIGN_P12`（p12 的 base64）和 `MACOS_SIGN_P12_PASSWORD` 里；打 tag 发布时没有它会直接失败，免得发出签名
+变了的版本（那样所有用户更新后都要重新授权）。这张证书要一直用下去，换了证书等于换了签名。
 
 ```bash
 tools/package-mac-pkg.sh
@@ -413,8 +417,8 @@ Windows 控制端在 `%APPDATA%\uulan\client.log`，被控端在 `host.log`（�
    `tools/awdl-permission.sh`（要输管理员密码，只放行 `ifconfig awdl0 down/up` 两条命令，`--remove` 撤销），
    之后会话走 Wi-Fi 时 uulan 会自动关掉 AWDL，结束后再打开。
 7. Mac 版只在 Apple 芯片上测过。Windows ↔ Mac 两个方向都在用；Windows ↔ Windows、Mac ↔ Mac 协议上支持，测得少。
-8. Releases 里的 Mac 包是 ad-hoc 签名，每次更新都要重新授权屏幕录制和辅助功能（pkg 会先清掉失效的旧授权）。
-   自己用开发者证书编译可以避免。
+8. Releases 里的 Mac 包没有 Apple 开发者签名和公证，第一次打开要到「隐私与安全性」点「仍要打开」。它用 uulan
+   自己的证书签名，更新后屏幕录制和辅助功能的授权照样有效。
 
 ## 许可
 

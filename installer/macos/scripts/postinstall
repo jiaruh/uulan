@@ -2,10 +2,11 @@
 # uulan.pkg runs this as root after it put uulan.app into /Applications ($2).
 #
 #  - Screen Recording and Accessibility: macOS gives them to an app's code signature, not to its
-#    name. When the new build is signed differently from the copy it replaced (every release
-#    build is ad-hoc signed, so every update is), the old permissions no longer apply, yet System
-#    Settings still shows uulan switched on; capture and input just fail. Clearing them makes
-#    uulan ask again, the same as on a first install.
+#    name. Release builds are signed with uulan's own certificate, so an update keeps them. When
+#    the new build is signed differently from the copy it replaced (an ad-hoc build: the first
+#    0.4.0 package and older ones), the old permissions no longer apply, yet System Settings
+#    still shows uulan switched on; capture and input just fail. Clearing them makes uulan ask
+#    again, the same as on a first install.
 #  - Starts uulan for the signed-in user: in the menu bar again if it was running before the
 #    update, with its window after a first install from the Installer app.
 set -u
