@@ -376,12 +376,9 @@ class SessionSurfaceView(
                         event.eventTime,
                     )
                 } else {
-                    if (kotlin.math.hypot(event.x - event.x, 0f) >= 0f) {
-                        gesture.onSingleMove(event.x, event.y, event.eventTime)
-                    }
-                    if (kotlin.math.abs(event.x - event.historySize.let { event.x }) >= 0f) {
-                        // longPress cancelled inside onSingleMove when moved past slop
-                    }
+                    // A finger that moved past the slop before the long press fired keeps moving
+                    // the pointer: onLongPress ignores it.
+                    gesture.onSingleMove(event.x, event.y, event.eventTime)
                 }
             }
             MotionEvent.ACTION_POINTER_UP -> {

@@ -106,6 +106,33 @@ class TouchGestureStateMachineTest {
     }
 
     @Test
+    fun trackpadLongPressDragsWithoutDoubleTap() {
+        val (sm, events) = createMachine(TouchMode.Trackpad)
+
+        // Hold still: the long press presses the left button where the pointer is.
+        sm.onDown(200f, 200f, 5000L)
+        sm.onSingleMove(201f, 200f, 5200L)
+        assertTrue(events.none { it is Event.Btn })
+        sm.onLongPress()
+        assertTrue(events.single { it is Event.Btn }.let { (it as Event.Btn).button == UulanNative.BUTTON_LEFT && it.down })
+        // Moving drags, lifting releases (no extra click).
+        sm.onSingleMove(300f, 260f, 5600L)
+        assertTrue(events.any { it is Event.Move })
+        sm.onUp(300f, 260f, 5700L, false)
+        val buttons = events.filterIsInstance<Event.Btn>()
+        assertEquals(2, buttons.size)
+        assertTrue(buttons.last().let { it.button == UulanNative.BUTTON_LEFT && !it.down })
+
+        events.clear()
+        // Moving first is a pointer move: a late long press does nothing.
+        sm.onDown(200f, 200f, 7000L)
+        sm.onSingleMove(260f, 200f, 7100L)
+        sm.onLongPress()
+        sm.onUp(260f, 200f, 7600L, false)
+        assertTrue(events.none { it is Event.Btn })
+    }
+
+    @Test
     fun twoFingerPinchZoomsAndScrollRespectsDirection() {
         val (sm, events) = createMachine(TouchMode.Trackpad, naturalScroll = true)
         sm.onDown(400f, 500f, 100L)

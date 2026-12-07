@@ -10,7 +10,8 @@ import kotlin.math.min
 /**
  * Pure, testable touch gesture state machine supporting:
  * - **Trackpad mode** (default): single-finger move moves remote pointer with velocity gain;
- *   single-finger tap = left click; double-tap-and-hold = left-button drag;
+ *   single-finger tap = left click; long-press (hold still for [LONG_PRESS_MS]) or
+ *   double-tap-and-hold = left-button drag;
  *   two-finger tap = right click; three-finger tap = middle click;
  *   two-finger swipe = vertical/horizontal scroll; two-finger pinch = 1x..4x zoom & pan.
  * - **Direct touch mode**: single-finger tap = left click at finger location;

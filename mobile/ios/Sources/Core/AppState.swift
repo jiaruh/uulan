@@ -27,7 +27,7 @@ enum TouchInputMode: String, CaseIterable, Codable, Identifiable {
 
     var description: String {
         switch self {
-        case .trackpad: return "单指移动光标、轻点左键、双击按住拖拽、双指轻点右键、双指滚轮、三指中键"
+        case .trackpad: return "单指移动光标、轻点左键、长按后拖动、双指轻点右键、双指滚轮、三指中键"
         case .directTouch: return "手指点击位置直接作为鼠标左键位置，适合快速点击按钮与表单"
         }
     }

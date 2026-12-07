@@ -102,6 +102,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     private var singleTapGR: UITapGestureRecognizer!
     private var doubleTapGR: UITapGestureRecognizer!
     private var doubleTapDragGR: UILongPressGestureRecognizer!
+    private var holdDragGR: UILongPressGestureRecognizer!
     private var twoFingerTapGR: UITapGestureRecognizer!
     private var threeFingerTapGR: UITapGestureRecognizer!
     private var twoFingerPanGR: UIPanGestureRecognizer!
@@ -191,6 +192,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         let isDirect = vm.inputMode == .directTouch
         trackpadPanGR.isEnabled = !isDirect
         doubleTapDragGR.isEnabled = !isDirect
+        holdDragGR.isEnabled = !isDirect
         threeFingerTapGR.isEnabled = !isDirect
         doubleTapGR.isEnabled = !isDirect
         singleTapGR.isEnabled = !isDirect
@@ -417,7 +419,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         addGestureRecognizer(doubleTapGR)
 
         // Trackpad: double-tap and hold -> drag
-        doubleTapDragGR = UILongPressGestureRecognizer(target: self, action: #selector(handleDoubleTapDrag(_:)))
+        doubleTapDragGR = UILongPressGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
         doubleTapDragGR.numberOfTapsRequired = 1
         doubleTapDragGR.minimumPressDuration = 0.14
         doubleTapDragGR.allowableMovement = 25
@@ -425,9 +427,22 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         doubleTapDragGR.delegate = self
         addGestureRecognizer(doubleTapDragGR)
 
+        // Trackpad: hold still, then move -> drag. Moving first is a pointer move instead: the
+        // pan recognizes once the finger leaves allowableMovement, and this one fails.
+        holdDragGR = UILongPressGestureRecognizer(target: self, action: #selector(handleDrag(_:)))
+        holdDragGR.numberOfTapsRequired = 0
+        holdDragGR.minimumPressDuration = 0.5
+        holdDragGR.allowableMovement = 10
+        holdDragGR.allowedTouchTypes = directTouch
+        holdDragGR.delegate = self
+        addGestureRecognizer(holdDragGR)
+
+        // A lifted finger fails the holds at once, so taps aren't delayed by these.
         singleTapGR.require(toFail: doubleTapGR)
         singleTapGR.require(toFail: doubleTapDragGR)
+        singleTapGR.require(toFail: holdDragGR)
         doubleTapGR.require(toFail: doubleTapDragGR)
+        doubleTapGR.require(toFail: holdDragGR)
 
         // Both modes: 2-finger tap -> right click
         twoFingerTapGR = UITapGestureRecognizer(target: self, action: #selector(handleTwoFingerTap(_:)))
@@ -520,7 +535,8 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     private var lastDragLocation: CGPoint = .zero
 
-    @objc private func handleDoubleTapDrag(_ gr: UILongPressGestureRecognizer) {
+    /// Left-button drag: double-tap and hold, or hold still (doubleTapDragGR / holdDragGR).
+    @objc private func handleDrag(_ gr: UILongPressGestureRecognizer) {
         let loc = gr.location(in: self)
         switch gr.state {
         case .began:

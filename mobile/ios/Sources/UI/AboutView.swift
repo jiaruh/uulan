@@ -40,7 +40,7 @@ struct AboutView: View {
                 VStack(alignment: .leading, spacing: 6) {
                     Text("触控板模式（默认）")
                         .font(.subheadline.weight(.medium))
-                    Text("• 单指拖动：移动远程鼠标指针\n• 单指轻点：左键点击\n• 双击并按住拖动：左键按住拖拽\n• 双指轻点：右键点击\n• 双指滑动：滚轮（放大时平移画面）\n• 三指轻点：中键点击\n• 双指捏合：1x–4x 缩放画面")
+                    Text("• 单指拖动：移动远程鼠标指针\n• 单指轻点：左键点击\n• 长按半秒后拖动（或双击并按住拖动）：左键按住拖拽\n• 双指轻点：右键点击\n• 双指滑动：滚轮（放大时平移画面）\n• 三指轻点：中键点击\n• 双指捏合：1x–4x 缩放画面")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
