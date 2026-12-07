@@ -567,6 +567,13 @@ impl Inner {
     }
 }
 
+/// The most file data the connection keeps on its way at once (its send buffer). Left to
+/// itself TCP grows that buffer until the router's or the Wi-Fi access point's queue is full, and
+/// the session's video and input packets then wait in that queue behind file data: tens of
+/// milliseconds on Wi-Fi. 256 KB adds at most ~2 ms at 1 Gbit/s (~5 ms at 400 Mbit/s) and still
+/// fills a gigabit link whose round trip is under 2 ms.
+const FILE_SNDBUF: usize = 256 << 10;
+
 #[derive(Clone)]
 pub struct FileLink(Arc<Inner>);
 
@@ -608,6 +615,8 @@ impl FileLink {
     }
 
     fn start(s: TcpStream, dest: DestFn, ev: EventFn) -> io::Result<FileLink> {
+        // Both ends send (files go both ways), so both cap what is on its way.
+        let _ = socket2::SockRef::from(&s).set_send_buffer_size(FILE_SNDBUF);
         let (rd, sock) = (s.try_clone()?, s.try_clone()?);
         let inner = Arc::new(Inner {
             w: Mutex::new(s),
