@@ -263,9 +263,25 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     private var closeReason: String?
     private let startFullscreen: Bool
+    private let targetDisplayID: CGDirectDisplayID?
+    private let restoredFrame: NSRect?
+    private let startZoomed: Bool
+    private var lastNormalFrame: NSRect?
+    var closedWindowPlace: [String: Any]?
+
+    private static let invisibleCursor: NSCursor = {
+        let img = NSImage(size: NSSize(width: 1, height: 1), flipped: false) { _ in true }
+        return NSCursor(image: img, hotSpot: .zero)
+    }()
+
+    struct WindowPlacement {
+        let displayID: CGDirectDisplayID?
+        let rect: NSRect?
+        let zoomed: Bool
+    }
 
     init(session: ViewerSession, swapPref: Bool = true, showStats: Bool = false, fullscreen: Bool = false,
-         showToolbar: Bool = true, edgePos: CGFloat = 0.5) {
+         showToolbar: Bool = true, edgePos: CGFloat = 0.5, placement: WindowPlacement? = nil) {
         self.session = session
         self.reconnectCoordinator = ViewerReconnectCoordinator(initialParams: session.params)
         let info = session.info
@@ -274,13 +290,17 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         self.startFullscreen = fullscreen
         self.showToolbar = showToolbar
         self.edgePos = max(0.0, min(1.0, edgePos))
+        self.targetDisplayID = placement?.displayID
+        self.restoredFrame = placement?.rect
+        self.startZoomed = placement?.zoomed ?? false
 
         renderer = VideoRenderer(hevc: info.hevc, chroma444: info.chroma444) { [weak session] in session?.requestKeyframeThrottled() }
         view = ViewerView(videoLayer: renderer.layer)
         let sw = CGFloat(max(info.width, 16)), sh = CGFloat(max(info.height, 9))
         view.streamSize = CGSize(width: sw, height: sh)
 
-        let vf = (NSScreen.main ?? NSScreen.screens[0]).visibleFrame
+        let targetScreen = Self.screen(for: placement?.displayID) ?? NSScreen.main ?? NSScreen.screens[0]
+        let vf = targetScreen.visibleFrame
         let k = min(1, vf.width * 0.85 / sw, (vf.height - 28) * 0.85 / sh)
         let rect = NSRect(x: 0, y: 0, width: (sw * k).rounded(), height: (sh * k).rounded())
         window = NSWindow(contentRect: rect, styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -317,12 +337,33 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         updateStatsDisplay()
     }
 
+    private static func screen(for displayID: CGDirectDisplayID?) -> NSScreen? {
+        guard let displayID, displayID != 0 else { return nil }
+        return NSScreen.screens.first {
+            ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == displayID
+        }
+    }
+
     func show() {
-        window.center()
+        if let restoredFrame {
+            window.setFrame(restoredFrame, display: false)
+        } else {
+            let targetScreen = Self.screen(for: targetDisplayID) ?? NSScreen.main ?? NSScreen.screens[0]
+            let vf = targetScreen.visibleFrame
+            let sz = window.frame.size
+            let x = (vf.minX + max(0, (vf.width - sz.width) / 2)).rounded()
+            let y = (vf.minY + max(0, (vf.height - sz.height) / 2)).rounded()
+            window.setFrameOrigin(NSPoint(x: x, y: y))
+        }
+        lastNormalFrame = window.frame
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(view)
-        if startFullscreen { DispatchQueue.main.async { [weak self] in self?.toggleFullScreen() } }
+        if startFullscreen {
+            DispatchQueue.main.async { [weak self] in self?.toggleFullScreen() }
+        } else if startZoomed && !window.isZoomed {
+            window.zoom(nil)
+        }
 
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] e in
             guard let self, !self.closed, !self.menuOpen, e.window === self.window, self.window.isKeyWindow else { return e }
@@ -1083,6 +1124,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     func windowWillEnterFullScreen(_ notification: Notification) {
+        if !isFullscreen && !window.isZoomed {
+            lastNormalFrame = window.frame
+        }
         window.toolbar?.isVisible = false
     }
 
@@ -1113,7 +1157,16 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
     }
 
+    func windowDidMove(_ notification: Notification) {
+        if !isFullscreen && !window.isZoomed {
+            lastNormalFrame = window.frame
+        }
+    }
+
     func windowDidResize(_ notification: Notification) {
+        if !isFullscreen && !window.isZoomed {
+            lastNormalFrame = window.frame
+        }
         scheduleViewport()
         applyCursor()
         view.edgeChrome.layoutInSuperview()
@@ -1152,6 +1205,12 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func windowWillClose(_ notification: Notification) {
         guard !closed else { return }
         closed = true
+        closedWindowPlace = MacDisplayPlacement.capture(
+            window: window,
+            normalFrame: (!isFullscreen && !window.isZoomed) ? window.frame : (lastNormalFrame ?? window.frame),
+            zoomed: !isFullscreen && window.isZoomed,
+            fallbackScreen: Self.screen(for: targetDisplayID)
+        )
         if let s = window.attachedSheet { window.endSheet(s) }
         reconnectCoordinator.cancel()
         unlockMouse()

@@ -31,10 +31,16 @@ impl Rect {
         Rect::new(self.left + dx, self.top + dy, self.right + dx, self.bottom + dy)
     }
 
-    /// Area shared with `o` (0 if they don't touch).
-    fn overlap(&self, o: &Rect) -> i64 {
+    /// Intersection size with `o`: (width, height), 0 if they don't touch.
+    fn overlap_size(&self, o: &Rect) -> (i64, i64) {
         let w = (self.right.min(o.right) - self.left.max(o.left)).max(0) as i64;
         let h = (self.bottom.min(o.bottom) - self.top.max(o.top)).max(0) as i64;
+        (w, h)
+    }
+
+    /// Area shared with `o` (0 if they don't touch).
+    fn overlap(&self, o: &Rect) -> i64 {
+        let (w, h) = self.overlap_size(o);
         w * h
     }
 }
@@ -125,8 +131,20 @@ fn find_monitor(p: &WindowPlace, monitors: &[Monitor]) -> Option<usize> {
         return by_id;
     }
     // Its id changed (another port, driver update) or another monitor took its place: the one
-    // the window overlaps most. A window that was on an unplugged monitor overlaps none.
-    let (i, area) = monitors.iter().enumerate().map(|(i, m)| (i, m.rect.overlap(&p.rect))).max_by_key(|&(_, a)| a)?;
+    // the window overlaps significantly. A window snapped on an unplugged monitor with only its
+    // resize overhang (e.g. 8 px) touching an adjacent monitor must fall back to primary instead.
+    let win_area = (p.rect.width().max(0) as i64) * (p.rect.height().max(0) as i64);
+    let (i, area) = monitors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, m)| {
+            let (iw, ih) = m.rect.overlap_size(&p.rect);
+            let area = iw * ih;
+            let mon_area = (m.rect.width().max(0) as i64) * (m.rect.height().max(0) as i64);
+            let significant = iw > 64 && ih > 64 && (area * 5 >= win_area || area * 5 >= mon_area);
+            significant.then_some((i, area))
+        })
+        .max_by_key(|&(_, a)| a)?;
     (area > 0).then_some(i)
 }
 
@@ -225,6 +243,15 @@ mod tests {
         let r = choose(&[p], "mac:7878", &small).unwrap().rect.unwrap();
         assert_eq!((r.width(), r.height()), (1280 + 2 * O, 720 + O));
         assert_eq!((r.left, r.top), (2560 - O, 0));
+    }
+
+    #[test]
+    fn snapped_window_overhang_on_unplugged_monitor_falls_back_to_primary() {
+        let d = desk();
+        // Snapped to the left half of B: 8 px resize border overhangs into A.
+        let p = place("mac:7878", &d[1], Rect::new(2560 - 8, 0, 2560 + 960 + 8, 1080 + 8), false);
+        let t = choose(&[p], "mac:7878", &d[..1]).unwrap();
+        assert_eq!(t, Target { monitor: 0, rect: None, maximized: false });
     }
 
     #[test]

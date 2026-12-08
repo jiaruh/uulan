@@ -82,6 +82,97 @@ public func ls_hevc_decode_supported() -> Bool { VTIsHardwareDecodeSupported(kCM
 @_cdecl("ls_hevc_444_supported")
 public func ls_hevc_444_supported() -> Bool { hevc444Supported() }
 
+@_cdecl("ls_monitors_json")
+public func ls_monitors_json() -> UnsafeMutablePointer<CChar>? {
+    let read = { () -> String in MacDisplayPlacement.monitorsJSON() }
+    return cString(Thread.isMainThread ? read() : DispatchQueue.main.sync(execute: read))
+}
+
+enum MacDisplayPlacement {
+    static func displayID(of screen: NSScreen) -> CGDirectDisplayID {
+        (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+            .map { CGDirectDisplayID($0.uint32Value) } ?? 0
+    }
+
+    static func monitorID(for displayID: CGDirectDisplayID) -> String {
+        let v = CGDisplayVendorNumber(displayID)
+        let m = CGDisplayModelNumber(displayID)
+        let ser = CGDisplaySerialNumber(displayID)
+        return ser != 0
+            ? String(format: "%08x-%08x-%08x", v, m, ser)
+            : String(format: "%08x-%08x-%08x", v, m, displayID)
+    }
+
+    private static func primaryHeight() -> CGFloat {
+        NSScreen.screens.first?.frame.height ?? CGDisplayBounds(CGMainDisplayID()).height
+    }
+
+    static func toTopDownRect(_ r: NSRect, primaryH: CGFloat) -> [Int] {
+        [
+            Int(r.minX.rounded()),
+            Int((primaryH - r.maxY).rounded()),
+            Int(r.maxX.rounded()),
+            Int((primaryH - r.minY).rounded()),
+        ]
+    }
+
+    static func fromTopDownRect(_ arr: [Int], primaryH: CGFloat) -> NSRect? {
+        guard arr.count == 4 else { return nil }
+        let (l, t, r, b) = (arr[0], arr[1], arr[2], arr[3])
+        guard r > l, b > t else { return nil }
+        return NSRect(x: CGFloat(l), y: primaryH - CGFloat(b), width: CGFloat(r - l), height: CGFloat(b - t))
+    }
+
+    static func monitorsJSON() -> String {
+        let screens = NSScreen.screens
+        let primaryH = primaryHeight()
+        let mainID = CGMainDisplayID()
+        let list: [[String: Any]] = screens.enumerated().map { idx, s in
+            let did = displayID(of: s)
+            let sc = ViewerSession.screenInfo(for: did)
+            var d: [String: Any] = [
+                "id": monitorID(for: did),
+                "display_id": Int(did),
+                "rect": toTopDownRect(s.frame, primaryH: primaryH),
+                "work": toTopDownRect(s.visibleFrame, primaryH: primaryH),
+                "primary": (did != 0 && did == mainID) || (mainID == 0 && idx == 0),
+            ]
+            if let sc {
+                d["screen_w"] = sc.width
+                d["screen_h"] = sc.height
+                d["screen_scale"] = max(100, sc.scale)
+            }
+            return d
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: list) else { return "[]" }
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func capture(window: NSWindow, normalFrame: NSRect, zoomed: Bool, fallbackScreen: NSScreen?) -> [String: Any]? {
+        let screens = NSScreen.screens
+        let scr = window.screen ?? fallbackScreen ?? screens.first
+        guard let scr else { return nil }
+        let did = displayID(of: scr)
+        let primaryH = primaryHeight()
+        return [
+            "monitor": monitorID(for: did),
+            "monitor_rect": toTopDownRect(scr.frame, primaryH: primaryH),
+            "work": toTopDownRect(scr.visibleFrame, primaryH: primaryH),
+            "rect": toTopDownRect(normalFrame, primaryH: primaryH),
+            "maximized": zoomed,
+        ]
+    }
+
+    static func parsePlacement(_ obj: [String: Any]?) -> ViewerController.WindowPlacement? {
+        guard let obj else { return nil }
+        let did = (obj["display_id"] as? NSNumber).map { CGDirectDisplayID($0.uint32Value) }
+        let rectArr = (obj["rect"] as? [NSNumber])?.map(\.intValue)
+        let rect = rectArr.flatMap { fromTopDownRect($0, primaryH: primaryHeight()) }
+        let zoomed = (obj["maximized"] as? Bool) ?? false
+        return ViewerController.WindowPlacement(displayID: did, rect: rect, zoomed: zoomed)
+    }
+}
+
 // MARK: permissions
 
 /// Bit 0: Screen Recording, bit 1: Accessibility.
@@ -195,7 +286,7 @@ private final class ViewerSlot {
     }
 
     /// The last event for this handle; ctx may be freed once it returns.
-    func finish(_ error: String?, swap: Bool?, stats: Bool?, edgePos: CGFloat? = nil, fullscreen: Bool? = nil) {
+    func finish(_ error: String?, swap: Bool?, stats: Bool?, edgePos: CGFloat? = nil, fullscreen: Bool? = nil, windowPlace: [String: Any]? = nil) {
         guard !finished else { return }
         finished = true
         var o: [String: Any] = ["event": "closed", "error": error ?? NSNull()]
@@ -203,6 +294,7 @@ private final class ViewerSlot {
         if let stats { o["show_stats"] = stats }
         if let edgePos { o["edge_pos"] = Double(edgePos) }
         if let fullscreen { o["fullscreen"] = fullscreen }
+        if let windowPlace { o["window_place"] = windowPlace }
         emit(cb, ctx, o)
     }
 }
@@ -285,6 +377,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
     let fullscreen = bool("fullscreen", false)
     let showToolbar = bool("show_toolbar", true)
     let edgePos = CGFloat((obj["edge_pos"] as? NSNumber)?.doubleValue ?? 0.5)
+    let placeObj = obj["window_place"] as? [String: Any]
 
     onMain { viewerSlots[id] = slot }
     DispatchQueue.global(qos: .userInitiated).async {
@@ -308,7 +401,8 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             }
             let i = session.info
             let c = ViewerController(session: session, swapPref: swap, showStats: stats, fullscreen: fullscreen,
-                                     showToolbar: showToolbar, edgePos: edgePos)
+                                     showToolbar: showToolbar, edgePos: edgePos,
+                                     placement: MacDisplayPlacement.parsePlacement(placeObj))
             // Register controller BEFORE emitting "connected" so immediate ls_viewer_set_ui finds it.
             slot.controller = c
             c.viewerId = id
@@ -353,7 +447,7 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
                 // The swap only applies to Windows hosts: don't let a Mac session overwrite it.
                 let windowsHost = (c?.session.info.hostOS ?? i.hostOS) == P.osWindows
                 slot.finish(reason, swap: windowsHost ? c?.swapCmdCtrl : nil, stats: c?.showStats,
-                            edgePos: c?.edgePos, fullscreen: c?.isFullscreen)
+                            edgePos: c?.edgePos, fullscreen: c?.isFullscreen, windowPlace: c?.closedWindowPlace)
                 slot.controller = nil
             }
             slot.emitEvent(infoEventPayload("connected", i))

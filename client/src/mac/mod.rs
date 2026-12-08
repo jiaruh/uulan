@@ -6,6 +6,7 @@ mod viewer_files_test;
 
 use uulan_core::config::{Config, Settings};
 use uulan_core::files::{self, ClipFiles, ClipShelf, Dir, EventFn, FileEvent, FileLink, PasteStart, Purpose, Transfers};
+use uulan_core::placement::{self, Monitor, Rect, WindowPlace};
 use uulan_core::proto;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
 use uulan_core::session_ui::{self, Cmd, Viewer};
@@ -29,6 +30,7 @@ extern "C" {
     fn ls_interface_kinds() -> *mut c_char;
     fn ls_hevc_decode_supported() -> bool;
     fn ls_hevc_444_supported() -> bool;
+    fn ls_monitors_json() -> *mut c_char;
     fn ls_permissions() -> u32;
     fn ls_open_permission_settings(kind: i32);
     fn ls_host_start(port: u16, password: *const c_char, cb: EventCb, ctx: *mut c_void) -> *mut c_char;
@@ -448,9 +450,63 @@ extern "C" fn viewer_event(ctx: *mut c_void, json: *const c_char) {
     }
 }
 
-fn viewer_params_json(req: &SessionRequest, game: bool) -> String {
+fn parse_rect(v: &Value) -> Option<Rect> {
+    let a = v.as_array()?;
+    if a.len() != 4 {
+        return None;
+    }
+    Some(Rect::new(
+        a[0].as_i64()? as i32,
+        a[1].as_i64()? as i32,
+        a[2].as_i64()? as i32,
+        a[3].as_i64()? as i32,
+    ))
+}
+
+fn resolve_window_placement(req: &mut SessionRequest) -> Option<Value> {
+    struct MacMon {
+        info: Monitor,
+        display_id: u32,
+        screen: Option<(u16, u16, u16)>,
+    }
+    let text = take(unsafe { ls_monitors_json() })?;
+    let arr: Vec<Value> = serde_json::from_str(&text).ok()?;
+    let mons: Vec<MacMon> = arr
+        .into_iter()
+        .filter_map(|m| {
+            let id = m["id"].as_str()?.to_string();
+            let rect = parse_rect(&m["rect"])?;
+            let work = parse_rect(&m["work"])?;
+            let primary = m["primary"].as_bool().unwrap_or(false);
+            let display_id = m["display_id"].as_u64().unwrap_or(0) as u32;
+            let sw = m["screen_w"].as_u64().unwrap_or(0) as u16;
+            let sh = m["screen_h"].as_u64().unwrap_or(0) as u16;
+            let sc = m["screen_scale"].as_u64().unwrap_or(100) as u16;
+            let screen = (sw > 0 && sh > 0).then_some((sw, sh, sc.max(100)));
+            Some(MacMon {
+                info: Monitor { id, rect, work, primary, overhang: 0 },
+                display_id,
+                screen,
+            })
+        })
+        .collect();
+    let list: Vec<Monitor> = mons.iter().map(|m| m.info.clone()).collect();
+    let host = placement::host_key(&req.addr, req.port);
+    let target = placement::choose(&req.settings.window_places, &host, &list)?;
+    let mon = &mons[target.monitor];
+    if let Some(sc) = mon.screen {
+        req.screen = Some(sc);
+    }
+    Some(json!({
+        "display_id": mon.display_id,
+        "rect": target.rect.map(|r| json!([r.left, r.top, r.right, r.bottom])),
+        "maximized": target.maximized,
+    }))
+}
+
+fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Value>) -> String {
     let p = req.params(game);
-    json!({
+    let mut obj = json!({
         "host": req.addr,
         "port": req.port,
         "password": p.password,
@@ -469,8 +525,16 @@ fn viewer_params_json(req: &SessionRequest, game: bool) -> String {
         "show_toolbar": req.settings.show_toolbar,
         "edge_pos": req.settings.edge_pos,
         "fullscreen": req.settings.fullscreen,
-    })
-    .to_string()
+    });
+    if let Some((sw, sh, sc)) = p.screen {
+        obj["screen_w"] = json!(sw);
+        obj["screen_h"] = json!(sh);
+        obj["screen_scale"] = json!(sc);
+    }
+    if let Some(wp) = window_place {
+        obj["window_place"] = wp.clone();
+    }
+    obj.to_string()
 }
 
 fn save_settings(settings: &Settings) {
@@ -610,7 +674,7 @@ impl MacSession {
         if !for_game {
             self.toast("正在应用新设置…");
         }
-        let j = cstr(&viewer_params_json(&self.req, self.game));
+        let j = cstr(&viewer_params_json(&self.req, self.game, None));
         unsafe { ls_viewer_reconnect(self.id, j.as_ptr()) };
     }
 
@@ -1066,7 +1130,8 @@ impl MacSession {
 /// One viewer session in a Swift window, from connect to close (on the session thread).
 fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     req.resolve_native();
-    let params = viewer_params_json(&req, false);
+    let window_place = resolve_window_placement(&mut req);
+    let params = viewer_params_json(&req, false, window_place.as_ref());
     let mut end = SessionEnd {
         settings: req.settings.clone(),
         display_id: req.display_id,
@@ -1178,6 +1243,24 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 if let Some(b) = v["swap_ctrl_cmd"].as_bool() {
                     if sess.stream.as_ref().is_some_and(|s| s.host_os != proto::OS_MAC) {
                         sess.req.settings.swap_ctrl_cmd = b;
+                    }
+                }
+                if let Some(wp) = v.get("window_place").filter(|x| x.is_object()) {
+                    if let (Some(monitor), Some(monitor_rect), Some(work), Some(rect)) = (
+                        wp["monitor"].as_str(),
+                        parse_rect(&wp["monitor_rect"]),
+                        parse_rect(&wp["work"]),
+                        parse_rect(&wp["rect"]),
+                    ) {
+                        let place = WindowPlace {
+                            host: placement::host_key(&sess.req.addr, sess.req.port),
+                            monitor: monitor.to_string(),
+                            monitor_rect,
+                            work,
+                            rect,
+                            maximized: wp["maximized"].as_bool().unwrap_or(false),
+                        };
+                        placement::remember(&mut sess.req.settings.window_places, place);
                     }
                 }
                 end.settings = sess.req.settings.clone();
