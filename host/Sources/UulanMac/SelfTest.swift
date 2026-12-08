@@ -182,13 +182,13 @@ private final class SelfTest {
             _ = try ViewerSession.connect(params(password: "wrong-\(password)", hevc: hevc))
             check(false, "密码错误时报错", "居然连上了")
         } catch {
-            check("\(error)".contains("密码错误"), "密码错误时报错", "「\(error)」")
+            check("\(error)".contains("密码不对"), "密码错误时报错", "「\(error)」")
         }
         do {
             _ = try ViewerSession.connect(params(port: port + 9, hevc: hevc))
             check(false, "端口没人监听时报错", "居然连上了")
         } catch {
-            check("\(error)".contains("对方没有运行被控端"), "端口没人监听时报错", "「\(error)」")
+            check("\(error)".contains("拒绝了连接"), "端口没人监听时报错", "「\(error)」")
         }
 
         // Session A: the stream.
