@@ -35,6 +35,7 @@ fn main() {
         }),
         host: Some(Arc::new(FakeHost)),
         session_command: None,
+        diagnostics: Arc::new(uulan_ui::Diagnostics::default),
     };
     let mut cfg = Config::default();
     cfg.host.password = "735102".into();
@@ -105,6 +106,32 @@ fn main() {
         println!("{path}");
     }
     }
+
+    // 关于 after 导出日志: where the zip went, and a failure.
+    for (export, name) in [
+        (
+            uulan_ui::LogExport::Done(r"C:\Users\me\Desktop\uulan-日志-DESKTOP-PC-20261208-142530.zip".into()),
+            "exported",
+        ),
+        (uulan_ui::LogExport::Failed("写入 C:\\Users\\me\\Desktop\\uulan-日志.zip.part: 拒绝访问。 (os error 5)".into()), "export-failed"),
+    ] {
+        cx.update(|cx| uulan_ui::theme_apply(Appearance::Dark, cx));
+        cx.update(|cx| {
+            state.update(cx, |s, cx| {
+                s.cfg.ui.appearance = Appearance::Dark;
+                s.page = Page::About;
+                s.log_export = export;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        let img = cx.capture_screenshot(handle).expect("offscreen rendering");
+        let path = format!("{out}/ui-about-{name}-dark.png");
+        img.save(&path).expect("save png");
+        println!("{path}");
+    }
+    cx.update(|cx| state.update(cx, |s, _| s.log_export = uulan_ui::LogExport::Idle));
 
     // A Windows host without the system service: the warning on 本机, in the sidebar and the
     // status bar.

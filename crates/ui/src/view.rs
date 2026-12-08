@@ -1154,25 +1154,101 @@ impl MainView {
             .child(v_flex().gap_2().child(section("远程窗口快捷键", &theme)).child(shortcuts))
             .child(
                 v_flex().gap_2().child(section("配置和日志", &theme)).child(
-                    group(&theme).child(
-                        h_flex()
-                            .px_4()
-                            .py_2()
-                            .gap_2()
-                            .justify_between()
-                            .child(div().text_sm().font_family(theme.mono_font_family.clone()).child(dir.clone()))
-                            .child(
-                                Button::new("copy-dir")
-                                    .icon(IconName::Copy)
-                                    .ghost()
-                                    .xsmall()
-                                    .tooltip("复制路径")
-                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dir.clone()))),
-                            ),
-                    ),
+                    group(&theme)
+                        .child(
+                            h_flex()
+                                .px_4()
+                                .py_2()
+                                .gap_2()
+                                .justify_between()
+                                .child(div().text_sm().font_family(theme.mono_font_family.clone()).child(dir.clone()))
+                                .child(
+                                    Button::new("copy-dir")
+                                        .icon(IconName::Copy)
+                                        .ghost()
+                                        .xsmall()
+                                        .tooltip("复制路径")
+                                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dir.clone()))),
+                                ),
+                        )
+                        .child(self.log_export_row(cx)),
                 ),
             )
             .into_any_element()
+    }
+
+    /// 关于 → 配置和日志: everything for a bug report in one zip, shown in Explorer / Finder.
+    fn log_export_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let export = self.state.read(cx).log_export.clone();
+        let running = matches!(export, LogExport::Running);
+        let hint = if cfg!(target_os = "macos") {
+            "把日志和这台 Mac 的系统信息打包成一个 zip，放进「下载」文件夹。遇到问题时把它发给开发者，里面没有密码。"
+        } else {
+            "把日志和这台电脑的系统、显卡、编码器信息打包成一个 zip，放到桌面。遇到问题时把它发给开发者，里面没有密码。"
+        };
+        let result = match export {
+            LogExport::Done(p) => Some((false, format!("已保存：{}", p.display()), Some(p))),
+            LogExport::Failed(e) => Some((true, format!("导出失败：{e}"), None)),
+            LogExport::Idle | LogExport::Running => None,
+        };
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_6()
+                    .justify_between()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap_0p5()
+                            .child(div().child("导出日志"))
+                            .child(div().text_sm().text_color(theme.muted_foreground).child(hint)),
+                    )
+                    .child(
+                        Button::new("export-logs")
+                            .icon(IconName::FileText)
+                            .label(if running { "正在导出" } else { "导出日志" })
+                            .small()
+                            .loading(running)
+                            .disabled(running)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.update(cx, |s, cx| {
+                                    s.export_logs();
+                                    cx.notify();
+                                })
+                            })),
+                    ),
+            )
+            .when_some(result, |d, (err, text, path)| {
+                d.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_sm()
+                                .text_color(if err { theme.danger } else { theme.success })
+                                .child(text),
+                        )
+                        .when_some(path, |d, p| {
+                            d.child(
+                                Button::new("reveal-logs")
+                                    .icon(IconName::FolderOpen)
+                                    .label(if cfg!(target_os = "macos") { "在访达中显示" } else { "在文件夹中显示" })
+                                    .ghost()
+                                    .xsmall()
+                                    .on_click(move |_, _, cx| cx.reveal_path(&p)),
+                            )
+                        }),
+                )
+            })
     }
 }
 

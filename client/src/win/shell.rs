@@ -30,6 +30,21 @@ pub fn downloads(token: Option<HANDLE>) -> PathBuf {
     }
 }
 
+/// This user's Desktop (where 导出日志 puts the zip; it may be redirected, e.g. to OneDrive).
+pub fn desktop() -> PathBuf {
+    use windows::Win32::UI::Shell::FOLDERID_Desktop;
+    unsafe {
+        if let Ok(p) = SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, HANDLE::default()) {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            if !s.is_empty() {
+                return PathBuf::from(s);
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Desktop")).unwrap_or_else(std::env::temp_dir)
+}
+
 /// The top level of what the viewer may browse here: the user's home, Desktop, Documents and
 /// Downloads (of `token`'s user; None: this process's), then the drives.
 pub fn browse_places(token: Option<HANDLE>) -> Vec<uulan_core::files::DirEntry> {

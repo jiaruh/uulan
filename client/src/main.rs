@@ -346,7 +346,27 @@ fn platform() -> uulan_ui::Platform {
         run_session: Arc::new(run_session),
         host,
         session_command: None,
+        diagnostics: Arc::new(diagnostics),
     }
+}
+
+/// For 关于 → 导出日志: the app's logs (%APPDATA%\uulan), the service's (%ProgramData%\uulan),
+/// this PC's graphics and encoders; the zip goes on the Desktop.
+#[cfg(windows)]
+fn diagnostics() -> uulan_ui::Diagnostics {
+    uulan_ui::Diagnostics {
+        log_dirs: [("app", uulan_core::config::data_dir()), ("service", Some(host::service::data_dir()))]
+            .into_iter()
+            .filter_map(|(label, dir)| Some((label, dir?)))
+            .collect(),
+        system: host::system_report(),
+        save_dir: Some(win::shell::desktop()),
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn diagnostics() -> uulan_ui::Diagnostics {
+    uulan_ui::Diagnostics::default()
 }
 
 fn run_session(req: SessionRequest, ctl: SessionCtl) -> SessionEnd {

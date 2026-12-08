@@ -32,6 +32,17 @@ pub enum Msg {
     Tray(TrayCmd),
     /// Connect (Windows: `uulan <host>` started while the app was already running).
     Connect(SessionRequest),
+    LogsExported(Result<std::path::PathBuf, String>),
+}
+
+/// 关于 → 导出日志.
+#[derive(Clone, Default)]
+pub enum LogExport {
+    #[default]
+    Idle,
+    Running,
+    Done(std::path::PathBuf),
+    Failed(String),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -131,6 +142,7 @@ pub struct AppState {
     pub host_error: Option<String>,
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
+    pub log_export: LogExport,
     tx: mpsc::UnboundedSender<Msg>,
     _rx: Task<()>,
 }
@@ -200,6 +212,7 @@ impl AppState {
             perm_warning: None,
             host_error: None,
             session_epoch: 0,
+            log_export: LogExport::Idle,
             tx,
             _rx: rx_task,
         }
@@ -226,6 +239,7 @@ impl AppState {
             perm_warning: None,
             host_error: None,
             session_epoch: 0,
+            log_export: LogExport::Idle,
             tx,
             _rx: rx_task,
         }
@@ -267,6 +281,15 @@ impl AppState {
             Msg::Tray(c) => self.tray(c, cx),
             Msg::Connect(req) if self.running.is_none() => self.start_session(req, true, cx),
             Msg::Connect(req) => self.set_message(true, format!("已经有一个会话在进行，没有连接 {}", req.addr)),
+            Msg::LogsExported(r) => {
+                self.log_export = match r {
+                    Ok(path) => {
+                        cx.reveal_path(&path);
+                        LogExport::Done(path)
+                    }
+                    Err(e) => LogExport::Failed(e),
+                }
+            }
         }
         cx.notify();
     }
@@ -343,6 +366,49 @@ impl AppState {
 
     pub fn set_message(&mut self, error: bool, text: impl Into<String>) {
         self.message = Some(Message { error, text: text.into() });
+    }
+
+    /// 导出日志: packs the logs into a zip on a background thread, then shows it in Explorer /
+    /// Finder.
+    pub fn export_logs(&mut self) {
+        if matches!(self.log_export, LogExport::Running) {
+            return;
+        }
+        self.log_export = LogExport::Running;
+        let app = self.diagnostics_text();
+        let (platform, tx) = (self.platform.clone(), self.tx.clone());
+        let spawned = std::thread::Builder::new().name("export-logs".into()).spawn(move || {
+            let r = crate::logs::export(&platform, &app).map_err(|e| format!("{e:#}"));
+            let _ = tx.unbounded_send(Msg::LogsExported(r));
+        });
+        if let Err(e) = spawned {
+            self.log_export = LogExport::Failed(e.to_string());
+        }
+    }
+
+    /// The app's side of the report: host switch, the last message, viewer settings (no passwords).
+    fn diagnostics_text(&self) -> String {
+        let v = &self.cfg.settings;
+        let mut s = format!(
+            "允许被控：{}，端口 {}\n控制设置：{:?} {} fps {:?} {:?} 4:4:4={}\n",
+            if self.host_on { "开" } else { "关" },
+            self.cfg.host.port,
+            v.resolution,
+            v.fps,
+            v.quality,
+            v.codec,
+            v.chroma_444
+        );
+        if let Some(e) = &self.host_error {
+            s += &format!("被控端错误：{e}\n");
+        }
+        if let Some(p) = &self.host_peer {
+            s += &format!("正在被控制：{p}\n");
+        }
+        if let Some(m) = &self.message {
+            s += &format!("最近的提示：{}\n", m.text);
+        }
+        s
     }
 
     /// Connect button.

@@ -100,6 +100,36 @@ pub fn platform() -> Platform {
         run_session: Arc::new(run_session),
         host: Some(Arc::new(MacHost)),
         session_command: Some(Arc::new(dispatch_app_command)),
+        diagnostics: Arc::new(diagnostics),
+    }
+}
+
+/// For 关于 → 导出日志: ~/Library/Logs/uulan (host.log has the viewer's and the host's output)
+/// and what this Mac is; the zip goes into Downloads, where received files go too (no new
+/// folder permission prompt, unlike the Desktop).
+fn diagnostics() -> uulan_ui::Diagnostics {
+    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+    let run = |cmd: &str, args: &[&str]| {
+        std::process::Command::new(cmd)
+            .args(args)
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default()
+    };
+    let mem: u64 = run("/usr/sbin/sysctl", &["-n", "hw.memsize"]).parse().unwrap_or(0);
+    let system = format!(
+        "macOS {} ({})\n机型 {}\n芯片 {}\n内存 {} GB\n",
+        run("/usr/bin/sw_vers", &["-productVersion"]),
+        run("/usr/bin/sw_vers", &["-buildVersion"]),
+        run("/usr/sbin/sysctl", &["-n", "hw.model"]),
+        run("/usr/sbin/sysctl", &["-n", "machdep.cpu.brand_string"]),
+        mem >> 30,
+    );
+    uulan_ui::Diagnostics {
+        log_dirs: vec![("", home.join("Library/Logs/uulan"))],
+        system,
+        save_dir: Some(home.join("Downloads")),
     }
 }
 

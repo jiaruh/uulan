@@ -3,6 +3,7 @@
 //! platform (lowest latency); this crate only starts sessions and the host through [`Platform`].
 
 mod icon;
+mod logs;
 #[cfg(target_os = "macos")]
 mod mac;
 mod state;
@@ -13,13 +14,14 @@ mod view;
 
 use gpui_kit::*;
 use uulan_core::session::{SessionCtl, SessionEnd, SessionRequest};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 /// The app icon's pixels (RGBA, `size`×`size`), for packaging.
 pub fn app_icon_rgba(size: u32, badge: bool) -> Vec<u8> {
     icon::rgba(size, badge)
 }
-pub use state::{parse_target, AppState, Msg, Page, TrayCmd};
+pub use state::{parse_target, AppState, LogExport, Msg, Page, TrayCmd};
 
 /// Sends to the app's state from any thread (`Launch::on_ready`).
 pub type MsgSender = futures::channel::mpsc::UnboundedSender<Msg>;
@@ -42,6 +44,19 @@ pub struct Platform {
     /// In-session commands from the app menu (macOS): "fullscreen", "swap", "stats", "refresh",
     /// "minimize", "close". None where the session window has its own menu (Windows).
     pub session_command: Option<Arc<dyn Fn(&str) + Send + Sync>>,
+    /// For 关于 → 导出日志 (called on a background thread).
+    pub diagnostics: Arc<dyn Fn() -> Diagnostics + Send + Sync>,
+}
+
+/// What 导出日志 packs, from the platform.
+#[derive(Default)]
+pub struct Diagnostics {
+    /// Folders whose log files (*.log, *.jsonl) go into the zip, under each label ("" = top).
+    pub log_dirs: Vec<(&'static str, PathBuf)>,
+    /// This machine for the report: OS version, graphics adapters, video encoders.
+    pub system: String,
+    /// Where the zip goes (Windows: the Desktop; macOS: Downloads). None: the temp folder.
+    pub save_dir: Option<PathBuf>,
 }
 
 /// A system permission the host needs (macOS: Screen Recording, Accessibility).

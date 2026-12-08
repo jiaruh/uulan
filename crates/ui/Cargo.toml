@@ -10,6 +10,10 @@ description = "uulan main window, settings and tray (GPUI), shared by macOS and 
 [dependencies]
 uulan-core = { path = "../core" }
 anyhow = "1"
+# 导出日志: local time for the file name, and the zip (both already in the tree through GPUI).
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+crc32fast = "1"
+flate2 = "1"
 futures = "0.3"
 gpui-kit = "=0.12.0"
 

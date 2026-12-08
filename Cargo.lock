@@ -7689,6 +7689,9 @@ name = "uulan-ui"
 version = "0.4.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "crc32fast",
+ "flate2",
  "futures",
  "gpui-kit",
  "image",

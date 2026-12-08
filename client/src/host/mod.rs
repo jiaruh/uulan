@@ -526,6 +526,109 @@ pub fn probe() {
     log(format!("viewer HEVC 4:4:4: {}", crate::win::d3d11va::describe_444()));
 }
 
+/// For 导出日志 (crates/ui logs.rs): the Windows version, how the host runs, the graphics
+/// adapters with their monitors, and the hardware video encoders. Cheap enough to run while
+/// hosting: nothing is captured or encoded.
+pub fn system_report() -> String {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+    let _com = crate::win::ComGuard::init();
+    let _mf = crate::win::MfGuard::startup();
+    let mut s = format!("Windows：{}\n", windows_version());
+    s += &format!(
+        "系统服务：{}；本程序以管理员身份运行：{}\n",
+        match service::state() {
+            None => "没装".to_string(),
+            Some(windows::Win32::System::Services::SERVICE_RUNNING) => "在运行".to_string(),
+            Some(st) => format!("装了但没在运行（状态 {}）", st.0),
+        },
+        if self_elevated() { "是" } else { "否" }
+    );
+    s += "\n显卡：\n";
+    let mut any = false;
+    unsafe {
+        if let Ok(f) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            for a in 0.. {
+                let Ok(ad) = f.EnumAdapters1(a) else { break };
+                let Ok(d) = ad.GetDesc1() else { continue };
+                any = true;
+                let name = String::from_utf16_lossy(&d.Description);
+                s += &format!(
+                    "  {} (VEN_{:04X} DEV_{:04X}, 显存 {} MB{})\n",
+                    name.trim_end_matches('\0'),
+                    d.VendorId,
+                    d.DeviceId,
+                    d.DedicatedVideoMemory >> 20,
+                    if d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 { "，软件渲染" } else { "" }
+                );
+                for o in 0.. {
+                    let Ok(out) = ad.EnumOutputs(o) else { break };
+                    let Ok(od) = out.GetDesc() else { continue };
+                    let r = od.DesktopCoordinates;
+                    s += &format!(
+                        "    {} {}×{} at ({},{}){}\n",
+                        String::from_utf16_lossy(&od.DeviceName).trim_end_matches('\0'),
+                        r.right - r.left,
+                        r.bottom - r.top,
+                        r.left,
+                        r.top,
+                        if od.AttachedToDesktop.as_bool() { "" } else { "（未接入桌面）" }
+                    );
+                }
+            }
+        }
+    }
+    if !any {
+        s += "  （一个都没找到）\n";
+    }
+    s += "\n可被控的显示器：\n";
+    let all = displays::all();
+    if all.is_empty() {
+        s += "  （没有）\n";
+    }
+    for d in all {
+        s += &format!("  {} \"{}\" {}×{}{} 在 {}\n", d.id, d.name, d.width(), d.height(), if d.main { " 主屏" } else { "" }, d.adapter);
+    }
+    s += "\n硬件视频编码器：\n";
+    let encoders = encoder::describe();
+    if encoders.is_empty() {
+        s += "  （没有）\n";
+    }
+    for e in encoders {
+        s += &format!("  {e}\n");
+    }
+    s
+}
+
+/// "Windows 10 Pro 22H2 (build 19045.5131)" from the registry (ProductName still says
+/// Windows 10 on Windows 11: the build number tells, 22000 and up).
+fn windows_version() -> String {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
+    const KEY: PCWSTR = w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let text = |name: PCWSTR| unsafe {
+        let mut buf = [0u16; 128];
+        let mut n = (buf.len() * 2) as u32;
+        RegGetValueW(HKEY_LOCAL_MACHINE, KEY, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr().cast()), Some(&mut n))
+            .ok()
+            .map(|_| String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]))
+            .unwrap_or_default()
+    };
+    let ubr = unsafe {
+        let mut v = 0u32;
+        let mut n = 4u32;
+        RegGetValueW(HKEY_LOCAL_MACHINE, KEY, w!("UBR"), RRF_RT_REG_DWORD, None, Some((&mut v as *mut u32).cast()), Some(&mut n))
+            .ok()
+            .map(|_| v)
+    };
+    format!(
+        "{} {} (build {}{})",
+        text(w!("ProductName")),
+        text(w!("DisplayVersion")),
+        text(w!("CurrentBuildNumber")),
+        ubr.map(|u| format!(".{u}")).unwrap_or_default()
+    )
+}
+
 fn start_discovery(port: u16, tcp_port: u16, name: String, enabled: Arc<AtomicBool>) -> Result<()> {
     let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     let _ = s.set_reuse_address(true);
