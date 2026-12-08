@@ -36,6 +36,10 @@ pub const T_FILE_PULL: u8 = 0x21;
 /// Host -> client: u8 1 = the lock screen, sign-in screen or a UAC prompt is up and this host
 /// can't capture it (it isn't the system service), 0 = the desktop is back.
 pub const T_SECURE_DESKTOP: u8 = 0x22;
+/// Host -> client: u8 1 + UTF-8 exe name = the window in front runs as administrator and Windows
+/// drops this host's injected input to it (the host isn't elevated, e.g. not the system service);
+/// sent again while the viewer keeps trying. u8 0 = input goes through again. Older viewers ignore it.
+pub const T_INPUT_BLOCKED: u8 = 0x23;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 

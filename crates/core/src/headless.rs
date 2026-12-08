@@ -65,6 +65,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 }
                 Event::Privacy(s) => eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported)"),
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
+                Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),
             }
         }
         if ended.is_some() {

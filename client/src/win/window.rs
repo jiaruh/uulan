@@ -922,6 +922,12 @@ impl Ui {
                 Event::Bye(code) => self.bye.set(Some(code)),
                 Event::SecureDesktop(true) => self.set_notice(crate::session::SECURE_DESKTOP_NOTICE),
                 Event::SecureDesktop(false) => {}
+                Event::InputBlocked(Some(app)) => self.set_notice(&crate::session::input_blocked_notice(&app)),
+                Event::InputBlocked(None) => {
+                    if self.notice.borrow().as_ref().is_some_and(|(n, _)| n.contains("Windows 拦下了远程的鼠标键盘")) {
+                        self.clear_notice();
+                    }
+                }
                 Event::Privacy(state) => {
                     let on = state == crate::proto::PRIVACY_ON;
                     let was = self.privacy.replace(on);

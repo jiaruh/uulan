@@ -25,6 +25,14 @@ pub struct SessionRequest {
 pub const SECURE_DESKTOP_NOTICE: &str =
     "对方电脑锁屏了或弹出了 UAC 授权窗口，要在对方电脑上安装 uulan 系统服务才能看到和操作";
 
+/// T_INPUT_BLOCKED: what the viewer shows while the host's input can't reach `app`.
+pub fn input_blocked_notice(app: &str) -> String {
+    format!(
+        "对方电脑前台是以管理员身份运行的「{app}」，Windows 拦下了远程的鼠标键盘；\
+         要在对方电脑上安装 uulan 系统服务（或以管理员身份运行 uulan）才能操作它"
+    )
+}
+
 /// Why the host closed the session (T_BYE).
 pub fn bye_message(code: u8) -> &'static str {
     match code {

@@ -13,7 +13,24 @@ pub struct Injector {
     /// The captured monitor in desktop coordinates.
     rect: RECT,
     state: Mutex<State>,
+    blocked: Mutex<Blocked>,
+    /// Tells the viewer Windows drops its input to this exe (Some) or lets it through again (None).
+    on_blocked: Box<dyn Fn(Option<&str>) + Send + Sync>,
 }
+
+/// An elevated window in front (check_foreground).
+#[derive(Default)]
+struct Blocked {
+    /// When the foreground window was last checked (net::now_us).
+    checked_us: u64,
+    /// The elevated process in front that the viewer was told about (0 = none), and its exe.
+    pid: u32,
+    app: String,
+    told_us: u64,
+}
+
+/// How often the viewer is reminded while it keeps sending input that Windows drops.
+const BLOCKED_REMIND_US: u64 = 15_000_000;
 
 #[derive(Default)]
 struct State {
@@ -22,10 +39,9 @@ struct State {
     pos: (i32, i32),
 }
 
-fn send(inputs: &[INPUT]) {
+fn send_input(inputs: &[INPUT]) {
     // The system host: input goes to the desktop in front (lock screen, UAC prompt or Default).
     super::desktop::follow_every(std::time::Duration::from_millis(500));
-    check_foreground();
     unsafe {
         let n = SendInput(inputs, std::mem::size_of::<INPUT>() as i32);
         if (n as usize) < inputs.len() && super::desktop::follow() {
@@ -34,45 +50,17 @@ fn send(inputs: &[INPUT]) {
     }
 }
 
-/// Windows drops injected input aimed at a window whose process runs as administrator unless we
-/// do too (UIPI), and SendInput doesn't report it: the viewer just can't do anything (not even
-/// click elsewhere) while such a window (Task Manager, an admin terminal, an installer) has the
-/// focus. Checked at most once a second while input arrives; logged once per such window.
-fn check_foreground() {
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+/// The process of the window in front (0 = none).
+fn foreground_pid() -> u32 {
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
-    static LAST_US: AtomicU64 = AtomicU64::new(0);
-    static WARNED_PID: AtomicU32 = AtomicU32::new(0);
-    let now = crate::net::now_us();
-    let last = LAST_US.load(Relaxed);
-    if last != 0 && now.saturating_sub(last) < 1_000_000 {
-        return;
-    }
-    LAST_US.store(now, Relaxed);
-    if self_elevated() {
-        return;
-    }
     let mut pid = 0u32;
     unsafe {
         let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return;
+        if !hwnd.0.is_null() {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
     }
-    if pid == 0 {
-        return;
-    }
-    // None: its token is off limits to us, which also means higher rights.
-    if process_elevated(pid) == Some(false) {
-        WARNED_PID.store(0, Relaxed);
-    } else if WARNED_PID.swap(pid, Relaxed) != pid {
-        super::log(format!(
-            "input: the foreground window ({}) runs as administrator; Windows drops the viewer's input \
-             to it unless uulan runs as administrator too",
-            process_name(pid)
-        ));
-    }
+    pid
 }
 
 fn self_elevated() -> bool {
@@ -144,9 +132,67 @@ fn mouse(dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) -> INPUT {
 }
 
 impl Injector {
-    pub fn new(rect: RECT) -> Self {
+    pub fn new(rect: RECT, on_blocked: Box<dyn Fn(Option<&str>) + Send + Sync>) -> Self {
         let pos = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
-        Injector { rect, state: Mutex::new(State { pos, ..Default::default() }) }
+        Injector {
+            rect,
+            state: Mutex::new(State { pos, ..Default::default() }),
+            blocked: Mutex::new(Blocked::default()),
+            on_blocked,
+        }
+    }
+
+    fn send(&self, inputs: &[INPUT]) {
+        self.check_foreground();
+        send_input(inputs);
+    }
+
+    /// Windows drops injected input aimed at a window whose process runs as administrator unless
+    /// we do too (UIPI), and SendInput doesn't report it: the viewer just can't do anything (not
+    /// even click elsewhere) while such a window (Task Manager, an admin terminal, an installer,
+    /// another remote-control app) has the focus. Checked at most once a second while input
+    /// arrives; logged once per such window, and the viewer is told (reminded every 15 s while it
+    /// keeps trying, and told again when input goes through).
+    fn check_foreground(&self) {
+        let now = crate::net::now_us();
+        let tell = {
+            let mut b = self.blocked.lock().unwrap();
+            if b.checked_us != 0 && now.saturating_sub(b.checked_us) < 1_000_000 {
+                return;
+            }
+            b.checked_us = now;
+            if self_elevated() {
+                return;
+            }
+            let pid = foreground_pid();
+            if pid == 0 {
+                return;
+            }
+            // None: its token is off limits to us, which also means higher rights.
+            if process_elevated(pid) == Some(false) {
+                if b.pid == 0 {
+                    return;
+                }
+                b.pid = 0;
+                None
+            } else if b.pid != pid {
+                b.pid = pid;
+                b.app = process_name(pid);
+                b.told_us = now;
+                super::log(format!(
+                    "input: the foreground window ({}) runs as administrator; Windows drops the viewer's \
+                     input to it unless uulan runs as administrator too",
+                    b.app
+                ));
+                Some(b.app.clone())
+            } else if now.saturating_sub(b.told_us) >= BLOCKED_REMIND_US {
+                b.told_us = now;
+                Some(b.app.clone())
+            } else {
+                return;
+            }
+        };
+        (self.on_blocked)(tell.as_deref());
     }
 
     /// 0..65535 over the stream -> desktop pixel.
@@ -172,12 +218,12 @@ impl Injector {
     pub fn mouse_move(&self, x: u16, y: u16) {
         let p = self.point(x, y);
         self.state.lock().unwrap().pos = p;
-        send(&[Self::abs_move(p)]);
+        self.send(&[Self::abs_move(p)]);
     }
 
     /// Game mode: raw relative motion (games read it as WM_INPUT deltas).
     pub fn mouse_rel(&self, dx: i16, dy: i16) {
-        send(&[mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)]);
+        self.send(&[mouse(dx as i32, dy as i32, 0, MOUSEEVENTF_MOVE)]);
     }
 
     /// `at_current`: game mode, press where the pointer already is.
@@ -201,11 +247,11 @@ impl Injector {
             st.buttons &= !bit;
         }
         if at_current {
-            send(&[mouse(0, 0, data, flags)]);
+            self.send(&[mouse(0, 0, data, flags)]);
         } else {
             let p = self.point(x, y);
             st.pos = p;
-            send(&[Self::abs_move(p), mouse(0, 0, data, flags)]);
+            self.send(&[Self::abs_move(p), mouse(0, 0, data, flags)]);
         }
     }
 
@@ -219,7 +265,7 @@ impl Injector {
             v.push(mouse(0, 0, dx as i32, MOUSEEVENTF_HWHEEL));
         }
         if !v.is_empty() {
-            send(&v);
+            self.send(&v);
         }
     }
 
@@ -255,10 +301,10 @@ impl Injector {
         if let Some((vk, ext)) = vk {
             let flags = if down { ext } else { ext | KEYEVENTF_KEYUP };
             let ki = KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 };
-            send(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }]);
+            self.send(&[INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki } }]);
             return;
         }
-        send(&[Self::key_input(sc, down)]);
+        self.send(&[Self::key_input(sc, down)]);
     }
 
     /// Ctrl+V, for files the viewer pasted (just put on the clipboard). A Ctrl the viewer holds
@@ -277,7 +323,7 @@ impl Injector {
         if !held {
             v.push(Self::key_input(0x1D, false));
         }
-        send(&v);
+        self.send(&v);
     }
 
     /// Lifts everything the viewer holds (focus lost, disconnect).
@@ -299,7 +345,7 @@ impl Injector {
         }
         st.buttons = 0;
         if !v.is_empty() {
-            send(&v);
+            self.send(&v);
         }
     }
 }

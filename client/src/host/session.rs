@@ -315,7 +315,17 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     });
     server.activate(&session);
 
-    let inj = Arc::new(Injector::new(display.rect));
+    let inj = Arc::new(Injector::new(
+        display.rect,
+        Box::new({
+            let ctl = ctl.clone();
+            move |app: Option<&str>| {
+                let mut b = vec![app.is_some() as u8];
+                b.extend_from_slice(app.unwrap_or("").as_bytes());
+                ctl.send(T_INPUT_BLOCKED, &b);
+            }
+        }),
+    ));
     *session.input.lock().unwrap() = Some(inj.clone());
     {
         let (i1, i2, c) = (inj.clone(), inj.clone(), ctl.clone());

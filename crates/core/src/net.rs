@@ -114,6 +114,9 @@ pub enum Event {
     Privacy(u8),
     /// The host shows its lock screen / a UAC prompt and can't capture it (T_SECURE_DESKTOP).
     SecureDesktop(bool),
+    /// Windows drops the viewer's input on the host: the window in front (this exe) runs as
+    /// administrator and the host doesn't (T_INPUT_BLOCKED). None: input goes through again.
+    InputBlocked(Option<String>),
     Disconnected(String),
 }
 
@@ -1049,6 +1052,10 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
         },
         T_PRIVACY => Some(Event::Privacy(r.u8()?)),
         T_SECURE_DESKTOP => Some(Event::SecureDesktop(r.u8()? != 0)),
+        T_INPUT_BLOCKED => Some(Event::InputBlocked(match r.u8()? {
+            0 => None,
+            _ => Some(String::from_utf8_lossy(r.rest()).into_owned()),
+        })),
         _ => None,
     }
 }
@@ -1908,6 +1915,20 @@ mod tests {
         recv(&mut rx, &video(2, 1, 2, false));
         assert_eq!(*got.lock().unwrap(), vec![1, 2]);
         assert!(frames.try_recv().is_err());
+    }
+
+    #[test]
+    fn input_blocked_event() {
+        // The host's T_INPUT_BLOCKED body: u8 1 + exe name, or u8 0.
+        let mut body = vec![1u8];
+        body.extend_from_slice("任务管理器.exe".as_bytes());
+        match parse_event(T_INPUT_BLOCKED, &body) {
+            Some(Event::InputBlocked(Some(app))) => assert_eq!(app, "任务管理器.exe"),
+            _ => panic!("expected InputBlocked(Some)"),
+        }
+        assert!(matches!(parse_event(T_INPUT_BLOCKED, &[0]), Some(Event::InputBlocked(None))));
+        assert!(parse_event(T_INPUT_BLOCKED, &[]).is_none());
+        assert!(crate::session::input_blocked_notice("Taskmgr.exe").contains("「Taskmgr.exe」"));
     }
 
     #[test]
