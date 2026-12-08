@@ -1528,17 +1528,44 @@ impl MainView {
     }
 }
 
+fn install_button_label(stage: &crate::update::InstallStage, can_install: bool) -> &'static str {
+    if !can_install {
+        return "前往下载";
+    }
+    match stage {
+        crate::update::InstallStage::Downloading => "正在下载…",
+        crate::update::InstallStage::Verifying => "正在校验…",
+        crate::update::InstallStage::Launching => "正在启动安装…",
+        crate::update::InstallStage::Launched(_) => "重新启动安装",
+        crate::update::InstallStage::Idle | crate::update::InstallStage::Error(_) => "立即更新",
+    }
+}
+
 impl MainView {
     /// On top of every page while a newer version is offered (not skipped, not closed).
     fn update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let u = self.state.read(cx).update_banner()?.clone();
+        let (u, stage) = {
+            let s = self.state.read(cx);
+            (s.update_banner()?.clone(), s.update.install.clone())
+        };
         let theme = cx.theme().clone();
+        let can_install = crate::update::can_auto_install(&u);
+        let busy = stage.is_busy();
         let title = if u.nightly { format!("有新的测试版（{}）", u.version) } else { format!("uulan 有新版本 {}", u.version) };
         let mut detail = format!("当前是 {}", app_version());
         if !u.date.is_empty() {
             detail += &format!("，新版 {} 发布", u.date);
         }
-        detail += &format!("。到 GitHub 下载 {} 安装就行，设置和连接过的电脑都会保留。", crate::update::asset(&u));
+        if can_install {
+            detail += "。点击「立即更新」会自动下载校验并启动安装程序，设置和连接过的电脑都会保留。";
+        } else {
+            detail += &format!("。到 GitHub 下载 {} 安装就行，设置和连接过的电脑都会保留。", crate::update::asset(&u));
+        }
+        let feedback = match &stage {
+            crate::update::InstallStage::Launched(msg) => Some((msg.clone(), theme.success)),
+            crate::update::InstallStage::Error(e) => Some((e.clone(), theme.danger)),
+            _ => None,
+        };
         let banner = h_flex()
             .items_start()
             .gap_3()
@@ -1556,23 +1583,47 @@ impl MainView {
                     .gap_1()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(detail))
+                    .when_some(feedback, |d, (text, color)| {
+                        d.child(div().text_sm().text_color(color).child(text))
+                    })
                     .child(
                         h_flex()
                             .pt_1()
                             .gap_2()
                             .child(
-                                Button::new("update-open")
+                                Button::new("update-install")
                                     .primary()
                                     .small()
-                                    .icon(IconName::ExternalLink)
-                                    .label("前往下载")
-                                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_update(cx)))),
+                                    .icon(if can_install { IconName::ArrowUp } else { IconName::ExternalLink })
+                                    .label(install_button_label(&stage, can_install))
+                                    .loading(busy)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            if can_install {
+                                                s.install_update(cx);
+                                            } else {
+                                                s.open_update(cx);
+                                            }
+                                        })
+                                    })),
                             )
+                            .when(can_install, |d| {
+                                d.child(
+                                    Button::new("update-open")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label("发布页")
+                                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_update(cx)))),
+                                )
+                            })
                             .child(
                                 Button::new("update-skip")
                                     .ghost()
                                     .small()
                                     .label("跳过这个版本")
+                                    .disabled(busy)
                                     .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.skip_update(cx)))),
                             ),
                     ),
@@ -1588,12 +1639,14 @@ impl MainView {
         Some(banner.into_any_element())
     }
 
-    /// 关于 → 更新: the latest check's answer, checking by hand, and the download button.
+    /// 关于 → 更新: the latest check's answer, checking by hand, and the one-click update button.
     fn update_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let s = self.state.read(cx);
         let st = s.update.clone();
         let skipped = st.found.as_ref().is_some_and(|u| u.version == s.cfg.ui.skipped_update);
+        let can_install = st.found.as_ref().is_some_and(crate::update::can_auto_install);
+        let busy = st.install.is_busy();
         let (status, color) = if st.checking {
             ("正在检查…".to_string(), theme.muted_foreground)
         } else if let Some(u) = &st.found {
@@ -1606,9 +1659,16 @@ impl MainView {
         } else {
             ("还没检查过".to_string(), theme.muted_foreground)
         };
+        let check_err = (st.found.is_some()).then(|| st.error.clone()).flatten();
+        let feedback = match &st.install {
+            crate::update::InstallStage::Launched(msg) => Some((msg.clone(), theme.success)),
+            crate::update::InstallStage::Error(e) => Some((e.clone(), theme.danger)),
+            _ => None,
+        };
         let notes = st.found.as_ref().map(|u| u.notes.clone()).unwrap_or_default();
         let found = st.found.is_some();
         let checking = st.checking;
+        let stage = st.install;
         v_flex().px_4().py_3().gap_2().child(
             h_flex()
                 .gap_6()
@@ -1619,7 +1679,13 @@ impl MainView {
                         .min_w(px(0.))
                         .gap_0p5()
                         .child(div().text_color(color).child(status))
+                        .when_some(check_err, |d, e| {
+                            d.child(div().text_sm().text_color(theme.danger).child(format!("最近检查失败：{e}")))
+                        })
                         .children(notes.into_iter().map(|n| div().text_sm().child(format!("· {n}"))))
+                        .when_some(feedback, |d, (text, color)| {
+                            d.child(div().text_sm().text_color(color).child(text))
+                        })
                         .child(
                             div()
                                 .text_sm()
@@ -1633,13 +1699,33 @@ impl MainView {
                         .flex_none()
                         .when(found, |d| {
                             d.child(
-                                Button::new("about-update-open")
+                                Button::new("about-update-install")
                                     .primary()
                                     .small()
-                                    .icon(IconName::ExternalLink)
-                                    .label("前往下载")
-                                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_update(cx)))),
+                                    .icon(if can_install { IconName::ArrowUp } else { IconName::ExternalLink })
+                                    .label(install_button_label(&stage, can_install))
+                                    .loading(busy)
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.state.update(cx, |s, cx| {
+                                            if can_install {
+                                                s.install_update(cx);
+                                            } else {
+                                                s.open_update(cx);
+                                            }
+                                        })
+                                    })),
                             )
+                            .when(can_install, |d| {
+                                d.child(
+                                    Button::new("about-update-open")
+                                        .ghost()
+                                        .small()
+                                        .icon(IconName::ExternalLink)
+                                        .label("发布页")
+                                        .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_update(cx)))),
+                                )
+                            })
                         })
                         .child(
                             Button::new("check-updates")
@@ -1648,7 +1734,7 @@ impl MainView {
                                 .small()
                                 .when(found, |b| b.ghost())
                                 .loading(checking)
-                                .disabled(checking)
+                                .disabled(checking || busy)
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.state.update(cx, |s, cx| {
                                         s.check_updates();

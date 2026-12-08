@@ -179,6 +179,7 @@ fn main() {
         url: "https://github.com/jizizr/uulan/releases/tag/v0.5.0".into(),
         date: "2026-12-20".into(),
         notes: vec!["光标画进视频：Windows 被控端也能把鼠标指针画进画面".into(), "没有显卡的电脑也能被控（软件编码）".into()],
+        assets: Vec::new(),
     };
     for (appearance, mode) in [(Appearance::Dark, "dark"), (Appearance::Light, "light")] {
         cx.update(|cx| uulan_ui::theme_apply(appearance, cx));

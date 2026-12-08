@@ -88,7 +88,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
                 let _ = menu.remove(&update);
             }
             if let Some(v) = &offer {
-                update.set_text(format!("下载新版本 {v}…"));
+                update.set_text(format!("更新到 {v}…"));
                 let at = menu.items().iter().position(|i| i.id() == show.id()).map_or(0, |i| i + 1);
                 let _ = menu.insert(&update, at);
             }

@@ -1,6 +1,7 @@
 //! Application state shared by the main window and the tray: settings, discovered devices,
 //! the running viewer session and this computer's host.
 
+use crate::update::InstallStage;
 use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
@@ -36,6 +37,8 @@ pub enum Msg {
     LogsExported(Result<std::path::PathBuf, String>),
     /// A check for a newer version finished (update.rs).
     UpdateChecked(Result<Option<Update>, String>),
+    /// In-app installer progress or result (update.rs).
+    UpdateInstall(InstallStage),
 }
 
 /// 检查更新：后台定时查（update::spawn），也能在「关于」里手动查。
@@ -50,6 +53,8 @@ pub struct UpdateState {
     pub checked_at: Option<std::time::Instant>,
     /// 「稍后」: the banner stays closed for this version until the app restarts.
     pub dismissed: Option<String>,
+    /// 应用内下载、校验、启动安装器的当前阶段。
+    pub install: InstallStage,
 }
 
 /// 关于 → 导出日志.
@@ -310,11 +315,18 @@ impl AppState {
                 u.checked_at = Some(std::time::Instant::now());
                 match r {
                     Ok(found) => {
+                        let changed = found.as_ref().map(|x| &x.version) != u.found.as_ref().map(|x| &x.version);
                         u.found = found;
                         u.error = None;
+                        if changed && !u.install.is_busy() {
+                            u.install = InstallStage::Idle;
+                        }
                     }
                     Err(e) => u.error = Some(e),
                 }
+            }
+            Msg::UpdateInstall(stage) => {
+                self.update.install = stage;
             }
             Msg::LogsExported(r) => {
                 self.log_export = match r {
@@ -356,7 +368,16 @@ impl AppState {
                     }
                 }
             }
-            TrayCmd::OpenUpdate => self.open_update(cx),
+            TrayCmd::OpenUpdate => {
+                if self.update.found.as_ref().is_some_and(crate::update::can_auto_install) {
+                    self.page = Page::About;
+                    self.install_update(cx);
+                    let state = cx.entity();
+                    cx.defer(move |cx| crate::view::open_main_window(&state, cx));
+                } else {
+                    self.open_update(cx);
+                }
+            }
             TrayCmd::Quit => self.quit(cx),
         }
     }
@@ -391,6 +412,37 @@ impl AppState {
         if let Some(u) = &self.update.found {
             cx.open_url(&u.url);
         }
+    }
+
+    /// 应用内一键下载、SHA-256 校验并启动安装程序；若发布页无直链则回退到打开 GitHub 发布页。
+    pub fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.update.install.is_busy() {
+            return;
+        }
+        let Some(u) = self.update.found.clone() else {
+            return;
+        };
+        if !crate::update::can_auto_install(&u) {
+            self.open_update(cx);
+            return;
+        }
+        self.update.install = InstallStage::Downloading;
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("update-install".into()).spawn(move || {
+            let tx_stage = tx.clone();
+            let res = crate::update::download_and_launch(&u, |stage| {
+                let _ = tx_stage.unbounded_send(Msg::UpdateInstall(stage));
+            });
+            let final_stage = match res {
+                Ok(msg) => InstallStage::Launched(msg),
+                Err(e) => InstallStage::Error(e),
+            };
+            let _ = tx.unbounded_send(Msg::UpdateInstall(final_stage));
+        });
+        if let Err(e) = spawned {
+            self.update.install = InstallStage::Error(format!("无法启动更新线程：{e}"));
+        }
+        cx.notify();
     }
 
     /// 「跳过这个版本」: no banner or tray item for it again (关于 still shows it).
