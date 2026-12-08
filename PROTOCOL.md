@@ -29,11 +29,13 @@ u8  type
 | 0x0A Clipboard | 双向 | u8 format(0=UTF-8 文本，1=本端复制了文件；H→C 需协商 `F_FILE_CLIP`，C→H 需协商 `F_FILE_CLIP_BIDIR`), 内容字节（文本换行用 `\n`；format 1 见「复制粘贴文件」） |
 | 0x0B Bye | H→C | u8 reason（1=被另一台控制端顶替，2=在 Mac 上断开）；随后关闭连接。客户端据此决定是否自动重连 |
 | 0x0C StreamTargets | H→C | 12 字节小端（协商 `F_TELEMETRY` 时发送）：`u8 schema(=1), u8 reason(0=init,1=encode,2=decode,3=network,4=probe,5=rollback), u16 fps, u32 kbps, u32 revision` |
-| 0x20 Privacy | 双向 | C→H：u8 1=打开隐私屏，0=关闭。H→C：每次变化后回 u8 状态（0 关，1 开，2 被控端不支持）。隐私屏 = 被控端每块屏幕盖上黑色窗口（本地的人看不到操作），这些窗口不进采集画面（Windows：`WDA_EXCLUDEFROMCAPTURE`，需 Windows 10 2004+；Mac：ScreenCaptureKit 的 `excludingWindows`）。会话结束时被控端自动关闭；控制端原地重连后重新打开。旧被控端不认识这条消息，不会回复 |
+| 0x20 Privacy | 双向 | C→H：u8 模式：0=关闭，1=隐私屏（黑屏遮盖），2=熄屏。H→C：每次变化后回 u8 状态：0 关，1 隐私屏开着，2 被控端不支持，3 熄屏开着，4 被控端本地的人按快捷键关掉了（Windows Ctrl+Alt+P，Mac ⌃⌥P）。隐私屏 = 被控端每块屏幕盖上黑色窗口（或控制端通过 `0x25 PrivacyImage` 发来的图片；本地的人看不到操作），这些窗口不进采集画面（Windows：`WDA_EXCLUDEFROMCAPTURE`，需 Windows 10 2004+；Mac：ScreenCaptureKit 的 `excludingWindows`），本地鼠标指针也藏起来。熄屏 = 在隐私屏之上再让显示器不出画面：Windows 开一块控制端屏幕大小的虚拟显示器、关掉实体显示器的输出（`SetDisplayConfig`），会话改推虚拟显示器（中途发 StreamSize），关闭时恢复原来的显示布局；Mac 把显示器的 gamma 调成全黑。做不到熄屏的被控端（没装系统服务 / 虚拟显示器驱动）退回隐私屏，回 1。会话结束时被控端自动关闭；控制端原地重连后按原来的模式重新打开。旧被控端只认 1，把 2 当成关闭、回 0，控制端据此改发 1；更旧的被控端不认识这条消息，不会回复 |
 | 0x21 FilePull | C→H | 空：请被控端把它剪贴板里复制的文件（Windows 资源管理器 Ctrl+C / 访达 ⌘C）通过文件连接发过来；没有文件时被控端在文件连接上回 FILE_NOTICE |
 | 0x22 SecureDesktop | H→C | u8 1=被控端进入了锁屏 / 登录界面 / UAC 授权窗口（安全桌面），而它不是系统服务、采集不到，控制端提示「在对方电脑上安装 uulan 系统服务」；0=回到了普通桌面。系统服务模式的被控端会跟着切到安全桌面，不发这条。旧控制端忽略 |
 | 0x23 InputBlocked | H→C | u8 1 + UTF-8 程序名：被控端前台窗口以管理员身份运行，而被控端没有（不是系统服务、也没以管理员身份运行），Windows 把注入的鼠标键盘全部丢掉；控制端提示「在对方电脑上安装 uulan 系统服务（或以管理员身份运行 uulan）」。控制端还在操作时每 15 秒重发一次；u8 0=又能操作了。旧控制端忽略 |
 | 0x24 HostError | H→C | u8 flags（bit0=重连可能有用）+ UTF-8 原因：被控端因为自己这边出了问题（抓屏 / 编码中途失败、Mac 上停止了屏幕共享、很久收不到控制端数据）要结束会话，关闭连接前先发这条；控制端显示原因，bit0 为 1 时先自动重连一次。旧控制端忽略，只看到连接关闭 |
+| 0x25 PrivacyImage | C→H | 控制端下发给被控端的隐私屏图片（分片发送，每片最多 256 KiB）：`u32 total_len, u32 offset, bytes chunk`。`total_len=0` 表示清除图片、恢复黑屏；支持 PNG / JPEG / BMP / GIF / TIFF（最大 64 MiB）。被控端仅保存在当前会话内存中，隐私屏已开启时立即热更新画面；旧版被控端忽略 |
+| 0x26 Chroma | H→C | `u8 mode`（0=4:2:0，1=4:4:4）：被控端在会话中途因转换或编码器回退改变色彩采样时通知控制端同步刷新状态并提示用户；旧控制端忽略 |
 
 Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠标指针画进画面、不再发 CursorShape，控制端隐藏自己的指针；没授予的旧版被控端照常发 CursorShape，控制端照常画），bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 

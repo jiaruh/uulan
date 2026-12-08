@@ -152,6 +152,8 @@ public enum ViewerChromeStyle {
         case "audio": return "speaker.wave.2"
         case "clipboard": return "doc.on.clipboard"
         case "privacy": return "eye.slash"
+        case "display_off": return "moon"
+        case "privacy_image": return "photo"
         case "game": return "gamecontroller"
         case "files": return "folder"
         case "keys": return "keyboard"

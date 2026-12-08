@@ -19,7 +19,8 @@ enum {
     UULAN_EV_CURSOR_SHAPE = 1,    // a=id b=hot_x c=hot_y d=w e=h, data = straight-alpha BGRA
     UULAN_EV_CURSOR_SET = 2,      // a=id
     UULAN_EV_CLIPBOARD = 3,       // data = UTF-8 text
-    UULAN_EV_PRIVACY = 4,         // a=state (0=off, 1=on, 2=unsupported)
+    UULAN_EV_PRIVACY = 4,         // a=state (0=off, 1=on, 2=unsupported, 3=displays off, 4=off at the host),
+                                  // data = UTF-8 text for the user (toast; may be empty)
     UULAN_EV_STREAM_SIZE = 5,     // a=w b=h c=first frame id; sent right before that frame
     UULAN_EV_CLOSED = 6,          // a=flags (bit0: retry_recommended, bit1: by_host_bye),
                                   // data = reason (UTF-8); once, never after uulan_net_close
@@ -113,7 +114,15 @@ void uulan_net_clipboard_files(const UulanNet *h, const char *clip_json);
 void uulan_net_withdraw_clipboard_files(const UulanNet *h);
 void uulan_net_viewport(const UulanNet *h, uint32_t w, uint32_t hgt);
 void uulan_net_visible(const UulanNet *h, bool visible);
-void uulan_net_privacy(const UulanNet *h, bool on);
+void uulan_net_privacy(const UulanNet *h, bool on); // older apps: the black cover or off
+/// mode 0 off, 1 black cover (隐私屏), 2 displays dark (熄屏); the answer is UULAN_EV_PRIVACY.
+void uulan_net_privacy_mode(const UulanNet *h, uint8_t mode);
+/// Syncs the viewer's saved privacy-screen picture to the host (live-updates if already shown).
+void uulan_net_sync_privacy_image(const UulanNet *h);
+/// Saves or clears (NULL/0) the viewer's privacy-screen picture; returns NULL on success or error
+/// text (free with uulan_free_string).
+char *uulan_set_privacy_image(const uint8_t *data, size_t len);
+bool uulan_has_privacy_image(void);
 void uulan_net_file_pull(const UulanNet *h);
 void uulan_net_request_keyframe(const UulanNet *h, bool throttled);
 

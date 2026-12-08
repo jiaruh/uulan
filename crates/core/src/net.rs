@@ -530,6 +530,15 @@ pub fn write_msg(s: &mut TcpStream, ty: u8, payload: &[u8]) -> io::Result<()> {
     s.write_all(&buf)
 }
 
+fn fnv64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 pub fn read_msg(s: &mut TcpStream) -> io::Result<(u8, Vec<u8>)> {
     let mut len = [0u8; 4];
     s.read_exact(&mut len)?;
@@ -559,6 +568,9 @@ pub struct InputSender {
     last_kf_req_us: AtomicU64,
     /// Ctrl <-> Win swap; switchable during the session.
     pub swap_ctrl_cmd: AtomicBool,
+    /// Hash of the privacy-screen picture last sent on this TCP connection (None = not synced yet,
+    /// Some(None) = cleared/black, Some(Some(h)) = sent that picture).
+    sent_privacy_image: Mutex<Option<Option<u64>>>,
 }
 
 impl InputSender {
@@ -718,10 +730,61 @@ impl InputSender {
         self.tcp_send(T_VIEWPORT, &wr.0);
     }
 
-    /// Tells the host whether the window is visible, so a minimized session costs almost nothing.
-    /// Privacy screen on the host: its own displays go black, the stream doesn't.
-    pub fn privacy(&self, on: bool) {
-        self.tcp_send(T_PRIVACY, &[on as u8]);
+    /// Sends (or clears, when `None` or empty) the picture for the host's privacy screen in
+    /// chunks over the control TCP stream. Deduplicates unchanged images on the same connection.
+    pub fn send_privacy_image(&self, bytes: Option<&[u8]>) {
+        let data = bytes.filter(|b| !b.is_empty());
+        let tag = data.map(fnv64);
+        {
+            let mut sent = self.sent_privacy_image.lock().unwrap();
+            if *sent == Some(tag) {
+                return;
+            }
+            // Nothing was sent yet and there is no picture: the host already defaults to black.
+            if sent.is_none() && tag.is_none() {
+                *sent = Some(None);
+                return;
+            }
+            *sent = Some(tag);
+        }
+        match data {
+            None => {
+                let mut w = Writer::with_capacity(8);
+                w.u32(0).u32(0);
+                self.tcp_send(T_PRIVACY_IMAGE, &w.0);
+            }
+            Some(b) => {
+                if b.len() as u64 > crate::config::PRIVACY_IMAGE_MAX || crate::config::picture_kind(b).is_none() {
+                    return;
+                }
+                let total = b.len() as u32;
+                let mut offset = 0usize;
+                while offset < b.len() {
+                    let end = (offset + PRIVACY_IMAGE_CHUNK).min(b.len());
+                    let chunk = &b[offset..end];
+                    let mut w = Writer::with_capacity(8 + chunk.len());
+                    w.u32(total).u32(offset as u32).bytes(chunk);
+                    self.tcp_send(T_PRIVACY_IMAGE, &w.0);
+                    offset = end;
+                }
+            }
+        }
+    }
+
+    /// Syncs the viewer's configured privacy-screen picture (from data_dir()) to the host if it
+    /// hasn't been sent (or has changed) on this connection.
+    pub fn sync_privacy_image(&self) {
+        let bytes = crate::config::privacy_image_bytes();
+        self.send_privacy_image(bytes.as_deref());
+    }
+
+    /// Privacy screen on the host (PRIVACY_MODE_*): its own displays go black (or show the
+    /// viewer's picture) or go dark; the stream doesn't.
+    pub fn privacy(&self, mode: u8) {
+        if mode != PRIVACY_MODE_OFF {
+            self.sync_privacy_image();
+        }
+        self.tcp_send(T_PRIVACY, &[mode]);
     }
 
     /// Ask the host to send the files on its clipboard (over the file connection).
@@ -977,6 +1040,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         last_kf_req_us: AtomicU64::new(0),
         // Ctrl<->Win only makes Ctrl+C mean Cmd+C on a Mac; a Windows host gets keys as they are.
         swap_ctrl_cmd: AtomicBool::new(p.swap_ctrl_cmd && info.host_os == OS_MAC),
+        sent_privacy_image: Mutex::new(None),
     });
 
     let (ev_tx, ev_rx) = channel();
@@ -1874,6 +1938,7 @@ mod tests {
             stats,
             last_kf_req_us: AtomicU64::new(0),
             swap_ctrl_cmd: AtomicBool::new(false),
+            sent_privacy_image: Mutex::new(None),
         });
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default());

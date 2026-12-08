@@ -280,7 +280,8 @@ enum MobileBridge {
             withdrawClipboardFiles: { h in uulan_net_withdraw_clipboard_files(h) },
             viewport: { h, w, hgt in uulan_net_viewport(h, w, hgt) },
             visible: { h, vis in uulan_net_visible(h, vis) },
-            privacy: { h, on in uulan_net_privacy(h, on) },
+            privacy: { h, mode in uulan_net_privacy_mode(h, mode) },
+            syncPrivacyImage: { h in uulan_net_sync_privacy_image(h) },
             filePull: { h in uulan_net_file_pull(h) },
             requestKeyframe: { h, throttled in uulan_net_request_keyframe(h, throttled) },
             stats: { h in
@@ -418,6 +419,19 @@ enum MobileBridge {
 
     static func cancelAll(viewerId: UInt64) -> Bool {
         uulan_files_cancel_all(viewerId)
+    }
+
+    static func setPrivacyImage(_ data: Data?) -> String? {
+        guard let data, !data.isEmpty else {
+            return takeString(uulan_set_privacy_image(nil, 0))
+        }
+        return data.withUnsafeBytes { buf in
+            takeString(uulan_set_privacy_image(buf.baseAddress?.assumingMemoryBound(to: UInt8.self), buf.count))
+        }
+    }
+
+    static func hasPrivacyImage() -> Bool {
+        uulan_has_privacy_image()
     }
 
     static func transferStatus(viewerId: UInt64) -> [TransferRowModel] {

@@ -194,6 +194,8 @@ fn menu_glyph(i: Icon) -> u16 {
         Icon::Audio => 0xE767,          // Volume
         Icon::Clipboard => 0xE77F,      // Paste
         Icon::Privacy => 0xED1A,        // Hide
+        Icon::DisplayOff => 0xE708,     // QuietHours (moon)
+        Icon::PrivacyImage => 0xE91B,   // Photo2
         Icon::Game => 0xE7FC,           // Game
         Icon::Files => 0xE8B7,          // Folder
         Icon::Keys => 0xE765,           // KeyboardClassic

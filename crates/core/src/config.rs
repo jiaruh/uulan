@@ -3,6 +3,7 @@
 use crate::net::Params;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,6 +357,96 @@ pub fn set_config_dir(dir: PathBuf) {
     *CONFIG_DIR.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(dir);
 }
 
+/// The privacy screen's picture, in the viewer's data_dir(): sent to the host when the privacy
+/// screen is turned on (none: black).
+pub const PRIVACY_IMAGE: &str = "privacy-image";
+
+/// Larger files aren't taken as the privacy screen's picture.
+pub const PRIVACY_IMAGE_MAX: u64 = 64 << 20;
+
+/// Kinds of picture both hosts show (Windows' WIC, macOS' NSImage), told by their first bytes.
+pub fn picture_kind(head: &[u8]) -> Option<&'static str> {
+    match head {
+        [0x89, b'P', b'N', b'G', ..] => Some("png"),
+        [0xFF, 0xD8, 0xFF, ..] => Some("jpeg"),
+        [b'B', b'M', ..] => Some("bmp"),
+        [b'G', b'I', b'F', b'8', ..] => Some("gif"),
+        [b'I', b'I', 0x2A, 0, ..] | [b'M', b'M', 0, 0x2A, ..] => Some("tiff"),
+        _ => None,
+    }
+}
+
+pub fn privacy_image_path() -> Option<PathBuf> {
+    Some(data_dir()?.join(PRIVACY_IMAGE))
+}
+
+pub fn has_privacy_image() -> bool {
+    privacy_image_path().is_some_and(|p| p.is_file())
+}
+
+/// Reads the viewer's privacy-screen picture bytes (None if unset, unreadable, oversized, or
+/// unsupported).
+pub fn privacy_image_bytes() -> Option<Vec<u8>> {
+    let p = privacy_image_path()?;
+    let meta = std::fs::metadata(&p).ok()?;
+    if meta.len() == 0 || meta.len() > PRIVACY_IMAGE_MAX {
+        return None;
+    }
+    let bytes = std::fs::read(&p).ok()?;
+    if bytes.len() as u64 > PRIVACY_IMAGE_MAX || picture_kind(&bytes).is_none() {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn write_atomic(dst: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = dst.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = dst.with_file_name(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, dst) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Saves `bytes` as the viewer's privacy-screen picture (or removes it when None).
+pub fn set_privacy_image_bytes(bytes: Option<&[u8]>) -> Result<(), String> {
+    let dst = privacy_image_path().ok_or("找不到 uulan 的数据文件夹")?;
+    let Some(bytes) = bytes else {
+        return match std::fs::remove_file(&dst) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("删不掉 {}：{e}", dst.display())),
+            _ => Ok(()),
+        };
+    };
+    if bytes.len() as u64 > PRIVACY_IMAGE_MAX {
+        return Err("图片太大了（超过 64 MB）".into());
+    }
+    if picture_kind(bytes).is_none() {
+        return Err("这不是能用的图片：请选 PNG、JPEG、BMP、GIF 或 TIFF".into());
+    }
+    write_atomic(&dst, bytes).map_err(|e| format!("存不了图片到 {}：{e}", dst.display()))
+}
+
+/// Uses the picture at `src` for the privacy screen (a copy, so moving the original doesn't
+/// matter), or black again with None. The error is for the user.
+pub fn set_privacy_image(src: Option<&std::path::Path>) -> Result<(), String> {
+    let Some(src) = src else {
+        return set_privacy_image_bytes(None);
+    };
+    let meta = std::fs::metadata(src).map_err(|e| format!("读不了 {}：{e}", src.display()))?;
+    if meta.len() > PRIVACY_IMAGE_MAX {
+        return Err("图片太大了（超过 64 MB）".into());
+    }
+    let bytes = std::fs::read(src).map_err(|e| format!("读不了 {}：{e}", src.display()))?;
+    set_privacy_image_bytes(Some(&bytes))
+}
+
 /// Windows: %APPDATA%\uulan; macOS: ~/Library/Application Support/uulan; else ~/.config/uulan.
 pub fn data_dir() -> Option<PathBuf> {
     if let Some(dir) = CONFIG_DIR.get().and_then(|m| m.lock().unwrap().clone()) {
@@ -411,15 +502,9 @@ impl Config {
 
     pub fn save(&self) {
         if let Some(p) = path() {
-            if let Some(dir) = p.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
             if let Ok(b) = serde_json::to_vec_pretty(self) {
                 // Write-then-rename: a crash mid-write must not wipe saved hosts and passwords.
-                let tmp = p.with_extension("json.tmp");
-                if std::fs::write(&tmp, b).is_ok() {
-                    let _ = std::fs::rename(&tmp, &p);
-                }
+                let _ = write_atomic(&p, &b);
             }
         }
     }

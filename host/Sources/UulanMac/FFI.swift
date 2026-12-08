@@ -428,11 +428,14 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             c.onChromaChanged = { enabled in
                 slot.emitEvent(["event": "chroma", "chroma_444": enabled])
             }
-            c.onPrivacy = { state in
-                slot.emitEvent(["event": "privacy", "state": Int(state)])
+            c.onPrivacy = { state, note in
+                slot.emitEvent(["event": "privacy", "state": Int(state), "note": note])
             }
             c.onFiles = { paths in
                 slot.emitEvent(["event": "files", "paths": paths])
+            }
+            c.onPrivacyImage = { path in
+                slot.emitEvent(["event": "privacy_image", "path": path])
             }
             c.onFileCancel = { dir in
                 slot.emitEvent(["event": "file_cancel", "dir": dir])
@@ -571,8 +574,11 @@ public func ls_viewer_command(_ id: UInt64, _ cmd: UnsafePointer<CChar>) {
         case "toolbar_on": v.showToolbar = true
         case "toolbar_off": v.showToolbar = false
         case "toolbar": v.showToolbar.toggle()
-        case "privacy_on": v.session.privacy(true)
-        case "privacy_off": v.session.privacy(false)
+        case "privacy_on": v.session.privacy(P.privacyModeCover)
+        case "privacy_off": v.session.privacy(P.privacyModeOff)
+        case "privacy_dark": v.session.privacy(P.privacyModeDisplaysOff)
+        case "sync_privacy_image": v.session.syncPrivacyImage()
+        case "pick_privacy_image": v.pickPrivacyImage()
         case "file_pull": v.session.filePull()
         case "pick_files": v.pickFiles()
         case "browse_files": v.browseFiles()

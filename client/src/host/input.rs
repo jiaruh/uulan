@@ -10,8 +10,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub struct Injector {
-    /// The captured monitor in desktop coordinates.
-    rect: RECT,
+    /// The captured monitor in desktop coordinates (another one after 熄屏 switches it).
+    rect: Mutex<RECT>,
     state: Mutex<State>,
     blocked: Mutex<Blocked>,
     /// Tells the viewer Windows drops its input to this exe (Some) or lets it through again (None).
@@ -136,7 +136,7 @@ impl Injector {
     pub fn new(rect: RECT, on_blocked: Box<dyn Fn(Option<&str>) + Send + Sync>) -> Self {
         let pos = ((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
         Injector {
-            rect,
+            rect: Mutex::new(rect),
             state: Mutex::new(State { pos, ..Default::default() }),
             blocked: Mutex::new(Blocked::default()),
             on_blocked,
@@ -196,11 +196,17 @@ impl Injector {
         (self.on_blocked)(tell.as_deref());
     }
 
+    /// The stream now shows the monitor at `rect` (熄屏 moved it to a virtual one, or back).
+    pub fn set_rect(&self, rect: RECT) {
+        *self.rect.lock().unwrap() = rect;
+    }
+
     /// 0..65535 over the stream -> desktop pixel.
     fn point(&self, x: u16, y: u16) -> (i32, i32) {
-        let w = (self.rect.right - self.rect.left) as i64;
-        let h = (self.rect.bottom - self.rect.top) as i64;
-        (self.rect.left + (x as i64 * w / 65536) as i32, self.rect.top + (y as i64 * h / 65536) as i32)
+        let r = *self.rect.lock().unwrap();
+        let w = (r.right - r.left) as i64;
+        let h = (r.bottom - r.top) as i64;
+        (r.left + (x as i64 * w / 65536) as i32, r.top + (y as i64 * h / 65536) as i32)
     }
 
     /// Absolute move in SendInput's 0..65535 virtual-desktop coordinates.

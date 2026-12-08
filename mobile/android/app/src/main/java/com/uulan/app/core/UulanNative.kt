@@ -41,6 +41,13 @@ object UulanNative {
     const val PRIVACY_OFF = 0
     const val PRIVACY_ON = 1
     const val PRIVACY_UNSUPPORTED = 2
+    const val PRIVACY_DISPLAYS_OFF = 3
+    const val PRIVACY_OFF_AT_HOST = 4
+
+    /** netPrivacyMode: off, black cover (隐私屏), displays dark (熄屏). */
+    const val PRIVACY_MODE_OFF = 0
+    const val PRIVACY_MODE_COVER = 1
+    const val PRIVACY_MODE_DISPLAYS_OFF = 2
 
     const val BUTTON_LEFT = 0
     const val BUTTON_RIGHT = 1
@@ -117,6 +124,17 @@ object UulanNative {
     @JvmStatic external fun netVisible(handle: Long, visible: Boolean)
 
     @JvmStatic external fun netPrivacy(handle: Long, on: Boolean)
+
+    /** PRIVACY_MODE_*; the answer is EV_PRIVACY (a = state, data = what to tell the user). */
+    @JvmStatic external fun netPrivacyMode(handle: Long, mode: Int)
+
+    /** Syncs the viewer's saved privacy-screen picture to the host (live-updates if shown). */
+    @JvmStatic external fun netSyncPrivacyImage(handle: Long)
+
+    /** Saves or clears (null/empty) the viewer's privacy-screen picture; null = ok, else error text. */
+    @JvmStatic external fun setPrivacyImage(data: ByteArray?): String?
+
+    @JvmStatic external fun hasPrivacyImage(): Boolean
 
     @JvmStatic external fun netFilePull(handle: Long)
 

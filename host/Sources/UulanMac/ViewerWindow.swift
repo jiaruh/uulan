@@ -3,6 +3,7 @@ import CUulan
 import AVFoundation
 import CoreGraphics
 import QuartzCore
+import UniformTypeIdentifiers
 import UulanAppleCore
 
 /// Mac keyboard -> PC Set-1 scancodes (the inverse of KeyMap, which the host side uses).
@@ -240,11 +241,14 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     var onEdgePos: ((CGFloat) -> Void)?
     var onWindowState: ((Bool, Bool) -> Void)?
     var onReconnected: ((ViewerInfo) -> Void)?
-    var onReconnectFailed: ((String, Bool) -> Void)?
-    /// The host's privacy screen state changed (P.privacyOff / On / Unsupported).
-    var onPrivacy: ((UInt8) -> Void)?
+    var onReconnectFailed: ((String, Bool, ViewerInfo?) -> Void)?
+    var onChromaChanged: ((Bool) -> Void)?
+    /// The host's privacy screen state changed (P.privacy*), with what to tell the user.
+    var onPrivacy: ((UInt8, String) -> Void)?
     /// Files / folders to send (dropped on the window or picked in the panel).
     var onFiles: (([String]) -> Void)?
+    /// Picture picked for the host's privacy screen.
+    var onPrivacyImage: ((String) -> Void)?
     /// 取消 on a row of the transfer bar ("send" / "recv").
     var onFileCancel: ((String) -> Void)?
     /// The host's paste key while files copied here are on the pasteboard: the paths and the
@@ -445,6 +449,30 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 if self.gameMode && self.window.isKeyWindow { self.lockMouse() }
             }
             if resp == .OK { self.filesChosen(panel.urls.map(\.path)) }
+        }
+    }
+
+    /// Single picture picker for the host's privacy screen, as a sheet on the viewer window.
+    func pickPrivacyImage() {
+        guard !closed, !menuOpen else { return }
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.png, .jpeg, .bmp, .gif, .tiff]
+        panel.prompt = "用作隐私屏"
+        panel.message = "选择开启隐私屏时在对方电脑显示的画面"
+        menuOpen = true
+        releaseKeys()
+        unlockMouse()
+        panel.beginSheetModal(for: window) { [weak self] resp in
+            guard let self else { return }
+            self.menuOpen = false
+            if !self.closed {
+                self.window.makeFirstResponder(self.view)
+                if self.gameMode && self.window.isKeyWindow { self.lockMouse() }
+            }
+            if resp == .OK, let url = panel.url { self.onPrivacyImage?(url.path) }
         }
     }
 
@@ -829,8 +857,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             hostClipGen &+= 1
             clip["gen"] = hostClipGen
             onHostCopied?(clip)
-        case let .privacy(state):
-            onPrivacy?(state)
+        case let .privacy(state, note):
+            onPrivacy?(state, note)
         case let .notice(text):
             // Long enough to read (about 7 characters a second), 4 to 12 s.
             view.toastView.show(text, duration: min(max(Double(text.count) * 0.15, 4), 12))

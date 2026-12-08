@@ -433,6 +433,25 @@ impl Drop for Hold {
     }
 }
 
+impl Hold {
+    /// Lets the monitor go right away instead of after LINGER (熄屏 ending: the real monitors are
+    /// back, and the pointer shouldn't wander off onto a screen nobody sees).
+    pub fn release_now(self) {
+        std::mem::forget(self);
+        let mut st = STATE.lock().unwrap();
+        st.users = st.users.saturating_sub(1);
+        if st.users > 0 {
+            return;
+        }
+        st.gen += 1;
+        st.shown = None;
+        match unsafe { disable() } {
+            Ok(()) => log("virtual monitor removed"),
+            Err(e) => log(format!("virtual monitor: {e:#}")),
+        }
+    }
+}
+
 unsafe fn disable() -> Result<()> {
     let (set, found) = find()?;
     match found.ours {
@@ -489,6 +508,7 @@ pub fn acquire(spec: Spec) -> Result<Hold> {
             break m;
         }
         if Instant::now() >= end {
+            hold.release_now();
             bail!("虚拟显示器 10 秒内没有出现");
         }
         std::thread::sleep(Duration::from_millis(200));

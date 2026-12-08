@@ -1,5 +1,7 @@
 package com.uulan.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +32,7 @@ import com.uulan.app.model.FPS_CHOICES
 import com.uulan.app.model.Quality
 import com.uulan.app.model.Resolution
 import com.uulan.app.model.TouchMode
+import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
 import top.yukonga.miuix.kmp.basic.ScrollBehavior
 import top.yukonga.miuix.kmp.basic.Slider
@@ -52,6 +55,11 @@ fun SettingsTab(
     val settings = uiState.config.settings
     val mobile = uiState.mobilePrefs
     val appearance = uiState.config.ui.appearance
+    val privacyImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) engine.setPrivacyImageFromUri(uri)
+    }
 
     val startInset = paddingValues.calculateStartPadding(layoutDirection)
     val endInset = paddingValues.calculateEndPadding(layoutDirection)
@@ -312,6 +320,32 @@ fun SettingsTab(
                             engine.updateSettings { it.copy(showStats = on) }
                         },
                     )
+                    BasicComponent(
+                        title = "隐私屏图片",
+                        summary = if (uiState.hasPrivacyImage) {
+                            "已设置自定义图片，开启隐私屏时将在对方电脑显示（点此更换）"
+                        } else {
+                            "默认黑屏，开启隐私屏时在对方电脑显示（点此选图）"
+                        },
+                        onClick = {
+                            engine.clearPrivacyImageMessage()
+                            privacyImagePicker.launch("image/*")
+                        },
+                    )
+                    if (uiState.hasPrivacyImage) {
+                        BasicComponent(
+                            title = "恢复隐私屏黑屏",
+                            onClick = { engine.clearPrivacyImage() },
+                        )
+                    }
+                    uiState.privacyImageMessage?.let { msg ->
+                        Text(
+                            text = msg,
+                            fontSize = 12.sp,
+                            color = MiuixTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+                        )
+                    }
                 }
             }
         }

@@ -1,3 +1,4 @@
+import PhotosUI
 import SwiftUI
 import UulanAppleCore
 
@@ -524,6 +525,7 @@ struct SessionControlSidebar: View {
 
     @State private var combos: [UulanRemoteCombo] = []
     @State private var showCombos = false
+    @State private var pickedPrivacyPhoto: PhotosPickerItem?
 
     private var codecDetailLabel: String {
         ViewerCodecLabel.label(hevc: viewModel.info.hevc, chroma444: viewModel.info.chroma444)
@@ -809,9 +811,74 @@ struct SessionControlSidebar: View {
                 get: { viewModel.privacyState == P.privacyOn },
                 set: { _ in viewModel.togglePrivacy() }
             ))
+            .disabled(!viewModel.privacySupported)
             .font(.system(size: 13))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
+
+            Toggle("熄屏", isOn: Binding(
+                get: { viewModel.privacyState == P.privacyDisplaysOff },
+                set: { _ in viewModel.toggleDisplaysOff() }
+            ))
+            .disabled(!viewModel.privacySupported)
+            .font(.system(size: 13))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+
+            if !viewModel.privacySupported {
+                Text("对方系统不支持隐私屏")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 4)
+            }
+
+            Toggle("游戏模式", isOn: Binding(
+                get: { viewModel.gameMode },
+                set: { _ in viewModel.toggleGameMode() }
+            ))
+            .font(.system(size: 13))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+
+            let hasPrivacyImg = viewModel.hasPrivacyImage
+            PhotosPicker(selection: $pickedPrivacyPhoto, matching: .images) {
+                HStack {
+                    Text("隐私屏图片")
+                        .font(.system(size: 13))
+                        .foregroundStyle(.white)
+                    Spacer()
+                    Text(hasPrivacyImg ? "更换图片" : "选择图片")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color.accentColor)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            }
+            .onChange(of: pickedPrivacyPhoto) { item in
+                guard let item else { return }
+                pickedPrivacyPhoto = nil
+                Task {
+                    if let data = try? await item.loadTransferable(type: Data.self) {
+                        await MainActor.run { viewModel.setPrivacyImage(data) }
+                    }
+                }
+            }
+
+            if viewModel.hasPrivacyImage {
+                Button {
+                    viewModel.setPrivacyImage(nil)
+                } label: {
+                    HStack {
+                        Text("恢复隐私屏黑屏")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.orange)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                }
+            }
 
             Toggle("统计浮窗", isOn: $viewModel.showStats)
                 .font(.system(size: 13))

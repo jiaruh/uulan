@@ -207,6 +207,27 @@ pub fn pick_folders(owner: HWND, title: &str) -> Vec<PathBuf> {
     pick(owner, title, true)
 }
 
+/// Single picture picker (PNG, JPEG, BMP, GIF, TIFF); None when cancelled.
+pub fn pick_image(owner: HWND, title: &str) -> Option<PathBuf> {
+    unsafe {
+        let _com = super::ComGuard::init_sta();
+        let dlg: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
+        if let Ok(o) = dlg.GetOptions() {
+            let _ = dlg.SetOptions(o | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM);
+        }
+        let spec = windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC {
+            pszName: windows::core::w!("图片（PNG / JPEG / BMP / GIF / TIFF）"),
+            pszSpec: windows::core::w!("*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff"),
+        };
+        let _ = dlg.SetFileTypes(&[spec]);
+        let _ = dlg.SetTitle(&HSTRING::from(title));
+        dlg.Show(owner).ok()?;
+        let item = dlg.GetResult().ok()?;
+        let p = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        Some(PathBuf::from(pwstr(p)))
+    }
+}
+
 fn pick(owner: HWND, title: &str, folders: bool) -> Vec<PathBuf> {
     unsafe {
         let _com = super::ComGuard::init_sta();

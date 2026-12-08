@@ -6,6 +6,7 @@ mod icon;
 mod logs;
 #[cfg(target_os = "macos")]
 mod mac;
+mod picture;
 mod state;
 mod theme;
 #[cfg(any(windows, target_os = "macos"))]
@@ -22,6 +23,7 @@ use std::sync::Arc;
 pub fn app_icon_rgba(size: u32, badge: bool) -> Vec<u8> {
     icon::rgba(size, badge)
 }
+pub use picture::set_privacy_image_file;
 pub use state::{parse_target, AppState, LogExport, Msg, Page, TrayCmd, UpdateState};
 
 /// Sends to the app's state from any thread (`Launch::on_ready`).

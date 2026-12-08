@@ -2,7 +2,7 @@
 
 use crate::config::Settings;
 use crate::net::Params;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone)]
@@ -108,6 +108,95 @@ pub fn bye_message(code: u8) -> &'static str {
     }
 }
 
+/// The viewer's side of the host's privacy screen (T_PRIVACY): what it asked for and what the host
+/// last said, and what to tell the user about each answer. Shared by every viewer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Privacy {
+    /// The mode last asked for (PRIVACY_MODE_*).
+    pub asked: u8,
+    /// The host's last state (PRIVACY_*).
+    pub state: u8,
+    /// Falling back from 熄屏 to 隐私屏 for an older host (so the note lands on PRIVACY_ON and
+    /// isn't overwritten 2 ms later).
+    fallback: bool,
+}
+
+impl Privacy {
+    /// The black cover is on (隐私屏 ticked).
+    pub fn cover(&self) -> bool {
+        self.state == crate::proto::PRIVACY_ON
+    }
+
+    /// The displays are dark (熄屏 ticked).
+    pub fn dark(&self) -> bool {
+        self.state == crate::proto::PRIVACY_DISPLAYS_OFF
+    }
+
+    /// Records a mode sent directly (e.g. from mobile-ffi) so the next answer is matched to it.
+    pub fn ask(&mut self, mode: u8) {
+        self.asked = mode;
+        self.fallback = false;
+    }
+
+    /// The menu item for `mode` (PRIVACY_MODE_COVER / _DISPLAYS_OFF) was picked: the mode to send
+    /// (off when that one is on, else that one), and what to show until the host answers.
+    pub fn toggle(&mut self, mode: u8) -> (u8, &'static str) {
+        use crate::proto::*;
+        let on = if mode == PRIVACY_MODE_DISPLAYS_OFF { self.dark() } else { self.cover() };
+        self.asked = if on { PRIVACY_MODE_OFF } else { mode };
+        self.fallback = false;
+        let note = match self.asked {
+            PRIVACY_MODE_OFF if mode == PRIVACY_MODE_DISPLAYS_OFF => "正在恢复对方的显示器…",
+            PRIVACY_MODE_OFF => "正在关闭隐私屏…",
+            PRIVACY_MODE_DISPLAYS_OFF => "正在关闭对方的显示器（熄屏要几秒）…",
+            _ => "正在开启隐私屏…",
+        };
+        (self.asked, note)
+    }
+
+    /// The mode to ask for again after an in-place reconnect (the host turns it off at every
+    /// session end), if any.
+    pub fn reapply(&self) -> Option<u8> {
+        use crate::proto::*;
+        match self.state {
+            PRIVACY_ON => Some(PRIVACY_MODE_COVER),
+            PRIVACY_DISPLAYS_OFF => Some(PRIVACY_MODE_DISPLAYS_OFF),
+            _ => None,
+        }
+    }
+
+    /// The host said `state`: what to tell the user (if anything), and a mode to send right away
+    /// (a host too old for 熄屏 took it as off: ask for the black cover instead).
+    pub fn on_state(&mut self, state: u8) -> (Option<&'static str>, Option<u8>) {
+        use crate::proto::*;
+        let was = std::mem::replace(&mut self.state, state);
+        let asked = std::mem::replace(&mut self.asked, PRIVACY_MODE_OFF);
+        let fallback = std::mem::take(&mut self.fallback);
+        let note = match state {
+            PRIVACY_OFF if asked == PRIVACY_MODE_DISPLAYS_OFF => {
+                self.asked = PRIVACY_MODE_COVER;
+                self.fallback = true;
+                return (None, Some(PRIVACY_MODE_COVER));
+            }
+            PRIVACY_ON if fallback => {
+                "对方的 uulan 版本较旧，不支持熄屏，已改用隐私屏：对方的显示器盖住了"
+            }
+            PRIVACY_ON if asked == PRIVACY_MODE_DISPLAYS_OFF => {
+                "对方电脑没法熄屏（Windows 要装 uulan 系统服务），已改用隐私屏：对方的显示器盖住了"
+            }
+            PRIVACY_ON if was != PRIVACY_ON => "隐私屏已开启：对方的显示器盖住了，看不到这边的操作",
+            PRIVACY_DISPLAYS_OFF if was != PRIVACY_DISPLAYS_OFF => "已熄屏：对方的显示器不出画面了，操作照常",
+            PRIVACY_OFF if was == PRIVACY_DISPLAYS_OFF => "已恢复对方的显示器",
+            PRIVACY_OFF if was == PRIVACY_ON => "隐私屏已关闭",
+            PRIVACY_UNSUPPORTED => "对方的系统不支持隐私屏",
+            PRIVACY_OFF_AT_HOST if was == PRIVACY_DISPLAYS_OFF => "对方电脑前的人按快捷键恢复了显示器（熄屏已关闭）",
+            PRIVACY_OFF_AT_HOST => "对方电脑前的人按快捷键关掉了隐私屏",
+            _ => return (None, None),
+        };
+        (Some(note), None)
+    }
+}
+
 impl SessionRequest {
     /// Asks the host for its display sizes if the launcher didn't know them, so that
     /// "native"/4K picks the right codec and bitrate.
@@ -162,6 +251,10 @@ pub struct SessionCtl {
     pub stop: Arc<AtomicBool>,
     /// Set by the session once the first connection succeeded.
     pub connected: Arc<AtomicBool>,
+    /// Host OS reported by HelloAck (OS_MAC / OS_WINDOWS), once connected.
+    pub host_os: Arc<Mutex<Option<u8>>>,
+    /// Bumped when the viewer's privacy-screen image changes while a session is running.
+    pub privacy_image_rev: Arc<AtomicU64>,
     /// One-line live status for the launcher (non-Windows viewer).
     pub status: Arc<Mutex<String>>,
     /// Wakes the launcher's UI.
@@ -190,6 +283,34 @@ mod tests {
         assert_eq!(hello_refused(4, b""), SECURE_DESKTOP_NOTICE);
         assert_eq!(hello_refused(3, b""), OLD_HOST_START_FAILED);
         assert_eq!(hello_refused(9, b""), OLD_HOST_START_FAILED);
+    }
+
+    #[test]
+    fn privacy_answers() {
+        use crate::proto::*;
+        let mut p = Privacy::default();
+        assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_DISPLAYS_OFF);
+        // A host too old for 熄屏 takes it as off: ask for the cover instead, and explain once
+        // the cover comes up (so the fallback note isn't overwritten 2 ms later).
+        let (note, resend) = p.on_state(PRIVACY_OFF);
+        assert_eq!(note, None);
+        assert_eq!(resend, Some(PRIVACY_MODE_COVER));
+        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("不支持熄屏"));
+        assert!(p.cover() && !p.dark());
+        assert_eq!(p.reapply(), Some(PRIVACY_MODE_COVER));
+        // A host that can't turn its displays off covers them instead.
+        p = Privacy::default();
+        p.toggle(PRIVACY_MODE_DISPLAYS_OFF);
+        assert!(p.on_state(PRIVACY_ON).0.unwrap().contains("已改用隐私屏"));
+        // From cover to dark, and the person at the host turning it off.
+        assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_DISPLAYS_OFF);
+        assert!(p.on_state(PRIVACY_DISPLAYS_OFF).0.unwrap().starts_with("已熄屏"));
+        assert_eq!(p.reapply(), Some(PRIVACY_MODE_DISPLAYS_OFF));
+        assert_eq!(p.toggle(PRIVACY_MODE_DISPLAYS_OFF).0, PRIVACY_MODE_OFF);
+        p.toggle(PRIVACY_MODE_COVER);
+        assert!(p.on_state(PRIVACY_OFF_AT_HOST).0.unwrap().contains("快捷键"));
+        assert_eq!(p.reapply(), None);
+        assert_eq!(p.toggle(PRIVACY_MODE_COVER).0, PRIVACY_MODE_COVER);
     }
 
     #[test]

@@ -606,6 +606,8 @@ pub const WM_APP_PASTE: u32 = WM_APP + 9;
 pub const WM_APP_CLIP_NOTICE: u32 = WM_APP + 10;
 /// The 4:4:4 stream can't be decoded or shown here: reconnect in 4:2:0.
 pub const WM_APP_NO_444: u32 = WM_APP + 11;
+/// Stream dimensions changed mid-session via T_STREAM_SIZE: sync Ui.video and cursor scale.
+pub const WM_APP_STREAM_SIZE: u32 = WM_APP + 12;
 
 /// A connection's video, handed to the render thread.
 pub struct Stream {
@@ -1016,6 +1018,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     c.s.video = (w, h);
                     video = (w, h);
                     shared.stream_size.store((w as u64) << 32 | h as u64, Relaxed);
+                    post(hwnd, WM_APP_STREAM_SIZE, 0);
                     newest = None;
                     renderer.invalidate_inputs();
                     c.pending.clear();

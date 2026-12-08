@@ -540,8 +540,64 @@ pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacy(
     let keep = session(handle);
     let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
     if !ptr.is_null() {
-        (*ptr).input.privacy(on != 0);
+        crate::privacy_ask(&*ptr, (on != 0) as u8);
     }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netPrivacyMode(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    mode: jint,
+) {
+    let keep = session(handle);
+    let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+    if !ptr.is_null() {
+        crate::privacy_ask(&*ptr, mode.clamp(0, 2) as u8);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_netSyncPrivacyImage(
+    _env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+) {
+    let keep = session(handle);
+    let ptr = keep.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+    if !ptr.is_null() {
+        (*ptr).input.sync_privacy_image();
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_setPrivacyImage<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    data: jni::objects::JByteArray<'local>,
+) -> jni::sys::jstring {
+    let bytes = if data.is_null() {
+        None
+    } else {
+        match env.convert_byte_array(data) {
+            Ok(b) if !b.is_empty() => Some(b),
+            Ok(_) => None,
+            Err(e) => return new_jstring(&mut env, &format!("读取图片失败：{e}")),
+        }
+    };
+    match uulan_core::config::set_privacy_image_bytes(bytes.as_deref()) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => new_jstring(&mut env, &e),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "system" fn Java_com_uulan_app_core_UulanNative_hasPrivacyImage(
+    _env: JNIEnv,
+    _class: JClass,
+) -> jboolean {
+    uulan_core::config::has_privacy_image() as jboolean
 }
 
 #[no_mangle]

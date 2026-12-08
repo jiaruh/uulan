@@ -10,6 +10,7 @@ mod capture;
 mod clipboard;
 mod cursor;
 mod desktop;
+pub(crate) mod display_off;
 mod displays;
 mod encoder;
 mod input;
@@ -108,6 +109,15 @@ impl Server {
     fn activate(&self, s: &Arc<Session>) {
         let old = self.current.lock().unwrap().replace(s.clone());
         if let Some(old) = old.filter(|o| !Arc::ptr_eq(o, s)) {
+            old.stop("replaced by a new connection", BYE_REPLACED);
+        }
+    }
+
+    /// If the current session has 熄屏 on (real monitors off), or holds a virtual display with a
+    /// different spec than the incoming viewer, end it before the new session sets up its display.
+    fn release_before_display_setup(&self, want: vdisplay::Spec) {
+        let cur = self.current.lock().unwrap().clone();
+        if let Some(old) = cur.filter(|s| s.needs_release_for(want)) {
             old.stop("replaced by a new connection", BYE_REPLACED);
         }
     }
@@ -359,6 +369,8 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     if LOG.lock().unwrap().is_none() {
         open_log();
     }
+    // A host that died with the privacy screen up left the pointer hidden for the whole session.
+    privacy::show_pointer();
     // Staged by a session that did not end cleanly.
     crate::files::clean_stage(&user_stage());
     let udp = udp::Udp::bind(opts.port + 1)?;

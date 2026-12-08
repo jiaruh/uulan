@@ -1,75 +1,516 @@
-//! Privacy screen on the Windows host: black windows over every monitor, so people at this PC
-//! see nothing of the remote session. They are excluded from capture (WDA_EXCLUDEFROMCAPTURE,
-//! Windows 10 2004 or newer), so Desktop Duplication still gets the desktop underneath and the
-//! viewer sees it as usual. Click-through (WS_EX_TRANSPARENT), so injected mouse input reaches
-//! the windows below; never activated, so focus stays where it was.
+//! Privacy screen on the Windows host: black windows (or the picture set on the 本机 page) over
+//! every monitor, so people at this PC see nothing of the remote session. They are excluded from
+//! capture (WDA_EXCLUDEFROMCAPTURE, Windows 10 2004 or newer), so Desktop Duplication still gets
+//! the desktop underneath and the viewer sees it as usual. Click-through (WS_EX_TRANSPARENT), so
+//! injected mouse input reaches the windows below; never activated, so focus stays where it was.
+//! The mouse pointer is hidden on this PC's screens too (the viewer draws its own).
 //!
 //! The windows live on their own thread with its own message loop; dropping `Overlay` closes
-//! them. Re-asserted on top every 500 ms (other topmost windows may come up over them) and
-//! rebuilt when the monitor layout changes.
+//! them. Put back on top the moment another topmost window shows or moves (a WinEvent hook), and
+//! every 500 ms in case that was missed; rebuilt when the monitor layout changes.
+//!
+//! Ctrl+Alt+P typed on this PC's own keyboard (not the viewer's injected input) asks for the
+//! privacy screen to go: it is there for the people at this PC, who can always get their screen
+//! back (`Options::on_hotkey`).
+//!
+//! Input method candidates (WeType, Sogou...) and the touch keyboard come from UIAccess
+//! processes, whose topmost windows sit in a band above every ordinary topmost window: no
+//! raising gets an ordinary window over them. The system host has UIAccess (service.rs gives
+//! its token the flag), which puts these windows in that band too, where raising works. The
+//! app's own host doesn't, and can't cover them.
 
 use super::log;
 use anyhow::{anyhow, Result};
+use std::cell::{Cell, RefCell};
 use std::sync::mpsc::sync_channel;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use windows::core::{w, PCWSTR};
+use std::time::{Duration, Instant};
+use windows::core::{w, Interface, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, EnumDisplayMonitors, FillRect, GetStockObject,
-    SelectObject, SetBkMode, SetTextColor, BLACK_BRUSH, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER,
-    DT_SINGLELINE, DT_VCENTER, FW_NORMAL, HBRUSH, HDC, HMONITOR, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+    EnumDisplayMonitors, FillRect, GetStockObject, InvalidateRect, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchBlt, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLACK_BRUSH,
+    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_BOTTOM, DT_CENTER, DT_SINGLELINE,
+    DT_VCENTER, FW_NORMAL, HALFTONE, HBITMAP, HBRUSH, HDC, HMONITOR, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY,
+    TRANSPARENT,
 };
+use windows::Win32::Graphics::Imaging::*;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VIRTUAL_KEY, VK_CONTROL, VK_LCONTROL, VK_LMENU, VK_MENU, VK_RCONTROL, VK_RMENU};
+use windows::Win32::UI::Magnification::{MagInitialize, MagShowSystemCursor, MagUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 const CLASS: PCWSTR = w!("uulan.privacy");
 const TIMER_TOPMOST: usize = 1;
 /// SetWindowDisplayAffinity: hidden from capture (the area shows what is underneath).
 const WDA_EXCLUDEFROMCAPTURE: WINDOW_DISPLAY_AFFINITY = WINDOW_DISPLAY_AFFINITY(0x11);
+/// Told on the black screen (and in the README): the key that takes the privacy screen away here.
+pub const HOTKEY_HINT: &str = "在这台电脑上按 Ctrl+Alt+P 可以关掉隐私屏";
+/// A picture's longer side is scaled down to this when loaded (no screen is bigger, and it stays
+/// in memory while the privacy screen is up).
+const PICTURE_MAX: u32 = 3840;
+
+pub struct Options {
+    /// Shown instead of black, filling each monitor (cropped to its shape), if it can be decoded.
+    pub image: Option<Vec<u8>>,
+    /// Ctrl+Alt+P was typed on this PC's keyboard. Runs on the privacy thread: keep it short.
+    pub on_hotkey: Box<dyn Fn() + Send>,
+}
 
 pub struct Overlay {
     thread_id: u32,
     thread: Option<JoinHandle<()>>,
+    pending_image: Arc<Mutex<PendingPicture>>,
+    uiaccess: bool,
+    picture: bool,
+}
+
+/// The picture, ready to draw (a top-down premultiplied BGRA DIB).
+struct Picture {
+    bmp: HBITMAP,
+    w: i32,
+    h: i32,
+}
+
+/// A picture decoded off the privacy thread, waiting for it (a GDI bitmap may be used from any
+/// thread, by one at a time).
+struct Decoded(Option<Picture>);
+unsafe impl Send for Decoded {}
+
+/// set_image's newest request, and its picture once decoded.
+#[derive(Default)]
+struct PendingPicture {
+    gen: u64,
+    ready: Option<Decoded>,
+}
+
+impl Drop for Picture {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.bmp);
+        }
+    }
+}
+
+/// Physical Ctrl / Alt held, and a P whose key-up is still to be swallowed.
+#[derive(Clone, Copy, Default)]
+struct Keys {
+    lctrl: bool,
+    rctrl: bool,
+    lalt: bool,
+    ralt: bool,
+    eaten: bool,
+}
+
+impl Keys {
+    fn ctrl(self) -> bool {
+        self.lctrl || self.rctrl
+    }
+    fn alt(self) -> bool {
+        self.lalt || self.ralt
+    }
+}
+
+thread_local! {
+    /// The privacy thread's windows, for the WinEvent callback (which runs on that thread).
+    static WINDOWS: RefCell<Vec<HWND>> = const { RefCell::new(Vec::new()) };
+    /// The callback's raises this second, and since when: a window that puts itself back over
+    /// ours every time would otherwise keep the two of us at it in a tight loop.
+    static RAISES: Cell<(Option<Instant>, u32)> = const { Cell::new((None, 0)) };
+    /// That was logged (once for each privacy screen: each has a thread of its own).
+    static CAPPED: Cell<bool> = const { Cell::new(false) };
+    static PICTURE: RefCell<Option<Picture>> = const { RefCell::new(None) };
+    static HOTKEY: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+    static KEYS: Cell<Keys> = const { Cell::new(Keys { lctrl: false, rctrl: false, lalt: false, ralt: false, eaten: false }) };
+}
+
+/// Raises the callback may do in a second; past that the 500 ms timer carries on alone.
+const RAISES_PER_SECOND: u32 = 30;
+
+fn raise(wins: &[HWND]) {
+    for &h in wins {
+        unsafe {
+            let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+}
+
+/// Every one of `ours` is above `hwnd` in the z-order.
+unsafe fn above(ours: &[HWND], hwnd: HWND) -> bool {
+    let mut left = ours.len();
+    let mut h = GetTopWindow(HWND::default()).unwrap_or_default();
+    for _ in 0..256 {
+        if h.is_invalid() || h == hwnd {
+            return false;
+        }
+        if ours.contains(&h) {
+            left -= 1;
+            if left == 0 {
+                return true;
+            }
+        }
+        h = GetWindow(h, GW_HWNDNEXT).unwrap_or_default();
+    }
+    false
+}
+
+/// Another process's top-level topmost window showed, moved or changed places: back on top,
+/// if it got over ours.
+unsafe extern "system" fn on_event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, obj: i32, child: i32, _: u32, _: u32) {
+    if obj != OBJID_WINDOW.0 || child != 0 || hwnd.is_invalid() || GetAncestor(hwnd, GA_ROOT) != hwnd {
+        return;
+    }
+    if GetWindowLongW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+        return;
+    }
+    WINDOWS.with(|w| {
+        let wins = w.borrow();
+        if wins.is_empty() || above(&wins, hwnd) {
+            return;
+        }
+        let (since, n) = RAISES.get();
+        let (since, n) = match since {
+            Some(t) if t.elapsed() < Duration::from_secs(1) => (t, n),
+            _ => (Instant::now(), 0),
+        };
+        RAISES.set((Some(since), n + 1));
+        if n < RAISES_PER_SECOND {
+            raise(&wins);
+        } else if !CAPPED.replace(true) {
+            log("privacy screen: another window keeps going over it, raising it twice a second only");
+        }
+    });
+}
+
+/// Keys typed on this PC (low-level hook, on the privacy thread): Ctrl+Alt+P calls the hotkey
+/// callback, and neither its P down nor its P up goes on to the app in front. The viewer's
+/// input is injected (LLKHF_INJECTED) and passes untouched.
+unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let k = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+        if k.flags.0 & LLKHF_INJECTED.0 == 0 {
+            let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let mut keys = KEYS.get();
+            let mut eat = false;
+            match VIRTUAL_KEY(k.vkCode as u16) {
+                VK_LCONTROL => keys.lctrl = down,
+                VK_RCONTROL => keys.rctrl = down,
+                VK_CONTROL => {
+                    keys.lctrl = down;
+                    keys.rctrl = down;
+                }
+                VK_LMENU => keys.lalt = down,
+                VK_RMENU => keys.ralt = down,
+                VK_MENU => {
+                    keys.lalt = down;
+                    keys.ralt = down;
+                }
+                VIRTUAL_KEY(0x50) if down && keys.ctrl() && keys.alt() => {
+                    use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+                    // Guard against a missed key-up (lock screen / desktop switch): if the OS
+                    // reports Ctrl or Alt is no longer down, clear the stuck flag.
+                    let ctrl_down = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+                    let alt_down = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+                    if !ctrl_down {
+                        keys.lctrl = false;
+                        keys.rctrl = false;
+                    }
+                    if !alt_down {
+                        keys.lalt = false;
+                        keys.ralt = false;
+                    }
+                    if ctrl_down && alt_down {
+                        // Auto-repeat: once.
+                        if !keys.eaten {
+                            HOTKEY.with(|h| {
+                                if let Some(f) = h.borrow().as_ref() {
+                                    f()
+                                }
+                            });
+                        }
+                        keys.eaten = true;
+                        eat = true;
+                    }
+                }
+                VIRTUAL_KEY(0x50) if !down && keys.eaten => {
+                    keys.eaten = false;
+                    eat = true;
+                }
+                _ => {}
+            }
+            KEYS.set(keys);
+            if eat {
+                return LRESULT(1);
+            }
+        }
+    }
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+/// This process's token has UIAccess (see the module comment).
+fn has_uiaccess() -> bool {
+    use windows::Win32::Security::{GetTokenInformation, TokenUIAccess, TOKEN_QUERY};
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = windows::Win32::Foundation::HANDLE::default();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
+            return false;
+        }
+        let mut v = 0u32;
+        let mut len = 0u32;
+        let ok = GetTokenInformation(tok, TokenUIAccess, Some(&mut v as *mut u32 as *mut _), 4, &mut len).is_ok();
+        let _ = windows::Win32::Foundation::CloseHandle(tok);
+        ok && v != 0
+    }
+}
+
+/// The mouse pointer hidden on this PC's screens while it lives. Windows keeps that switch for
+/// the whole session, past the end of the process that set it: `show_pointer` at host start puts
+/// it back if a host died with it hidden. GetCursorInfo still reports the pointer, so cursor.rs
+/// and the pointer drawn into the video carry on as usual.
+struct HiddenPointer(bool);
+
+impl HiddenPointer {
+    fn hide() -> HiddenPointer {
+        unsafe {
+            if !MagInitialize().as_bool() {
+                log("privacy screen: no magnification API, the mouse pointer stays visible here");
+                return HiddenPointer(false);
+            }
+            if !MagShowSystemCursor(false).as_bool() {
+                log("privacy screen: couldn't hide the mouse pointer here");
+                let _ = MagUninitialize();
+                return HiddenPointer(false);
+            }
+        }
+        HiddenPointer(true)
+    }
+}
+
+impl Drop for HiddenPointer {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                let _ = MagShowSystemCursor(true);
+                let _ = MagUninitialize();
+            }
+        }
+    }
+}
+
+/// Shows the mouse pointer: a host that died with the privacy screen up left it hidden.
+pub fn show_pointer() {
+    unsafe {
+        if MagInitialize().as_bool() {
+            let _ = MagShowSystemCursor(true);
+            let _ = MagUninitialize();
+        }
+    }
+}
+
+/// Decodes a picture from memory (any format Windows reads: PNG, JPEG, BMP, GIF, TIFF...),
+/// scaled down to at most PICTURE_MAX on its longer side.
+unsafe fn load_bytes(bytes: &[u8]) -> Result<Picture> {
+    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+    let stream = f.CreateStream()?;
+    stream.InitializeFromMemory(bytes)?;
+    let dec = f.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+    let frame = dec.GetFrame(0)?;
+    let (mut w, mut h) = (0u32, 0u32);
+    frame.GetSize(&mut w, &mut h)?;
+    if w == 0 || h == 0 {
+        return Err(anyhow!("empty picture"));
+    }
+    let mut src: IWICBitmapSource = frame.cast()?;
+    let k = PICTURE_MAX as f64 / w.max(h) as f64;
+    if k < 1.0 {
+        let (nw, nh) = (((w as f64 * k) as u32).max(1), ((h as f64 * k) as u32).max(1));
+        let sc = f.CreateBitmapScaler()?;
+        sc.Initialize(&src, nw, nh, WICBitmapInterpolationModeFant)?;
+        src = sc.cast()?;
+        (w, h) = (nw, nh);
+    }
+    let conv = f.CreateFormatConverter()?;
+    conv.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w as i32,
+            biHeight: -(h as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)?;
+    let pic = Picture { bmp, w: w as i32, h: h as i32 };
+    if bits.is_null() {
+        return Err(anyhow!("CreateDIBSection gave no pixels"));
+    }
+    // Premultiplied over black is what a straight copy shows: transparent parts come out black.
+    let buf = std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize);
+    conv.CopyPixels(std::ptr::null(), w * 4, buf)?;
+    Ok(pic)
 }
 
 impl Overlay {
+    /// For the log.
+    pub fn how(&self) -> String {
+        format!(
+            "{}{}",
+            if self.picture { "picture" } else { "black windows" },
+            if self.uiaccess { ", UIAccess band" } else { "; input method candidates stay above them" }
+        )
+    }
+
+    /// Replaces (or clears, when None) the picture on the running privacy windows. Decoded on a
+    /// thread of its own: the privacy thread runs the Ctrl+Alt+P keyboard hook, which must answer
+    /// every key at once (Windows drops a hook that keeps the keyboard waiting).
+    pub fn set_image(&self, bytes: Option<Vec<u8>>) {
+        let gen = {
+            let mut p = self.pending_image.lock().unwrap();
+            p.gen += 1;
+            p.gen
+        };
+        let pending = self.pending_image.clone();
+        let thread_id = self.thread_id;
+        let spawned = std::thread::Builder::new().name("host-privacy-image".into()).spawn(move || {
+            let pic = bytes.as_deref().and_then(|b| {
+                let _com = crate::win::ComGuard::init();
+                unsafe { load_bytes(b) }
+                    .inspect_err(|e| log(format!("privacy screen: can't decode updated picture: {e:#}; black instead")))
+                    .ok()
+            });
+            let mut p = pending.lock().unwrap();
+            // A newer picture is on its way: this one is out of date.
+            if p.gen != gen {
+                return;
+            }
+            p.ready = Some(Decoded(pic));
+            drop(p);
+            unsafe {
+                let _ = PostThreadMessageW(thread_id, WM_APP_SET_IMAGE, WPARAM(0), LPARAM(0));
+            }
+        });
+        if let Err(e) = spawned {
+            log(format!("privacy screen: no thread to decode the picture: {e}"));
+        }
+    }
+
     /// Covers every monitor. Fails when this Windows can't keep the windows out of capture
     /// (the viewer would see black too).
-    pub fn start() -> Result<Overlay> {
+    pub fn start(opts: Options) -> Result<Overlay> {
         let (tx, rx) = sync_channel(1);
+        let pending_image: Arc<Mutex<PendingPicture>> = Arc::default();
+        let pending_thread = pending_image.clone();
         let thread = std::thread::Builder::new().name("host-privacy".into()).spawn(move || unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let _com = crate::win::ComGuard::init_sta();
+            let picture = opts.image.as_deref().and_then(|b| match load_bytes(b) {
+                Ok(pic) => Some(pic),
+                Err(e) => {
+                    log(format!("privacy screen: can't decode the viewer's picture: {e:#}; black instead"));
+                    None
+                }
+            });
+            let has_picture = picture.is_some();
+            PICTURE.with(|p| *p.borrow_mut() = picture);
             let mut wins = Vec::new();
             if let Err(e) = cover(&mut wins) {
                 close(&mut wins);
+                PICTURE.with(|p| p.borrow_mut().take());
                 let _ = tx.send(Err(e));
                 return;
             }
-            let _ = tx.send(Ok(GetCurrentThreadId()));
+            WINDOWS.with(|w| *w.borrow_mut() = wins.clone());
+            // Out of context: the callback comes through this thread's message loop.
+            let flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+            let hook = |e| SetWinEventHook(e, e, None, Some(on_event), 0, 0, flags);
+            let hooks = [hook(EVENT_OBJECT_SHOW), hook(EVENT_OBJECT_REORDER), hook(EVENT_OBJECT_LOCATIONCHANGE)];
+            HOTKEY.with(|h| *h.borrow_mut() = Some(opts.on_hotkey));
+            KEYS.set(Keys::default());
+            let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), GetModuleHandleW(None).unwrap_or_default(), 0)
+                .inspect_err(|e| log(format!("privacy screen: no Ctrl+Alt+P here ({e})")))
+                .ok();
+            let pointer = HiddenPointer::hide();
+            // Thread timer (not tied to wins[0]): survives rebuilds and retries if a display
+            // change left wins empty for a moment.
+            let timer = SetTimer(None, 0, 500, None);
+            let _ = tx.send(Ok((GetCurrentThreadId(), has_picture)));
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                if msg.message == WM_TIMER && msg.wParam.0 == TIMER_TOPMOST {
-                    for &h in &wins {
-                        let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.message == WM_TIMER && (msg.wParam.0 == timer || msg.wParam.0 == TIMER_TOPMOST) {
+                    if wins.is_empty() {
+                        if let Ok(()) = cover(&mut wins) {
+                            WINDOWS.with(|w| *w.borrow_mut() = wins.clone());
+                        }
+                    } else {
+                        raise(&wins);
+                    }
+                    continue;
+                }
+                if msg.message == WM_APP_SET_IMAGE {
+                    let mut extra = MSG::default();
+                    while PeekMessageW(&mut extra, None, WM_APP_SET_IMAGE, WM_APP_SET_IMAGE, PM_REMOVE).as_bool() {}
+                    let ready = pending_thread.lock().unwrap().ready.take();
+                    if let Some(Decoded(pic)) = ready {
+                        let label = if pic.is_some() { "picture" } else { "black windows" };
+                        PICTURE.with(|p| *p.borrow_mut() = pic);
+                        for &h in &wins {
+                            let _ = InvalidateRect(h, None, true);
+                        }
+                        log(format!("privacy screen updated ({label})"));
                     }
                     continue;
                 }
                 if msg.message == WM_APP_REBUILD {
+                    // Coalesce bursts (each monitor's window gets WM_DISPLAYCHANGE).
+                    let mut extra = MSG::default();
+                    while PeekMessageW(&mut extra, None, WM_APP_REBUILD, WM_APP_REBUILD, PM_REMOVE).as_bool() {}
                     close(&mut wins);
                     if let Err(e) = cover(&mut wins) {
                         log(format!("privacy screen: rebuild failed: {e:#}"));
                     }
+                    WINDOWS.with(|w| *w.borrow_mut() = wins.clone());
                     continue;
                 }
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            if timer != 0 {
+                let _ = KillTimer(None, timer);
+            }
+            drop(pointer);
+            if let Some(k) = keyboard {
+                let _ = UnhookWindowsHookEx(k);
+            }
+            HOTKEY.with(|h| h.borrow_mut().take());
+            for h in hooks {
+                if !h.is_invalid() {
+                    let _ = UnhookWinEvent(h);
+                }
+            }
+            WINDOWS.with(|w| w.borrow_mut().clear());
             close(&mut wins);
+            PICTURE.with(|p| p.borrow_mut().take());
         })?;
         match rx.recv() {
-            Ok(Ok(thread_id)) => Ok(Overlay { thread_id, thread: Some(thread) }),
+            Ok(Ok((thread_id, picture))) => Ok(Overlay {
+                thread_id,
+                thread: Some(thread),
+                pending_image,
+                uiaccess: has_uiaccess(),
+                picture,
+            }),
             Ok(Err(e)) => {
                 let _ = thread.join();
                 Err(e)
@@ -91,6 +532,7 @@ impl Drop for Overlay {
 }
 
 const WM_APP_REBUILD: u32 = WM_APP + 1;
+const WM_APP_SET_IMAGE: u32 = WM_APP + 2;
 
 fn register() -> bool {
     static DONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -150,7 +592,6 @@ unsafe fn cover(wins: &mut Vec<HWND>) -> Result<()> {
         let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(h, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     }
-    SetTimer(wins[0], TIMER_TOPMOST, 500, None);
     Ok(())
 }
 
@@ -158,6 +599,48 @@ unsafe fn close(wins: &mut Vec<HWND>) {
     for h in wins.drain(..) {
         let _ = DestroyWindow(h);
     }
+}
+
+/// One line of `s` in `rc` at `px` pixels.
+unsafe fn text(dc: HDC, rc: &RECT, s: &str, px: i32, color: u32, align: DRAW_TEXT_FORMAT) {
+    let font = CreateFontW(
+        -px,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        OUT_DEFAULT_PRECIS.0 as u32,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        0,
+        w!("Microsoft YaHei UI"),
+    );
+    let old = SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, COLORREF(color));
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    let mut r = *rc;
+    DrawTextW(dc, &mut wide, &mut r, DT_CENTER | DT_SINGLELINE | align);
+    SelectObject(dc, old);
+    let _ = DeleteObject(font);
+}
+
+/// The picture filling `rc` (cropped to its shape, centred).
+unsafe fn draw_picture(dc: HDC, rc: &RECT, p: &Picture) {
+    let (w, h) = (rc.right - rc.left, rc.bottom - rc.top);
+    let k = (w as f64 / p.w as f64).max(h as f64 / p.h as f64);
+    let (dw, dh) = ((p.w as f64 * k).ceil() as i32, (p.h as f64 * k).ceil() as i32);
+    let mdc = CreateCompatibleDC(dc);
+    let old = SelectObject(mdc, p.bmp);
+    SetStretchBltMode(dc, HALFTONE);
+    let _ = SetBrushOrgEx(dc, 0, 0, None);
+    let _ = StretchBlt(dc, rc.left + (w - dw) / 2, rc.top + (h - dh) / 2, dw, dh, mdc, 0, 0, p.w, p.h, SRCCOPY);
+    SelectObject(mdc, old);
+    let _ = DeleteDC(mdc);
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -174,29 +657,26 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             FillRect(dc, &rc, HBRUSH(GetStockObject(BLACK_BRUSH).0));
-            let font = CreateFontW(
-                -28,
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET.0 as u32,
-                OUT_DEFAULT_PRECIS.0 as u32,
-                0,
-                CLEARTYPE_QUALITY.0 as u32,
-                0,
-                w!("Microsoft YaHei UI"),
-            );
-            let old = SelectObject(dc, font);
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, COLORREF(0x00505050));
-            let mut text: Vec<u16> = "此电脑正在被远程操作（uulan 隐私屏）".encode_utf16().collect();
-            DrawTextW(dc, &mut text, &mut rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            SelectObject(dc, old);
-            let _ = DeleteObject(font);
+            let scale = GetDpiForWindow(hwnd).max(96) as f64 / 96.0;
+            let px = |v: f64| (v * scale).round() as i32;
+            let drew = PICTURE.with(|p| p.borrow().as_ref().map(|p| draw_picture(dc, &rc, p)).is_some());
+            if drew {
+                // Small, at the bottom, readable on any picture (a dark copy under it).
+                let mut r = rc;
+                r.bottom -= px(18.0);
+                let mut shade = r;
+                shade.left += px(1.0);
+                shade.right += px(1.0);
+                shade.bottom += px(1.0);
+                text(dc, &shade, HOTKEY_HINT, px(15.0), 0x00000000, DT_BOTTOM);
+                text(dc, &r, HOTKEY_HINT, px(15.0), 0x00C0C0C0, DT_BOTTOM);
+            } else {
+                let mid = (rc.top + rc.bottom) / 2;
+                let main = RECT { bottom: mid + px(18.0), top: mid - px(30.0), ..rc };
+                text(dc, &main, "此电脑正在被远程操作（uulan 隐私屏）", px(28.0), 0x00505050, DT_VCENTER);
+                let hint = RECT { top: mid + px(26.0), bottom: mid + px(56.0), ..rc };
+                text(dc, &hint, HOTKEY_HINT, px(16.0), 0x00383838, DT_VCENTER);
+            }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }

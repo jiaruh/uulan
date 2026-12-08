@@ -180,8 +180,9 @@ public enum ViewerEvent {
     case clipboard(String)
     /// Files were copied on the host: JSON {id, label, files, total, tops}.
     case clipboardFiles(String)
-    /// The host's privacy screen state (P.privacyOff / On / Unsupported).
-    case privacy(UInt8)
+    /// The host's privacy screen state (P.privacyOff / On / Unsupported / DisplaysOff / OffAtHost),
+    /// and what to tell the user about it (may be empty).
+    case privacy(UInt8, String)
     /// Something the user should read (the host is on its lock screen…): shown as a toast.
     case notice(String)
     /// The stream changed size; frames from `first` on are encoded at w×h (sent right before it).
@@ -237,7 +238,10 @@ public struct UulanViewerFFI {
     public var withdrawClipboardFiles: (_ handle: OpaquePointer) -> Void
     public var viewport: (_ handle: OpaquePointer, _ width: UInt32, _ height: UInt32) -> Void
     public var visible: (_ handle: OpaquePointer, _ visible: Bool) -> Void
-    public var privacy: (_ handle: OpaquePointer, _ on: Bool) -> Void
+    /// P.privacyMode*: 0 off, 1 black cover, 2 displays dark (熄屏).
+    public var privacy: (_ handle: OpaquePointer, _ mode: UInt8) -> Void
+    /// Syncs the viewer's saved privacy-screen picture to the host (live-updates if shown).
+    public var syncPrivacyImage: (_ handle: OpaquePointer) -> Void
     public var filePull: (_ handle: OpaquePointer) -> Void
     public var requestKeyframe: (_ handle: OpaquePointer, _ throttled: Bool) -> Void
     public var stats: (_ handle: OpaquePointer) -> ViewerStats
@@ -272,7 +276,8 @@ public struct UulanViewerFFI {
         withdrawClipboardFiles: @escaping (_ handle: OpaquePointer) -> Void,
         viewport: @escaping (_ handle: OpaquePointer, _ width: UInt32, _ height: UInt32) -> Void,
         visible: @escaping (_ handle: OpaquePointer, _ visible: Bool) -> Void,
-        privacy: @escaping (_ handle: OpaquePointer, _ on: Bool) -> Void,
+        privacy: @escaping (_ handle: OpaquePointer, _ mode: UInt8) -> Void,
+        syncPrivacyImage: @escaping (_ handle: OpaquePointer) -> Void = { _ in },
         filePull: @escaping (_ handle: OpaquePointer) -> Void,
         requestKeyframe: @escaping (_ handle: OpaquePointer, _ throttled: Bool) -> Void,
         stats: @escaping (_ handle: OpaquePointer) -> ViewerStats,
@@ -306,6 +311,7 @@ public struct UulanViewerFFI {
         self.viewport = viewport
         self.visible = visible
         self.privacy = privacy
+        self.syncPrivacyImage = syncPrivacyImage
         self.filePull = filePull
         self.requestKeyframe = requestKeyframe
         self.stats = stats
@@ -355,7 +361,8 @@ public struct UulanViewerFFI {
         withdrawClipboardFiles: { h in uulan_net_withdraw_clipboard_files(h) },
         viewport: { h, w, hgt in uulan_net_viewport(h, w, hgt) },
         visible: { h, vis in uulan_net_visible(h, vis) },
-        privacy: { h, on in uulan_net_privacy(h, on) },
+        privacy: { h, mode in uulan_net_privacy_mode(h, mode) },
+        syncPrivacyImage: { h in uulan_net_sync_privacy_image(h) },
         filePull: { h in uulan_net_file_pull(h) },
         requestKeyframe: { h, throttled in uulan_net_request_keyframe(h, throttled) },
         stats: { h in
@@ -762,7 +769,11 @@ public final class ViewerSession {
 
     public func visibility(_ visible: Bool) { ffi.visible(h, visible) }
 
-    public func privacy(_ on: Bool) { ffi.privacy(h, on) }
+    /// P.privacyMode*: 0 off, 1 black cover, 2 displays dark (熄屏).
+    public func privacy(_ mode: UInt8) { ffi.privacy(h, mode) }
+
+    /// Syncs the viewer's saved privacy-screen picture to the host right away.
+    public func syncPrivacyImage() { ffi.syncPrivacyImage(h) }
 
     public func filePull() { ffi.filePull(h) }
 
@@ -810,7 +821,7 @@ private func viewerEventCallback(_ ctx: UnsafeMutableRawPointer?, _ kind: UInt32
     case UulanEventKind.clipboardFiles:
         s.deliver(.clipboardFiles(String(decoding: bytes, as: UTF8.self)))
     case UulanEventKind.privacy:
-        s.deliver(.privacy(UInt8(truncatingIfNeeded: a)))
+        s.deliver(.privacy(UInt8(truncatingIfNeeded: a), String(decoding: bytes, as: UTF8.self)))
     case UulanEventKind.notice:
         s.deliver(.notice(String(decoding: bytes, as: UTF8.self)))
     case UulanEventKind.streamSize:

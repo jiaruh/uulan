@@ -41,6 +41,10 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var isReconnecting = false
     @Published var coveredRightPoints: CGFloat = 0
     @Published private(set) var privacyState: UInt8 = P.privacyOff
+    @Published private(set) var privacySupported = true
+    @Published var gameMode = false
+    @Published var showVirtualMouse = false
+    @Published var hasPrivacyImage: Bool = MobileBridge.hasPrivacyImage()
     @Published private(set) var toastMessage: String?
     @Published private(set) var transferRows: [TransferRowModel] = []
     @Published private(set) var streamSize: CGSize
@@ -71,7 +75,8 @@ final class SessionViewModel: ObservableObject {
 
     private var cursorShapes: [UInt32: RemoteCursorShape] = [:]
     private var cursorId: UInt32?
-    private var privacyDesired = false
+    /// The privacy mode to ask for again after a reconnect (P.privacyMode*).
+    private var privacyDesired = P.privacyModeOff
     private var isClosed = false
     private var statsTimer: Timer?
     private var toastTimer: Timer?
@@ -259,6 +264,8 @@ final class SessionViewModel: ObservableObject {
         lastViewport = (0, 0)
         lastStats = (Clock.nowUs(), 0, 0)
         privacyState = P.privacyOff
+        privacySupported = true
+        transferRows = []
 
         wireSession(next)
         next.start()
@@ -271,8 +278,8 @@ final class SessionViewModel: ObservableObject {
         if next.info.fileBrowse || next.info.fileClip {
             ensureFileLinkAsync()
         }
-        if privacyDesired {
-            next.privacy(true)
+        if privacyDesired != P.privacyModeOff {
+            next.privacy(privacyDesired)
         }
         if currentViewportPixels.0 > 0, currentViewportPixels.1 > 0 {
             updateViewportPixels(width: currentViewportPixels.0, height: currentViewportPixels.1)
@@ -314,21 +321,16 @@ final class SessionViewModel: ObservableObject {
                let label = obj["label"] as? String, !label.isEmpty {
                 showToast("对方复制了\(label)，可在菜单「文件 › 接收对方复制的文件」中接收", duration: 4.5)
             }
-        case let .privacy(state):
+        case let .privacy(state, note):
             privacyState = state
+            privacySupported = (state != P.privacyUnsupported)
             switch state {
-            case P.privacyOn:
-                privacyDesired = true
-                showToast("隐私屏已开启")
-            case P.privacyOff:
-                privacyDesired = false
-                showToast("隐私屏已关闭")
-            case P.privacyUnsupported:
-                privacyDesired = false
-                showToast("对方设备不支持隐私屏")
-            default:
-                break
+            case P.privacyOn: privacyDesired = P.privacyModeCover
+            case P.privacyDisplaysOff: privacyDesired = P.privacyModeDisplaysOff
+            default: privacyDesired = P.privacyModeOff
             }
+            // The note comes from the shared Rust code (it also falls back for older hosts).
+            if !note.isEmpty { showToast(note, duration: min(max(Double(note.count) * 0.15, 3.5), 10.0)) }
         case let .notice(text):
             showToast(text, duration: min(max(Double(text.count) * 0.15, 3.5), 10.0))
         case let .streamSize(w, h, _):
@@ -614,9 +616,61 @@ final class SessionViewModel: ObservableObject {
     }
 
     func togglePrivacy() {
-        let target = privacyState != P.privacyOn
-        privacyDesired = target
-        session.privacy(target)
+        let on = privacyState == P.privacyOn
+        showToast(on ? "正在关闭隐私屏…" : "正在开启隐私屏…")
+        session.privacy(on ? P.privacyModeOff : P.privacyModeCover)
+    }
+
+    /// 熄屏: the host's displays go dark (or come back).
+    func toggleDisplaysOff() {
+        let on = privacyState == P.privacyDisplaysOff
+        showToast(on ? "正在恢复对方的显示器…" : "正在关闭对方的显示器（熄屏要几秒）…")
+        session.privacy(on ? P.privacyModeOff : P.privacyModeDisplaysOff)
+    }
+
+    /// Saves a picture picked on iOS (normalised to JPEG, <= 3840 px) and syncs it to the host.
+    func setPrivacyImage(_ rawData: Data?) {
+        guard let rawData, !rawData.isEmpty else {
+            if let err = MobileBridge.setPrivacyImage(nil) {
+                showToast(err)
+                return
+            }
+            hasPrivacyImage = false
+            session.syncPrivacyImage()
+            showToast("隐私屏已恢复为黑屏")
+            return
+        }
+        guard let jpeg = Self.encodePrivacyJPEG(rawData) else {
+            showToast("读取图片失败，请选择其他图片")
+            return
+        }
+        if let err = MobileBridge.setPrivacyImage(jpeg) {
+            showToast(err)
+            return
+        }
+        hasPrivacyImage = true
+        session.syncPrivacyImage()
+        showToast("隐私屏图片已更新（开启隐私屏时将在对方电脑显示）")
+    }
+
+    static func encodePrivacyJPEG(_ data: Data) -> Data? {
+        guard let img = UIImage(data: data) else { return nil }
+        let maxSide: CGFloat = 3840
+        let pxW = img.size.width * img.scale
+        let pxH = img.size.height * img.scale
+        let target: UIImage
+        if max(pxW, pxH) > maxSide {
+            let k = maxSide / max(pxW, pxH)
+            let size = CGSize(width: max(1, (pxW * k).rounded()), height: max(1, (pxH * k).rounded()))
+            let fmt = UIGraphicsImageRendererFormat()
+            fmt.scale = 1
+            target = UIGraphicsImageRenderer(size: size, format: fmt).image { _ in
+                img.draw(in: CGRect(origin: .zero, size: size))
+            }
+        } else {
+            target = img
+        }
+        return target.jpegData(compressionQuality: 0.9)
     }
 
     func requestKeyframe() {

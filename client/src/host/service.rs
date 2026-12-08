@@ -282,6 +282,8 @@ pub fn uninstall() -> Result<()> {
     unsafe { DeleteService(svc.0)? };
     firewall(false);
     super::vdisplay::uninstall();
+    super::display_off::recover();
+    super::privacy::show_pointer();
     if !setup_installed() {
         let _ = std::fs::remove_dir_all(super::vdisplay::dir());
         let _ = std::fs::remove_file(installed_exe());

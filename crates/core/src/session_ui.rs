@@ -48,6 +48,12 @@ pub enum Cmd {
     Disconnect,
     /// Privacy screen on the host (not remembered: off at every connect).
     Privacy,
+    /// 熄屏: the host's displays go dark (not remembered either).
+    DisplayOff,
+    /// Pick a picture on the viewer to show on the host's privacy screen.
+    PickPrivacyImage,
+    /// Clear the viewer's privacy-screen picture (back to black).
+    ClearPrivacyImage,
     /// Pick files / folders and send them to the host.
     SendFiles,
     /// Have the host send the files copied on it.
@@ -94,6 +100,9 @@ impl Cmd {
             Cmd::SendFolder => 1513,
             Cmd::BrowseFiles => 1514,
             Cmd::Chroma444 => 1515,
+            Cmd::DisplayOff => 1516,
+            Cmd::PickPrivacyImage => 1517,
+            Cmd::ClearPrivacyImage => 1518,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -125,6 +134,9 @@ impl Cmd {
             1513 => Cmd::SendFolder,
             1514 => Cmd::BrowseFiles,
             1515 => Cmd::Chroma444,
+            1516 => Cmd::DisplayOff,
+            1517 => Cmd::PickPrivacyImage,
+            1518 => Cmd::ClearPrivacyImage,
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -286,8 +298,8 @@ pub struct State<'a> {
     pub hevc_444_available: bool,
     pub fullscreen: bool,
     pub game: bool,
-    /// The host confirmed its privacy screen is on.
-    pub privacy: bool,
+    /// The host's privacy screen, as it last said (隐私屏 / 熄屏 ticked).
+    pub privacy: crate::session::Privacy,
     /// Files are being sent or received (取消所有传输 can be used).
     pub transfers: bool,
 }
@@ -324,6 +336,8 @@ pub enum Icon {
     Audio,
     Clipboard,
     Privacy,
+    DisplayOff,
+    PrivacyImage,
     Game,
     Files,
     Keys,
@@ -346,6 +360,8 @@ impl Icon {
             Icon::Audio => "audio",
             Icon::Clipboard => "clipboard",
             Icon::Privacy => "privacy",
+            Icon::DisplayOff => "display_off",
+            Icon::PrivacyImage => "privacy_image",
             Icon::Game => "game",
             Icon::Files => "files",
             Icon::Keys => "keys",
@@ -548,7 +564,23 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             out.push(Entry::Separator);
             out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
             out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
-            out.push(Entry::cmd("隐私屏", Cmd::Privacy, st.privacy).with_icon(Icon::Privacy));
+            out.push(Entry::cmd("隐私屏", Cmd::Privacy, st.privacy.cover()).with_icon(Icon::Privacy));
+            out.push(Entry::cmd("熄屏", Cmd::DisplayOff, st.privacy.dark()).with_icon(Icon::DisplayOff));
+            let has_img = crate::config::has_privacy_image();
+            let mut img_items = vec![Entry::cmd(
+                if has_img { "更换图片…" } else { "选择图片…" },
+                Cmd::PickPrivacyImage,
+                false,
+            )];
+            img_items.push(Entry::Item {
+                label: "恢复黑屏".into(),
+                cmd: Some(Cmd::ClearPrivacyImage),
+                checked: false,
+                enabled: has_img,
+                keys: None,
+                icon: None,
+            });
+            out.push(Entry::sub("隐私屏图片", Icon::PrivacyImage, img_items));
             out.push(Entry::cmd("游戏模式", Cmd::Game, st.game).with_icon(Icon::Game));
             out.push(Entry::Separator);
             out.push(Entry::sub("文件", Icon::Files, file_items(st)));
@@ -895,7 +927,7 @@ mod tests {
             hevc_444_available: true,
             fullscreen: false,
             game: false,
-            privacy: false,
+            privacy: Default::default(),
             transfers: false,
         }
     }

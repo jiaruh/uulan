@@ -226,6 +226,17 @@ final class Session {
     fileprivate let token = UInt32.random(in: 1...UInt32.max)
     /// This session put the privacy screen up (main thread).
     private var privacyActive = false
+    /// Whether the capture filter has already excluded the privacy windows (main thread).
+    private var privacyReady = false
+    /// Desired 熄屏 state for the active privacy screen (main thread).
+    private var privacyDark = false
+    /// Picture sent by the viewer for this session's privacy screen (main thread).
+    private var privacyImageData: Data?
+    /// Reassembly buffer for an in-flight P.privacyImage transfer (control read thread).
+    private var privacyImageRx: (total: Int, buf: Data)?
+    /// The viewer asked for the pointer in the video: the privacy screen leaves it visible here
+    /// (hiding it would take it out of the stream too).
+    private var cursorInVideo = false
 
     /// Started and not stopped yet.
     fileprivate var isLive: Bool {
@@ -1226,7 +1237,9 @@ final class Session {
                 handleRemoteClipFiles(clip)
             }
         case P.privacy:
-            setPrivacy(r.u8() == 1)
+            setPrivacy(r.u8() ?? P.privacyModeOff)
+        case P.privacyImage:
+            handlePrivacyImage(&r)
         case P.filePull:
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
@@ -1374,54 +1387,125 @@ final class Session {
 
     // MARK: - privacy screen
 
-    private func setPrivacy(_ on: Bool) {
+    /// Reassembles P.privacyImage chunks from the viewer (control read thread) and live-updates
+    /// the privacy screen if it is already up.
+    private func handlePrivacyImage(_ r: inout Reader) {
+        guard let total32 = r.u32(), let offset32 = r.u32() else { return }
+        let total = Int(total32), offset = Int(offset32)
+        let chunk = r.b[r.pos...]
+        let maxBytes = 64 << 20
+        if total == 0 {
+            privacyImageRx = nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.privacyImageData = nil
+                if self.privacyActive { PrivacyScreen.shared.updateImage(nil) }
+            }
+            return
+        }
+        guard total <= maxBytes, offset + chunk.count <= total else {
+            privacyImageRx = nil
+            return
+        }
+        if offset == 0 {
+            privacyImageRx = (total, Data(capacity: min(total, 4 << 20)))
+        }
+        guard var rx = privacyImageRx, rx.total == total, rx.buf.count == offset else {
+            privacyImageRx = nil
+            return
+        }
+        rx.buf.append(contentsOf: chunk)
+        if rx.buf.count == total {
+            let done = rx.buf
+            privacyImageRx = nil
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.privacyImageData = done
+                if self.privacyActive { PrivacyScreen.shared.updateImage(done) }
+            }
+        } else {
+            privacyImageRx = rx
+        }
+    }
+
+    /// `mode`: P.privacyMode* (anything else is off). `atHost`: ⌃⌥P typed at this Mac turned it
+    /// off (the viewer is told so).
+    private func setPrivacy(_ mode: UInt8, atHost: Bool = false) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             let ps = PrivacyScreen.shared
             self.stateLock.lock()
             let cap = self.capture, dead = self.stopped
             self.stateLock.unlock()
-            if !on || dead {
+            let dark = mode == P.privacyModeDisplaysOff
+            // The state to answer once the cover is up: 熄屏 if the displays went dark (else the
+            // viewer says it fell back to the cover).
+            let applyDark = { () -> UInt8 in
+                ps.setDark(self.privacyDark)
+                return ps.isDark ? P.privacyDisplaysOff : P.privacyOn
+            }
+            if (mode != P.privacyModeCover && !dark) || dead {
                 if self.privacyActive {
                     self.privacyActive = false
+                    self.privacyReady = false
+                    self.privacyDark = false
                     ps.hide()
                     ps.onLayoutChange = nil
+                    ps.onHotkey = nil
                     cap?.setExcludedWindows([]) { _ in }
-                    log("privacy screen off")
+                    log(atHost ? "privacy screen off (⌃⌥P typed here)" : "privacy screen off")
                 }
-                if !dead { self.send(P.privacy, [P.privacyOff]) }
+                if !dead { self.send(P.privacy, [atHost ? P.privacyOffAtHost : P.privacyOff]) }
                 return
             }
-            if self.privacyActive { self.send(P.privacy, [P.privacyOn]); return }
+            self.privacyDark = dark
+            if self.privacyActive {
+                if self.privacyReady { self.send(P.privacy, [applyDark()]) }
+                return
+            }
             guard let cap else { self.send(P.privacy, [P.privacyUnsupported]); return }
             self.privacyActive = true
+            self.privacyReady = false
             let fail = { [weak self] (why: String) in
                 guard let self else { return }
                 log("privacy screen unavailable: \(why)")
                 self.privacyActive = false
+                self.privacyReady = false
+                self.privacyDark = false
                 ps.hide()
                 ps.onLayoutChange = nil
+                ps.onHotkey = nil
                 cap.setExcludedWindows([]) { _ in }
                 if self.isLive { self.send(P.privacy, [P.privacyUnsupported]) }
             }
-            ps.onLayoutChange = { ids in
+            ps.onLayoutChange = { [weak self] ids in
                 cap.setExcludedWindows(ids) { ok in
-                    DispatchQueue.main.async { ok ? ps.reveal() : fail("could not leave the new windows out of the capture") }
+                    DispatchQueue.main.async {
+                        guard let self, self.privacyActive else { return }
+                        ok ? ps.reveal() : fail("could not leave the new windows out of the capture")
+                    }
                 }
             }
-            cap.setExcludedWindows(ps.prepare()) { ok in
-                DispatchQueue.main.async { [weak self] in
+            ps.onHotkey = { [weak self] in self?.setPrivacy(P.privacyModeOff, atHost: true) }
+            let hidePtr = !self.cursorInVideo
+            let imgData = self.privacyImageData
+            cap.setExcludedWindows(ps.prepare(hidePointer: hidePtr, imageData: imgData)) { [weak self] ok in
+                DispatchQueue.main.async {
                     guard let self, self.privacyActive else { return }
                     guard ok else { return fail("could not leave the windows out of the capture") }
                     guard self.isLive else {
                         self.privacyActive = false
+                        self.privacyReady = false
+                        self.privacyDark = false
                         ps.hide()
                         ps.onLayoutChange = nil
+                        ps.onHotkey = nil
                         return
                     }
+                    self.privacyReady = true
                     ps.reveal()
-                    log("privacy screen on")
-                    self.send(P.privacy, [P.privacyOn])
+                    log("privacy screen on (\(self.privacyImageData != nil ? "picture" : "black windows"))")
+                    self.send(P.privacy, [applyDark()])
                 }
             }
         }
@@ -1469,8 +1553,11 @@ final class Session {
         DispatchQueue.main.async { [self] in
             guard privacyActive else { return }
             privacyActive = false
+            privacyReady = false
+            privacyDark = false
             PrivacyScreen.shared.hide()
             PrivacyScreen.shared.onLayoutChange = nil
+            PrivacyScreen.shared.onHotkey = nil
             log("privacy screen off (session ended)")
         }
         if wasStarted { server?.sessionEnded(self) }

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.net.wifi.WifiManager
@@ -68,6 +69,8 @@ data class ActiveSessionState(
     val settings: StreamSettings,
     val reconnecting: Boolean = false,
     val privacyOn: Boolean = false,
+    /** 熄屏: the host's displays are dark. */
+    val displaysOff: Boolean = false,
     val privacySupported: Boolean = true,
     val gameMode: Boolean = false,
     val combos: List<RemoteCombo> = emptyList(),
@@ -87,6 +90,8 @@ data class MainUiState(
     val connectError: String? = null,
     val codecSummary: DeviceCodecSummary? = null,
     val session: ActiveSessionState? = null,
+    val hasPrivacyImage: Boolean = false,
+    val privacyImageMessage: String? = null,
     val update: UpdateUiState = UpdateUiState(),
 )
 
@@ -652,17 +657,15 @@ class SessionEngine private constructor(context: Context) {
 
             UulanNative.EV_PRIVACY -> {
                 val on = a == UulanNative.PRIVACY_ON
+                val dark = a == UulanNative.PRIVACY_DISPLAYS_OFF
                 val supported = a != UulanNative.PRIVACY_UNSUPPORTED
                 _state.update { s ->
                     val sess = s.session ?: return@update s
-                    s.copy(session = sess.copy(privacyOn = on, privacySupported = supported))
+                    s.copy(session = sess.copy(privacyOn = on, displaysOff = dark, privacySupported = supported))
                 }
-                val msg = when (a) {
-                    UulanNative.PRIVACY_ON -> "已开启隐私屏"
-                    UulanNative.PRIVACY_OFF -> "已关闭隐私屏"
-                    else -> "被控端系统不支持隐私屏"
-                }
-                showNotice(msg)
+                // The note comes from the shared Rust code (it also falls back for older hosts).
+                val msg = data?.toString(Charsets.UTF_8).orEmpty()
+                if (msg.isNotEmpty()) showNotice(msg)
             }
 
             UulanNative.EV_STREAM_SIZE -> {
@@ -832,7 +835,13 @@ class SessionEngine private constructor(context: Context) {
         val prevDisplayId = current.info.displayId
         val targetSettings = sanitizeSettings(newSettings ?: prevSettings)
         val targetDisplayId = newDisplayId ?: prevDisplayId
-        val wasPrivacy = current.privacyOn
+        val targetGameMode = newGameMode ?: prevGameMode
+        val privacyMode = when {
+            current.privacyOn -> UulanNative.PRIVACY_MODE_COVER
+            current.displaysOff -> UulanNative.PRIVACY_MODE_DISPLAYS_OFF
+            else -> UulanNative.PRIVACY_MODE_OFF
+        }
+        val rcEpoch = ++reconnectEpoch
 
         _state.update { s ->
             val sess = s.session ?: return@update s
@@ -885,8 +894,8 @@ class SessionEngine private constructor(context: Context) {
                         settings = targetSettings,
                         combos = combos,
                     )
-                    if (wasPrivacy) {
-                        UulanNative.netPrivacy(newHandle, true)
+                    if (privacyMode != UulanNative.PRIVACY_MODE_OFF) {
+                        UulanNative.netPrivacyMode(newHandle, privacyMode)
                     }
                     showNotice(doneNotice)
                 },
@@ -924,7 +933,7 @@ class SessionEngine private constructor(context: Context) {
                                 settings = prevSettings,
                                 combos = combos,
                             )
-                            if (wasPrivacy) UulanNative.netPrivacy(rbHandle, true)
+                            if (privacyMode != UulanNative.PRIVACY_MODE_OFF) UulanNative.netPrivacyMode(rbHandle, privacyMode)
                             showNotice("新设置无法生效，已恢复原设置")
                         },
                         onFailure = { err ->
@@ -1097,7 +1106,75 @@ class SessionEngine private constructor(context: Context) {
     fun togglePrivacy() {
         val sess = _state.value.session ?: return
         val h = handleRef.get()
-        if (h != 0L) UulanNative.netPrivacy(h, !sess.privacyOn)
+        if (h == 0L) return
+        showNotice(if (sess.privacyOn) "正在关闭隐私屏…" else "正在开启隐私屏…")
+        UulanNative.netPrivacyMode(h, if (sess.privacyOn) UulanNative.PRIVACY_MODE_OFF else UulanNative.PRIVACY_MODE_COVER)
+    }
+
+    /** 熄屏: the host's displays go dark (or come back). */
+    fun toggleDisplaysOff() {
+        val sess = _state.value.session ?: return
+        val h = handleRef.get()
+        if (h == 0L) return
+        showNotice(if (sess.displaysOff) "正在恢复对方的显示器…" else "正在关闭对方的显示器（熄屏要几秒）…")
+        UulanNative.netPrivacyMode(h, if (sess.displaysOff) UulanNative.PRIVACY_MODE_OFF else UulanNative.PRIVACY_MODE_DISPLAYS_OFF)
+    }
+
+    /** Saves a picture picked on Android as the viewer's privacy-screen image and pushes it to the host. */
+    fun setPrivacyImageFromUri(uri: Uri) {
+        scope.launch {
+            val jpeg = runCatching {
+                val bmp = appContext.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+                    ?: return@runCatching null
+                val maxSide = 3840
+                val scaled = if (bmp.width > maxSide || bmp.height > maxSide) {
+                    val k = maxSide.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
+                    val nw = (bmp.width * k).toInt().coerceAtLeast(1)
+                    val nh = (bmp.height * k).toInt().coerceAtLeast(1)
+                    Bitmap.createScaledBitmap(bmp, nw, nh, true).also {
+                        if (it !== bmp) bmp.recycle()
+                    }
+                } else {
+                    bmp
+                }
+                val out = java.io.ByteArrayOutputStream()
+                scaled.compress(Bitmap.CompressFormat.JPEG, 90, out)
+                scaled.recycle()
+                out.toByteArray()
+            }.getOrNull()
+            if (jpeg == null || jpeg.isEmpty()) {
+                val msg = "读取图片失败，请选择其他图片"
+                _state.update { it.copy(privacyImageMessage = msg) }
+                showNotice(msg)
+                return@launch
+            }
+            val err = runCatching { UulanNative.setPrivacyImage(jpeg) }.getOrElse { "保存图片失败" }
+            if (err != null) {
+                _state.update { it.copy(privacyImageMessage = err) }
+                showNotice(err)
+                return@launch
+            }
+            _state.update { it.copy(hasPrivacyImage = true, privacyImageMessage = null) }
+            val h = handleRef.get()
+            if (h != 0L) UulanNative.netSyncPrivacyImage(h)
+            showNotice("隐私屏图片已更新（开启隐私屏时将在对方电脑显示）")
+        }
+    }
+
+    /** Clears the viewer's privacy-screen picture (back to black) and syncs to the host. */
+    fun clearPrivacyImage() {
+        scope.launch {
+            val err = runCatching { UulanNative.setPrivacyImage(null) }.getOrElse { "清除图片失败" }
+            if (err != null) {
+                _state.update { it.copy(privacyImageMessage = err) }
+                showNotice(err)
+                return@launch
+            }
+            _state.update { it.copy(hasPrivacyImage = false, privacyImageMessage = null) }
+            val h = handleRef.get()
+            if (h != 0L) UulanNative.netSyncPrivacyImage(h)
+            showNotice("隐私屏已恢复为黑屏")
+        }
     }
 
     fun toggleGameMode() {

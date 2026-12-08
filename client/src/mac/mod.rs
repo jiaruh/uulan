@@ -558,12 +558,22 @@ enum FileJob {
 /// very long wait): bigger copies are not offered on the pasteboard; 文件 › 接收对方复制的文件 takes them.
 const MAC_PASTE_LIMIT: u64 = 1 << 30;
 
+/// The viewer window's command for privacy mode `mode` (PRIVACY_MODE_*).
+fn privacy_cmd(mode: u8) -> &'static str {
+    match mode {
+        proto::PRIVACY_MODE_COVER => "privacy_on",
+        proto::PRIVACY_MODE_DISPLAYS_OFF => "privacy_dark",
+        _ => "privacy_off",
+    }
+}
+
 struct MacSession {
     id: u64,
     /// Back to this session's own event loop (file connection results and events).
     tx: mpsc::Sender<Value>,
-    /// The host confirmed its privacy screen is on (re-applied after an in-place reconnect).
-    privacy: bool,
+    /// The host's privacy screen (re-applied after an in-place reconnect). The answers' notes and
+    /// the fallback for older hosts come from mobile-ffi's own copy.
+    privacy: crate::session::Privacy,
     /// Where and with which token the file connection goes (from "connected" / "reconnected").
     file_target: Option<(SocketAddr, u32)>,
     /// Both sides support bidirectional virtual file clipboard (F_FILE_CLIP_BIDIR).
@@ -614,7 +624,7 @@ impl MacSession {
         Self {
             id,
             tx,
-            privacy: false,
+            privacy: Default::default(),
             file_target: None,
             file_clip_bidir: false,
             file_browse: false,
@@ -735,8 +745,8 @@ impl MacSession {
         if self.file_clip_bidir {
             self.ensure_file_link();
         }
-        if self.privacy {
-            self.viewer_cmd("privacy_on"); // the host turned it off with the old session
+        if let Some(mode) = self.privacy.reapply() {
+            self.viewer_cmd(privacy_cmd(mode)); // the host turned it off with the old session
         }
 
         self.req.display_id = display_id;
@@ -781,6 +791,7 @@ impl MacSession {
         });
         self.good = self.req.clone();
         self.good_game = self.game;
+        *ctl.host_os.lock().unwrap() = Some(host_os);
 
         let was_reconnecting = std::mem::replace(&mut self.reconnecting, false);
         let was_game = std::mem::replace(&mut self.game_reconnect, false);
@@ -893,11 +904,22 @@ impl MacSession {
                 }
             }
             Cmd::Minimize => self.viewer_cmd("minimize"),
-            Cmd::Privacy => {
-                let on = !self.privacy;
-                self.toast(if on { "正在开启隐私屏…" } else { "正在关闭隐私屏…" });
-                self.viewer_cmd(if on { "privacy_on" } else { "privacy_off" });
+            Cmd::Privacy | Cmd::DisplayOff => {
+                use crate::proto::{PRIVACY_MODE_COVER, PRIVACY_MODE_DISPLAYS_OFF};
+                let mode = if cmd == Cmd::DisplayOff { PRIVACY_MODE_DISPLAYS_OFF } else { PRIVACY_MODE_COVER };
+                let (send, note) = self.privacy.toggle(mode);
+                self.toast(note);
+                self.viewer_cmd(privacy_cmd(send));
             }
+            Cmd::PickPrivacyImage => self.viewer_cmd("pick_privacy_image"),
+            Cmd::ClearPrivacyImage => match crate::config::set_privacy_image(None) {
+                Ok(()) => {
+                    self.viewer_cmd("sync_privacy_image");
+                    self.toast("隐私屏已恢复为黑屏");
+                    self.push_ui();
+                }
+                Err(e) => self.toast(&e),
+            },
             // The Mac panel picks files and folders alike.
             Cmd::SendFiles | Cmd::SendFolder => self.viewer_cmd("pick_files"),
             Cmd::PullFiles => self.file_job(FileJob::Pull),
@@ -918,16 +940,13 @@ impl MacSession {
 }
 
 impl MacSession {
-    fn on_privacy(&mut self, state: u8) {
-        let on = state == proto::PRIVACY_ON;
-        let was = std::mem::replace(&mut self.privacy, on);
-        match state {
-            proto::PRIVACY_ON if !was => self.toast("隐私屏已开启：对方的显示器已变黑"),
-            proto::PRIVACY_OFF if was => self.toast("隐私屏已关闭"),
-            proto::PRIVACY_UNSUPPORTED => self.toast("对方的系统不支持隐私屏"),
-            _ => {}
+    /// The host's answer, with mobile-ffi's note for it.
+    fn on_privacy(&mut self, state: u8, note: &str) {
+        let was = std::mem::replace(&mut self.privacy.state, state);
+        if !note.is_empty() {
+            self.toast(note);
         }
-        if on != was {
+        if state != was {
             self.push_ui();
         }
     }
@@ -1168,8 +1187,15 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     let id = unsafe { ls_viewer_open(json.as_ptr(), viewer_event, ctx) };
     let mut sess = MacSession::new(id, req, own_tx);
     *ctl.status.lock().unwrap() = format!("正在连接 {}…", sess.req.addr);
+    let mut last_privacy_rev = ctl.privacy_image_rev.load(Relaxed);
     let mut close_sent = false;
     loop {
+        let rev = ctl.privacy_image_rev.load(Relaxed);
+        if rev != last_privacy_rev && sess.stream.is_some() {
+            last_privacy_rev = rev;
+            sess.viewer_cmd("sync_privacy_image");
+            sess.push_ui();
+        }
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(v) if v["event"] == "connected" => {
                 sess.on_connected(&v, &ctl, &mut end, false);
@@ -1196,7 +1222,19 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 }
             }
             Ok(v) if v["event"] == "privacy" => {
-                sess.on_privacy(v["state"].as_u64().unwrap_or(0) as u8);
+                sess.on_privacy(v["state"].as_u64().unwrap_or(0) as u8, v["note"].as_str().unwrap_or(""));
+            }
+            Ok(v) if v["event"] == "privacy_image" => {
+                if let Some(p) = v["path"].as_str().filter(|s| !s.is_empty()) {
+                    match uulan_ui::set_privacy_image_file(std::path::Path::new(p)) {
+                        Ok(()) => {
+                            sess.viewer_cmd("sync_privacy_image");
+                            sess.toast("隐私屏图片已更新（开启隐私屏时将在对方电脑显示）");
+                            sess.push_ui();
+                        }
+                        Err(e) => sess.toast(&e),
+                    }
+                }
             }
             Ok(v) if v["event"] == "files" => {
                 let paths: Vec<PathBuf> = v["paths"]

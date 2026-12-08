@@ -25,12 +25,22 @@ pub const T_VISIBILITY: u8 = 0x0D;
 pub const T_VIEWPORT: u8 = 0x0E;
 /// Host -> client: u16 w, u16 h, u32 first frame id at that size.
 pub const T_STREAM_SIZE: u8 = 0x0F;
-/// Client -> host: u8 1 = privacy screen on, 0 = off. Host -> client: u8 PRIVACY_* after each
-/// change (and when the host turns it off itself).
+/// Client -> host: u8 PRIVACY_MODE_*. Host -> client: u8 PRIVACY_* after each change (and when
+/// the host turns it off itself). Older hosts only know mode 1 and take 2 as off (they answer
+/// PRIVACY_OFF); hosts that can't turn their displays off answer PRIVACY_ON (covered instead).
 pub const T_PRIVACY: u8 = 0x20;
+pub const PRIVACY_MODE_OFF: u8 = 0;
+/// Black windows over the host's displays, left out of the capture.
+pub const PRIVACY_MODE_COVER: u8 = 1;
+/// The host's displays go dark (熄屏): Windows turns them off and streams a virtual display, the
+/// Mac blacks them out.
+pub const PRIVACY_MODE_DISPLAYS_OFF: u8 = 2;
 pub const PRIVACY_OFF: u8 = 0;
 pub const PRIVACY_ON: u8 = 1;
 pub const PRIVACY_UNSUPPORTED: u8 = 2;
+pub const PRIVACY_DISPLAYS_OFF: u8 = 3;
+/// Someone at the host turned it off (Ctrl+Alt+P / ⌃⌥P there). Older viewers just untick it.
+pub const PRIVACY_OFF_AT_HOST: u8 = 4;
 /// Client -> host: please send the files on your clipboard over the file connection.
 pub const T_FILE_PULL: u8 = 0x21;
 /// Host -> client: u8 1 = the lock screen, sign-in screen or a UAC prompt is up and this host
@@ -45,6 +55,15 @@ pub const T_INPUT_BLOCKED: u8 = 0x23;
 /// viewers ignore it and only see the connection close.
 pub const T_HOST_ERROR: u8 = 0x24;
 pub const HOST_ERROR_RETRY: u8 = 1;
+/// Client -> host: picture for the host's privacy screen, sent in chunks over the control TCP
+/// stream: u32 total_len (0 = clear, back to black), u32 offset, bytes chunk. Older hosts ignore
+/// it.
+pub const T_PRIVACY_IMAGE: u8 = 0x25;
+/// Max bytes per T_PRIVACY_IMAGE chunk (well under the 1 MiB TCP control message limit).
+pub const PRIVACY_IMAGE_CHUNK: usize = 256 * 1024;
+/// Host -> client: chroma subsampling changed mid-session (u8 0 = 4:2:0, 1 = 4:4:4), e.g. when the
+/// host falls back from 4:4:4 to 4:2:0. Older viewers ignore it.
+pub const T_CHROMA: u8 = 0x26;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 

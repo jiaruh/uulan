@@ -113,6 +113,23 @@ pub fn open(d: &Display) -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
     }
 }
 
+/// The monitor on target `id` of adapter `adapter` (a display config path's target) is the
+/// Virtual Display Driver's.
+pub unsafe fn virtual_target(adapter: windows::Win32::Foundation::LUID, id: u32) -> bool {
+    use windows::Win32::Devices::Display::*;
+    let mut tgt = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+    tgt.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    tgt.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+    tgt.header.adapterId = adapter;
+    tgt.header.id = id;
+    DisplayConfigGetDeviceInfo(&mut tgt.header) == 0 && is_virtual_path(&tgt.monitorDevicePath)
+}
+
+/// EDID MTT 1337: \\?\DISPLAY#MTT1337#...
+fn is_virtual_path(device_path: &[u16]) -> bool {
+    wide(device_path).to_ascii_uppercase().contains("#MTT1337#")
+}
+
 /// `\\.\DISPLAYN` -> monitor model name (e.g. "DELL U2723QE"), and whether it's the Virtual
 /// Display Driver's (EDID MTT 1337: \\?\DISPLAY#MTT1337#...).
 unsafe fn friendly_names() -> HashMap<String, (String, bool)> {
@@ -144,7 +161,7 @@ unsafe fn friendly_names() -> HashMap<String, (String, bool)> {
         if DisplayConfigGetDeviceInfo(&mut tgt.header) != 0 {
             continue;
         }
-        let virt = wide(&tgt.monitorDevicePath).to_ascii_uppercase().contains("#MTT1337#");
+        let virt = is_virtual_path(&tgt.monitorDevicePath);
         map.insert(wide(&src.viewGdiDeviceName), (wide(&tgt.monitorFriendlyDeviceName), virt));
     }
     map

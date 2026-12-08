@@ -17,6 +17,7 @@ use super::renderer::fit;
 use super::{
     clipboard, post, shell, CbGuard, Shared, Stream, WM_APP_CONNECTED, WM_APP_EVENTS, WM_APP_FATAL,
     WM_APP_CLIP_NOTICE, WM_APP_FILES, WM_APP_FILE_EVENTS, WM_APP_NO_444, WM_APP_HOTKEY, WM_APP_MENU, WM_APP_PASTE, WM_APP_PING,
+    WM_APP_STREAM_SIZE,
 };
 use crate::files::{Dir, FileEvent, FileLink, PasteStart, Purpose};
 use std::path::PathBuf;
@@ -144,6 +145,7 @@ struct Ui {
     /// DWM frame set to dark (None: not set yet).
     frame_dark: Cell<Option<bool>>,
     ctl: SessionCtl,
+    last_privacy_rev: Cell<u64>,
     shared: Arc<Shared>,
     streams: Sender<Stream>,
     /// Current settings (changed from the menu).
@@ -171,8 +173,9 @@ struct Ui {
     hook: Cell<HHOOK>,
     arrow: HCURSOR,
     game: Cell<bool>,
-    /// The host confirmed its privacy screen is on (re-applied after an in-place reconnect).
-    privacy: Cell<bool>,
+    /// The host's privacy screen: what was asked, what it said (re-applied after an in-place
+    /// reconnect).
+    privacy: Cell<crate::session::Privacy>,
     /// File connection of the current session (opened on first use), with its generation.
     files: RefCell<Option<(u32, FileLink)>>,
     /// What waits for the file connection to open.
@@ -429,6 +432,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             edge_drag: Cell::new(None),
             edge_shape: Cell::new((0, 0)),
             frame_dark: Cell::new(None),
+            last_privacy_rev: Cell::new(cfg.ctl.privacy_image_rev.load(Relaxed)),
             ctl: cfg.ctl,
             shared: cfg.shared,
             streams: cfg.streams,
@@ -454,7 +458,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             hook: Cell::new(HHOOK::default()),
             arrow,
             game: Cell::new(false),
-            privacy: Cell::new(false),
+            privacy: Cell::new(Default::default()),
             files: RefCell::new(None),
             file_jobs: RefCell::new(Vec::new()),
             files_connecting: Cell::new(false),
@@ -721,8 +725,15 @@ impl Ui {
         self.bye.set(None);
         *self.host_error.borrow_mut() = None;
         self.last_mouse.set(None);
-        if self.privacy.get() {
-            input.privacy(true); // the host turned it off with the old session
+        if let Some(mode) = self.privacy.get().reapply() {
+            input.privacy(mode); // the host turned it off with the old session
+        }
+        *self.ctl.host_os.lock().unwrap() = Some(info.host_os);
+        self.ctl.notify();
+        let rev = self.ctl.privacy_image_rev.load(Relaxed);
+        if rev != self.last_privacy_rev.get() {
+            self.last_privacy_rev.set(rev);
+            input.sync_privacy_image();
         }
         *self.conn.borrow_mut() = Some(Conn { gen, info, input, stats, _closer: closer });
         self.sync_local_files_if_needed();
@@ -952,13 +963,25 @@ impl Ui {
                     }
                 }
                 Event::Privacy(state) => {
-                    let on = state == crate::proto::PRIVACY_ON;
-                    let was = self.privacy.replace(on);
-                    match state {
-                        crate::proto::PRIVACY_ON if !was => self.set_notice("隐私屏已开启：对方的显示器已变黑"),
-                        crate::proto::PRIVACY_OFF if was => self.set_notice("隐私屏已关闭"),
-                        crate::proto::PRIVACY_UNSUPPORTED => self.set_notice("对方的系统不支持隐私屏"),
-                        _ => {}
+                    let mut p = self.privacy.get();
+                    let (note, resend) = p.on_state(state);
+                    self.privacy.set(p);
+                    if let (Some(mode), Some(i)) = (resend, self.input()) {
+                        i.privacy(mode);
+                    }
+                    if let Some(n) = note {
+                        self.set_notice(n);
+                    }
+                }
+                Event::Chroma(chroma_444) => {
+                    if let Some(c) = self.conn.borrow_mut().as_mut() {
+                        c.info.chroma_444 = chroma_444;
+                    }
+                    self.req.borrow_mut().settings.chroma_444 = chroma_444;
+                    self.good.borrow_mut().settings.chroma_444 = chroma_444;
+                    self.tick_stats();
+                    if !chroma_444 {
+                        self.set_notice("对端已回退到 4:2:0（不支持 4:4:4）");
                     }
                 }
                 Event::Disconnected(why) => {
@@ -1142,6 +1165,30 @@ impl Ui {
                 }
             }
         }
+    }
+
+    fn pick_privacy_image(&self) {
+        self.menu_open.set(true);
+        self.focus_lost();
+        let picked = shell::pick_image(self.hwnd, "选择隐私屏图片");
+        self.menu_open.set(false);
+        let Some(p) = picked else { return };
+        // Shrinking a large picture takes a moment: off the UI thread. The window's timer sends
+        // it to the host once the revision moves.
+        let notices = self.clip_notices.clone();
+        let rev = self.ctl.privacy_image_rev.clone();
+        let hwnd = self.hwnd.0 as isize;
+        let _ = std::thread::Builder::new().name("privacy-image".into()).spawn(move || {
+            let msg = match uulan_ui::set_privacy_image_file(&p) {
+                Ok(()) => {
+                    rev.fetch_add(1, Relaxed);
+                    "隐私屏图片已更新（开启隐私屏时将在对方电脑显示）".to_string()
+                }
+                Err(e) => e,
+            };
+            notices.lock().unwrap().push_back(msg);
+            post(hwnd, WM_APP_CLIP_NOTICE, 0);
+        });
     }
 
     fn pick_and_send(&self, folders: bool) {
@@ -1415,7 +1462,7 @@ impl Ui {
     }
 
     fn on_raw_input(&self, l: LPARAM) {
-        if !self.game.get() {
+        if !self.game.get() || self.menu_open.get() {
             return;
         }
         unsafe {
@@ -1741,13 +1788,27 @@ impl Ui {
             Cmd::PullFiles => self.file_job(FileJob::Pull),
             Cmd::BrowseFiles => self.browse_files(),
             Cmd::CancelFiles => self.cancel_files(None),
-            Cmd::Privacy => {
+            Cmd::Privacy | Cmd::DisplayOff => {
                 if let Some(i) = self.input() {
-                    let on = !self.privacy.get();
-                    self.set_notice(if on { "正在开启隐私屏…" } else { "正在关闭隐私屏…" });
-                    i.privacy(on);
+                    let mut p = self.privacy.get();
+                    use crate::proto::{PRIVACY_MODE_COVER, PRIVACY_MODE_DISPLAYS_OFF};
+                    let mode = if cmd == Cmd::DisplayOff { PRIVACY_MODE_DISPLAYS_OFF } else { PRIVACY_MODE_COVER };
+                    let (send, note) = p.toggle(mode);
+                    self.privacy.set(p);
+                    self.set_notice(note);
+                    i.privacy(send);
                 }
             }
+            Cmd::PickPrivacyImage => self.pick_privacy_image(),
+            Cmd::ClearPrivacyImage => match crate::config::set_privacy_image(None) {
+                Ok(()) => {
+                    if let Some(i) = self.input() {
+                        i.sync_privacy_image();
+                    }
+                    self.set_notice("隐私屏已恢复为黑屏");
+                }
+                Err(e) => self.set_notice(&e),
+            },
             Cmd::Combo(k) => {
                 let host_os = conn_info.map_or(crate::proto::OS_MAC, |(os, _)| os);
                 if let Some(combo) = session_ui::combos(host_os).get(k) {
@@ -2269,6 +2330,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
+                let rev = ui.ctl.privacy_image_rev.load(Relaxed);
+                if rev != ui.last_privacy_rev.get() {
+                    ui.last_privacy_rev.set(rev);
+                    if let Some(i) = ui.input() {
+                        i.sync_privacy_image();
+                    }
+                }
                 let expired = ui.notice.borrow().as_ref().is_some_and(|(n, t)| t.elapsed() > notice_time(n));
                 if expired && !ui.pending.get() {
                     ui.clear_notice();
@@ -2336,6 +2404,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_NO_444 => {
             ui.on_no_444();
+            LRESULT(0)
+        }
+        WM_APP_STREAM_SIZE => {
+            let ss = ui.shared.stream_size.load(Relaxed);
+            if ss != 0 {
+                let (w, h) = ((ss >> 32) as u32, ss as u32);
+                if w > 0 && h > 0 {
+                    ui.video.set((w, h));
+                    ui.refresh_cursor();
+                }
+            }
             LRESULT(0)
         }
         WM_APP_CLIP_NOTICE => {

@@ -27,6 +27,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
     let started = Instant::now();
     let mut viewport_sent = false;
     let mut privacy_sent = (false, false);
+    let mut privacy_swapped = false;
     let mut files: Option<Option<crate::files::FileLink>> = None;
     let mut total_frames = 0u64;
     let mut keyframes = 0u64;
@@ -67,7 +68,9 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                         eprintln!("stream targets rev={revision} reason={reason} fps={fps} kbps={kbps}");
                     }
                 }
-                Event::Privacy(s) => eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported)"),
+                Event::Privacy(s) => {
+                    eprintln!("privacy screen on host: {s} (0 off, 1 on, 2 unsupported, 3 displays off, 4 off at the host)")
+                }
                 Event::SecureDesktop(on) => eprintln!("host secure desktop (lock screen / UAC) uncapturable: {on}"),
                 Event::InputBlocked(app) => eprintln!("host drops input to an elevated window: {app:?}"),
                 Event::Chroma(is_444) => {
@@ -78,19 +81,45 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
         if ended.is_some() {
             break;
         }
-        // Test hook: UULAN_TEST_PRIVACY=1 turns the host's privacy screen on 1 s in
-        // (=2: on at 1 s, off again at 4 s).
+        // Test hook: UULAN_TEST_PRIVACY=1 turns the host's privacy screen on 1 s in (=2: on at
+        // 1 s, off again at 4 s); =cover[:N] / =dark[:N]: that mode (dark = 熄屏) at 1 s, off
+        // again at N s. Optional UULAN_TEST_PRIVACY_IMAGE=path (or path1;path2 to hot-swap 1 s
+        // after turning on) pushes that picture from the viewer to the host.
         if let Ok(v) = std::env::var("UULAN_TEST_PRIVACY") {
+            let (mode, off) = match v.split_once(':').unwrap_or((&v, "")) {
+                ("1", _) => (crate::proto::PRIVACY_MODE_COVER, None),
+                ("2", _) => (crate::proto::PRIVACY_MODE_COVER, Some(4)),
+                (m, n) => (
+                    if m == "dark" { crate::proto::PRIVACY_MODE_DISPLAYS_OFF } else { crate::proto::PRIVACY_MODE_COVER },
+                    n.parse::<u64>().ok(),
+                ),
+            };
             let t = started.elapsed();
             if !privacy_sent.0 && t >= Duration::from_secs(1) {
                 privacy_sent.0 = true;
-                eprintln!("privacy on");
-                client.input.privacy(true);
+                eprintln!("privacy on (mode {mode})");
+                client.input.privacy(mode);
+                if let Ok(spec) = std::env::var("UULAN_TEST_PRIVACY_IMAGE") {
+                    let first = spec.split(';').next().unwrap_or("");
+                    if let Ok(b) = std::fs::read(first) {
+                        eprintln!("sending privacy image ({} bytes)", b.len());
+                        client.input.send_privacy_image(Some(&b));
+                    }
+                }
             }
-            if v == "2" && !privacy_sent.1 && t >= Duration::from_secs(4) {
+            if !privacy_swapped && t >= Duration::from_secs(2) {
+                privacy_swapped = true;
+                if let Some(next) = std::env::var("UULAN_TEST_PRIVACY_IMAGE").ok().and_then(|v| v.split(';').nth(1).map(String::from)) {
+                    // An empty second entry clears it (black again).
+                    let b = if next.is_empty() { None } else { std::fs::read(&next).ok() };
+                    eprintln!("swapping privacy image ({} bytes)", b.as_ref().map_or(0, |b| b.len()));
+                    client.input.send_privacy_image(b.as_deref());
+                }
+            }
+            if off.is_some_and(|n| !privacy_sent.1 && t >= Duration::from_secs(n)) {
                 privacy_sent.1 = true;
                 eprintln!("privacy off");
-                client.input.privacy(false);
+                client.input.privacy(crate::proto::PRIVACY_MODE_OFF);
             }
         }
         // Test hooks: UULAN_TEST_SEND=path[;path...] sends those files / folders 1 s in
@@ -259,6 +288,7 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         i.bitrate_kbps as f64 / 1000.0
     );
     ctl.connected.store(true, Relaxed);
+    *ctl.host_os.lock().unwrap() = Some(client.info.host_os);
     ctl.notify();
     match receive(&client, &HeadlessOptions { dump: None, seconds: None }, Some(&ctl)) {
         Ok(Some(why)) => end.error = Some(format!("连接已断开：{why}")),

@@ -72,6 +72,9 @@ pub struct Ctl {
     enc_stats: Arc<EncStats>,
     cap_frames: AtomicU64,
     fail: Mutex<Option<String>>,
+    /// 熄屏 moved the session to another monitor (the virtual one, or back): the video thread
+    /// rebuilds its pipeline on it.
+    switch_to: Mutex<Option<Display>>,
 }
 
 impl Ctl {
@@ -117,7 +120,15 @@ pub struct Session {
     udp: Arc<Udp>,
     input: Mutex<Option<Arc<Injector>>>,
     clipboard: Mutex<Option<Arc<Clipboard>>>,
-    privacy: Mutex<Option<super::privacy::Overlay>>,
+    privacy: Mutex<Privacy>,
+    /// Picture sent by the viewer for this session's privacy screen (T_PRIVACY_IMAGE).
+    privacy_image: Mutex<PrivacyImageState>,
+    /// Requests for the privacy thread (privacy_request), once there was one.
+    privacy_tx: Mutex<Option<std::sync::mpsc::Sender<u8>>>,
+    /// The monitor picked at Hello, streamed again when 熄屏 ends.
+    home: Display,
+    /// The virtual monitor 熄屏 streams: the viewer's screen.
+    dark_spec: super::vdisplay::Spec,
     /// The virtual monitor this session streams (vdisplay.rs), let go when it stops.
     virtual_display: Mutex<Option<super::vdisplay::Hold>>,
     /// Keeps the monitors and the PC on (power.rs), let go when it stops.
@@ -149,6 +160,11 @@ impl Session {
         }
     }
 
+    pub fn needs_release_for(&self, want: super::vdisplay::Spec) -> bool {
+        self.privacy.lock().unwrap().dark.is_some()
+            || (self.virtual_display.lock().unwrap().is_some() && self.dark_spec != want)
+    }
+
     pub fn stop(&self, reason: &str, bye: u8) {
         if self.stopped.swap(true, Relaxed) {
             return;
@@ -160,9 +176,12 @@ impl Session {
         if let Some(i) = self.input.lock().unwrap().take() {
             i.release_all();
         }
-        if self.privacy.lock().unwrap().take().is_some() {
+        // The monitors' outputs come back on here if they were off (熄屏).
+        let p = std::mem::take(&mut *self.privacy.lock().unwrap());
+        if p.overlay.is_some() || p.dark.is_some() {
             log("privacy screen off (session ended)");
         }
+        drop(p);
         if let Some(f) = self.files.lock().unwrap().take() {
             f.close();
         }
@@ -296,8 +315,12 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         log(format!("wrong password from {ip}"));
         return ack_error(&mut rd, 1, "");
     }
-
     let fps = (req_fps as u32).clamp(10, server.opts.max_fps);
+    let want_spec = super::vdisplay::Spec::new(hello_screen, (req_w as u32, req_h as u32), fps);
+    // If the outgoing session has 熄屏 on, or holds a virtual monitor with a different size, end
+    // it first so the new session sees the real monitors or can remake the virtual one at its size.
+    server.release_before_display_setup(want_spec);
+
     let kbps = req_kbps.clamp(2_000, server.opts.max_kbps);
     // Desktop Duplication frames have no cursor: the viewer draws it from the shapes we send,
     // unless it asked for the cursor in the video, which capture.rs then draws into the picture.
@@ -331,8 +354,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     // viewer's screen (vdisplay.rs).
     let mut virtual_display = None;
     if all.iter().all(|d| d.virt) || super::vdisplay::forced() {
-        let spec = super::vdisplay::Spec::new(hello_screen, (req_w as u32, req_h as u32), fps);
-        match super::vdisplay::acquire(spec) {
+        match super::vdisplay::acquire(want_spec) {
             Ok(h) => {
                 virtual_display = Some(h);
                 all = displays::all();
@@ -375,6 +397,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         enc_stats: Arc::new(EncStats::default()),
         cap_frames: AtomicU64::new(0),
         fail: Mutex::new(None),
+        switch_to: Mutex::new(None),
     });
     let session = Arc::new(Session {
         ctl: ctl.clone(),
@@ -387,7 +410,11 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         udp: server.udp.clone(),
         input: Mutex::new(None),
         clipboard: Mutex::new(None),
-        privacy: Mutex::new(None),
+        privacy: Mutex::new(Privacy::default()),
+        privacy_image: Mutex::new(PrivacyImageState::default()),
+        privacy_tx: Mutex::new(None),
+        home: display.clone(),
+        dark_spec: want_spec,
         virtual_display: Mutex::new(virtual_display),
         awake: Mutex::new(awake),
         started: AtomicBool::new(false),
@@ -628,33 +655,8 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
                 Err(why) => link.notice(&why),
             });
         }
-        T_PRIVACY => {
-            let on = r.u8() == Some(1);
-            let state = {
-                let mut p = s.privacy.lock().unwrap();
-                if !on {
-                    if p.take().is_some() {
-                        log("privacy screen off");
-                    }
-                    PRIVACY_OFF
-                } else if p.is_some() || s.stopped.load(Relaxed) {
-                    if p.is_some() { PRIVACY_ON } else { PRIVACY_OFF }
-                } else {
-                    match super::privacy::Overlay::start() {
-                        Ok(o) => {
-                            *p = Some(o);
-                            log("privacy screen on");
-                            PRIVACY_ON
-                        }
-                        Err(e) => {
-                            log(format!("privacy screen unavailable: {e:#}"));
-                            PRIVACY_UNSUPPORTED
-                        }
-                    }
-                }
-            };
-            s.ctl.send(T_PRIVACY, &[state]);
-        }
+        T_PRIVACY => privacy_request(s, r.u8().unwrap_or(PRIVACY_MODE_OFF)),
+        T_PRIVACY_IMAGE => privacy_image_chunk(s, &mut r),
         T_CLIPBOARD => match r.u8() {
             Some(CLIP_TEXT) => {
                 if let (Ok(text), Some(cb)) = (String::from_utf8(r.rest().to_vec()), s.clipboard.lock().unwrap().clone()) {
@@ -678,6 +680,181 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
         },
         _ => {}
     }
+}
+
+/// The privacy screen of a session (T_PRIVACY): the windows over the monitors, and their
+/// outputs turned off (熄屏).
+#[derive(Default)]
+struct Privacy {
+    overlay: Option<super::privacy::Overlay>,
+    dark: Option<super::display_off::Dark>,
+}
+
+/// privacy_request: Ctrl+Alt+P typed at this PC (the viewer is told PRIVACY_OFF_AT_HOST).
+const PRIVACY_REQ_OFF_AT_HOST: u8 = 0x80;
+
+/// A privacy mode asked for (PRIVACY_MODE_*, or PRIVACY_REQ_OFF_AT_HOST), done on a thread of the
+/// session's own: 熄屏 takes seconds, and the viewer's input must not wait for it. Done in order,
+/// the newest only when several are waiting; each answered with the state it left.
+fn privacy_request(s: &Arc<Session>, req: u8) {
+    let mut tx = s.privacy_tx.lock().unwrap();
+    if tx.is_none() {
+        let (t, rx) = std::sync::mpsc::channel::<u8>();
+        let weak = Arc::downgrade(s);
+        let spawned = std::thread::Builder::new().name("host-privacy-ctl".into()).spawn(move || {
+            while let Ok(mut req) = rx.recv() {
+                while let Ok(r) = rx.try_recv() {
+                    req = r;
+                }
+                let Some(s) = weak.upgrade() else { break };
+                if let Some(state) = privacy_apply(&s, req) {
+                    s.ctl.send(T_PRIVACY, &[state]);
+                }
+            }
+        });
+        if let Err(e) = spawned {
+            return log(format!("privacy screen: no thread: {e}"));
+        }
+        *tx = Some(t);
+    }
+    if let Some(t) = tx.as_ref() {
+        let _ = t.send(req);
+    }
+}
+
+#[derive(Default)]
+struct PrivacyImageState {
+    rx: Option<(usize, Vec<u8>)>,
+    image: Option<Vec<u8>>,
+}
+
+/// Reassembles a T_PRIVACY_IMAGE chunk from the viewer and live-updates the overlay if shown.
+fn privacy_image_chunk(s: &Session, r: &mut Reader) {
+    let (Some(total), Some(offset)) = (r.u32(), r.u32()) else { return };
+    let chunk = r.rest();
+    let updated: Option<Option<Vec<u8>>> = {
+        let mut st = s.privacy_image.lock().unwrap();
+        if total == 0 {
+            st.rx = None;
+            st.image = None;
+            Some(None)
+        } else if total as u64 > crate::config::PRIVACY_IMAGE_MAX || offset as usize + chunk.len() > total as usize {
+            st.rx = None;
+            None
+        } else {
+            if offset == 0 {
+                st.rx = Some((total as usize, Vec::with_capacity((total as usize).min(4 << 20))));
+            }
+            if let Some((want, buf)) = st.rx.as_mut() {
+                if *want == total as usize && buf.len() == offset as usize {
+                    buf.extend_from_slice(chunk);
+                    if buf.len() == *want {
+                        let done = st.rx.take().unwrap().1;
+                        if crate::config::picture_kind(&done).is_some() {
+                            st.image = Some(done.clone());
+                            Some(Some(done))
+                        } else {
+                            log("privacy screen: viewer sent an unsupported image format, ignoring");
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    st.rx = None;
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    };
+    if let Some(img) = updated {
+        if let Some(o) = s.privacy.lock().unwrap().overlay.as_ref() {
+            o.set_image(img);
+        }
+    }
+}
+
+/// Puts the privacy screen in the state `req` asks for. The state to tell the viewer (None: the
+/// session has ended).
+fn privacy_apply(s: &Arc<Session>, req: u8) -> Option<u8> {
+    let image = s.privacy_image.lock().unwrap().image.clone();
+    let mut p = s.privacy.lock().unwrap();
+    if s.stopped.load(Relaxed) {
+        return None;
+    }
+    let mut was_dark = false;
+    if req != PRIVACY_MODE_DISPLAYS_OFF {
+        was_dark = end_dark(s, &mut p);
+    }
+    if req != PRIVACY_MODE_COVER && req != PRIVACY_MODE_DISPLAYS_OFF {
+        let here = req == PRIVACY_REQ_OFF_AT_HOST;
+        if p.overlay.take().is_some() || was_dark {
+            log(if here { "privacy screen off (Ctrl+Alt+P typed here)" } else { "privacy screen off" });
+        }
+        return Some(if here { PRIVACY_OFF_AT_HOST } else { PRIVACY_OFF });
+    }
+    if p.overlay.is_none() {
+        let weak = Arc::downgrade(s);
+        let opts = super::privacy::Options {
+            image,
+            on_hotkey: Box::new(move || {
+                if let Some(s) = weak.upgrade() {
+                    privacy_request(&s, PRIVACY_REQ_OFF_AT_HOST);
+                }
+            }),
+        };
+        match super::privacy::Overlay::start(opts) {
+            Ok(o) => {
+                log(format!("privacy screen on ({})", o.how()));
+                p.overlay = Some(o);
+            }
+            Err(e) => {
+                log(format!("privacy screen unavailable: {e:#}"));
+                // Don't turn displays off without the overlay (its thread holds the Ctrl+Alt+P hook).
+                return Some(PRIVACY_UNSUPPORTED);
+            }
+        }
+    }
+    if req == PRIVACY_MODE_COVER || p.dark.is_some() {
+        return Some(if p.dark.is_some() { PRIVACY_DISPLAYS_OFF } else { PRIVACY_ON });
+    }
+    match super::display_off::Dark::start(s.dark_spec) {
+        Ok((d, virt)) => {
+            if s.stopped.load(Relaxed) {
+                drop(d);
+                return None;
+            }
+            p.dark = Some(d);
+            switch_display(s, virt);
+            Some(PRIVACY_DISPLAYS_OFF)
+        }
+        Err(e) => {
+            // Black windows instead (the viewer says it fell back).
+            log(format!("displays off unavailable: {e:#}"));
+            Some(PRIVACY_ON)
+        }
+    }
+}
+
+/// 熄屏 off: the real monitors back, and the session on the one it started on.
+fn end_dark(s: &Session, p: &mut Privacy) -> bool {
+    if let Some(d) = p.dark.take() {
+        if let Some(back) = d.end(&s.home) {
+            switch_display(s, back);
+        }
+        return true;
+    }
+    false
+}
+
+/// The session goes on with monitor `d`: input lands on it, the video thread captures it.
+fn switch_display(s: &Session, d: Display) {
+    if let Some(i) = s.input.lock().unwrap().as_ref() {
+        i.set_rect(d.rect);
+    }
+    *s.ctl.switch_to.lock().unwrap() = Some(d);
 }
 
 struct VideoInit {
@@ -727,9 +904,11 @@ fn video_main(
         let udp = udp.clone();
         Arc::new(move |e: Encoded| udp.send_frame(e.data, e.key, e.capture_us, e.id, token))
     };
-    let setup = || -> Result<(Capture, Encoder, (u32, u32), (u32, u32), [u128; 2])> {
+    // The capture, the encoder, the session and stream sizes, and how long each took to open.
+    type Pipeline = (Capture, Encoder, (u32, u32), (u32, u32), [u128; 2]);
+    let setup = |display: &Display| -> Result<Pipeline> {
         let t0 = Instant::now();
-        let mut cap = Capture::new(&display)?;
+        let mut cap = Capture::new(display)?;
         cap.cursor_in_video = cursor_in_video;
         let t1 = Instant::now();
         let mut software = cap.software;
@@ -771,7 +950,7 @@ fn video_main(
             return Ok((cap, enc, base, size, [(t1 - t0).as_millis(), t1.elapsed().as_millis()]));
         }
     };
-    let (mut cap, enc, base, size, ms) = match setup() {
+    let (cap, enc, mut base, mut cur, ms) = match setup(&display) {
         Ok(x) => x,
         Err(e) => {
             let _ = init_tx.send(Err(e));
@@ -786,17 +965,82 @@ fn video_main(
         ms[1]
     ));
     let _ = init_tx.send(Ok(VideoInit {
-        size,
+        size: cur,
         hevc: enc.hevc,
         chroma_444: enc.chroma_444,
         encoder: enc.name.clone(),
         adapter: cap.adapter.clone(),
     }));
-    ctl.cursor_scale.store((size.0 as f32 / cap.native.0.max(1) as f32).to_bits(), Relaxed);
+    ctl.cursor_scale.store((cur.0 as f32 / cap.native.0.max(1) as f32).to_bits(), Relaxed);
+    let mut cap = Some(cap);
     let mut enc = Some(enc);
-    if let Err(e) = video_loop(&ctl, &udp, &mut cap, &mut enc, base, size, &next_id, &out, token) {
-        log(format!("video pipeline stopped: {e:#}"));
-        ctl.fail(format!("video pipeline: {e:#}"), super::reason::for_viewer(&e, "推流中途"));
+    let mut current = (display.device.clone(), display.virt);
+    loop {
+        let c = cap.as_mut().unwrap();
+        let mut to = match video_loop(&ctl, &udp, c, &mut enc, base, &mut cur, &next_id, &out, token) {
+            Ok(None) => break,
+            Ok(Some(d)) => d,
+            Err(e) => {
+                log(format!("video pipeline stopped: {e:#}"));
+                ctl.fail(format!("video pipeline: {e:#}"), super::reason::for_viewer(&e, "推流中途"));
+                break;
+            }
+        };
+        // The same monitor (same GDI name, virtual flag and size): capture picks it up again.
+        if to.device == current.0 && to.virt == current.1 && (to.width(), to.height()) == c.native {
+            continue;
+        }
+        current = (to.device.clone(), to.virt);
+        // 熄屏 moved the session to another monitor: close the old pipeline first, then open one
+        // for the new monitor, frame ids going on. Right after a display topology change, Desktop
+        // Duplication can briefly return E_ACCESSDENIED while DWM finishes switching modes: retry.
+        let prev_444 = enc.as_ref().is_some_and(|e| e.chroma_444);
+        enc = None;
+        cap = None;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut tries = 0u32;
+        let switched = loop {
+            tries += 1;
+            match setup(&to) {
+                Ok(x) => break Ok(x),
+                Err(e) if !ctl.stop.load(Relaxed) && Instant::now() < deadline => {
+                    if tries == 1 {
+                        log(format!("video pipeline for {} waiting for display ({e:#})", to.name));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(newer) = ctl.switch_to.lock().unwrap().take() {
+                        to = newer;
+                        current = (to.device.clone(), to.virt);
+                    }
+                }
+                Err(e) => break Err(e),
+            }
+        };
+        if ctl.stop.load(Relaxed) {
+            break;
+        }
+        match switched {
+            Ok((c, e, b, s, _)) => {
+                ctl.cursor_scale.store((s.0 as f32 / c.native.0.max(1) as f32).to_bits(), Relaxed);
+                let new_444 = e.chroma_444;
+                cap = Some(c);
+                enc = Some(e);
+                (base, cur) = (b, s);
+                let mut w = Writer::with_capacity(8);
+                w.u16(cur.0 as u16).u16(cur.1 as u16).u32(next_id.load(Relaxed));
+                ctl.send(T_STREAM_SIZE, &w.0);
+                if new_444 != prev_444 {
+                    ctl.send(T_CHROMA, &[new_444 as u8]);
+                }
+                ctl.request_keyframe();
+                log(format!("streaming {} now, {}x{}", to.name, cur.0, cur.1));
+            }
+            Err(e) => {
+                log(format!("video pipeline for {} failed: {e:#}", to.name));
+                ctl.fail(format!("video pipeline: {e:#}"), super::reason::for_viewer(&e, "切换显示器时"));
+                break;
+            }
+        }
     }
     let t = Instant::now();
     drop(enc);
@@ -813,12 +1057,11 @@ fn video_loop(
     cap: &mut Capture,
     enc_slot: &mut Option<Encoder>,
     base: (u32, u32),
-    start: (u32, u32),
+    cur: &mut (u32, u32),
     next_id: &Arc<AtomicU32>,
     out: &Output,
     token: u32,
-) -> Result<()> {
-    let mut cur = start;
+) -> Result<Option<Display>> {
     let mut rate = ctl.adaptive.then(|| RateControl::new(ctl.ceiling_kbps, ctl.kbps.load(Relaxed), Instant::now()));
     let mut targets_rev = 1u32;
     let mut pending: Option<u64> = None;
@@ -830,6 +1073,9 @@ fn video_loop(
     let mut cold_snapshot_tried = false;
     let mut secure_desktop = false;
     while !ctl.stop.load(Relaxed) {
+        if let Some(d) = ctl.switch_to.lock().unwrap().take() {
+            return Ok(Some(d));
+        }
         let (hevc, chroma_444, software) =
             enc_slot.as_ref().map_or((false, false, cap.software), |e| (e.hevc, e.chroma_444, e.software || cap.software));
         // Window-sized stream: re-create the encoder at the new size, continuing the frame ids.
@@ -838,7 +1084,7 @@ fn video_loop(
             let vp = *ctl.viewport.lock().unwrap();
             let want = window_size(cap.native, base, vp);
             let tiny = want != base && want.0.abs_diff(cur.0) < (cur.0 / 20).max(32);
-            if want != cur && !tiny {
+            if want != *cur && !tiny {
                 *enc_slot = None; // drained and shut down: no more ids from the old size
                 let first = next_id.load(Relaxed);
                 let fps = if ctl.hidden.load(Relaxed) { HIDDEN_FPS } else { ctl.fps.load(Relaxed) };
@@ -868,7 +1114,7 @@ fn video_loop(
                     ctl.send(T_CHROMA, &[0]);
                 }
                 log(format!("stream {}x{} -> {}x{} (window {:?})", cur.0, cur.1, want.0, want.1, vp));
-                cur = want;
+                *cur = want;
                 *enc_slot = Some(e);
                 was_hidden = false;
                 ctl.cursor_scale.store((cur.0 as f32 / cap.native.0.max(1) as f32).to_bits(), Relaxed);
@@ -883,7 +1129,7 @@ fn video_loop(
         let hidden = ctl.hidden.load(Relaxed);
         let fps = if hidden { HIDDEN_FPS } else { ctl.fps.load(Relaxed).max(1) };
         if hidden != was_hidden {
-            let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, cur);
+            let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, *cur);
             enc.set_rate(fps, if hidden { (kbps * HIDDEN_FPS / ctl.fps.load(Relaxed).max(1)).max(2_000) } else { kbps });
             log(if hidden { "viewer minimized: 10 fps" } else { "viewer restored" });
             was_hidden = hidden;
@@ -893,7 +1139,7 @@ fn video_loop(
                 let Some((kbps, why)) = rc.on_report(rep, udp.stats.bytes.load(Relaxed), Instant::now()) else { continue };
                 let old = ctl.kbps.swap(kbps, Relaxed);
                 if !hidden {
-                    enc.set_rate(fps, effective_kbps(kbps, base, cur));
+                    enc.set_rate(fps, effective_kbps(kbps, base, *cur));
                 }
                 log(format!("bitrate {} -> {} Mbit/s: {why}", old / 1000, kbps / 1000));
                 targets_rev += 1;
@@ -958,7 +1204,7 @@ fn video_loop(
                     Some(Err(e)) if enc.chroma_444 => {
                         log(format!("4:4:4: conversion failed ({e:#}), switching to 4:2:0"));
                         *enc_slot = None;
-                        let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, cur);
+                        let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, *cur);
                         *enc_slot = Some(Encoder::new(
                             &cap.device,
                             cap.vendor,
@@ -1021,7 +1267,7 @@ fn video_loop(
             prev = now;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 #[cfg(test)]

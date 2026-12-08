@@ -1,5 +1,7 @@
 package com.uulan.app.ui
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -581,7 +583,12 @@ fun SessionControlSidebar(
     val hevcAvailable = uiState.codecSummary?.hevcAvailable != false
     val hevc444Supported = uiState.codecSummary?.hevc444Available == true
     val settings = session.settings
-    val differentOs = session.info.hostOs != 2
+    val differentOs = session.info.hostOs == UulanNative.OS_MAC
+    val privacyImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent(),
+    ) { uri ->
+        if (uri != null) engine.setPrivacyImageFromUri(uri)
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isLandscape = maxWidth > maxHeight
@@ -926,6 +933,32 @@ fun SessionControlSidebar(
                                 },
                                 onCheckedChange = { engine.togglePrivacy() },
                             )
+                            SwitchPreference(
+                                title = "熄屏",
+                                summary = if (session.privacySupported) "对方显示器不出画面，操作照常" else "对方不支持",
+                                checked = session.displaysOff,
+                                enabled = session.privacySupported,
+                                startAction = {
+                                    Icon(
+                                        painter = rememberSymbolPainter(MiuixIcons.Symbol.Desktop),
+                                        contentDescription = null,
+                                        tint = MiuixTheme.colorScheme.primary,
+                                        modifier = Modifier.padding(end = 10.dp).size(18.dp),
+                                    )
+                                },
+                                onCheckedChange = { engine.toggleDisplaysOff() },
+                            )
+                            BasicComponent(
+                                title = "隐私屏图片",
+                                summary = if (uiState.hasPrivacyImage) "已设置图片（点此更换）" else "默认黑屏（点此选图）",
+                                onClick = { privacyImagePicker.launch("image/*") },
+                            )
+                            if (uiState.hasPrivacyImage) {
+                                BasicComponent(
+                                    title = "恢复隐私屏黑屏",
+                                    onClick = { engine.clearPrivacyImage() },
+                                )
+                            }
                             SwitchPreference(
                                 title = "游戏模式",
                                 checked = session.gameMode,

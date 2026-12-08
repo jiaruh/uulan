@@ -89,6 +89,8 @@ pub struct NetSession {
     rx: Mutex<Option<(FrameSinkSlot, Receiver<Event>)>>,
     totals: Mutex<Totals>,
     pub(crate) event_tx: EventSinkRef,
+    /// The host's privacy screen: what was asked, what the host said (T_PRIVACY).
+    pub(crate) privacy: Arc<Mutex<uulan_core::session::Privacy>>,
 }
 
 impl Drop for NetSession {
@@ -378,6 +380,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         rx: Mutex::new(Some((c.frame_sink, c.events))),
         totals: Mutex::new(Totals::default()),
         event_tx: Arc::new(Mutex::new(None)),
+        privacy: Arc::default(),
     }))
 }
 
@@ -482,6 +485,7 @@ where
     }
 
     {
+        let (privacy, input) = (s.privacy.clone(), s.input.clone());
         let spawned = std::thread::Builder::new().name("viewer-events".into()).spawn(move || {
             let mut bye = None;
             let mut host_error: Option<(bool, String)> = None;
@@ -496,7 +500,14 @@ where
                         Event::ClipboardFiles(c) => {
                             on_event(EV_CLIPBOARD_FILES, c.id, 0, 0, 0, 0, clip_json(&c).to_string().as_bytes())
                         }
-                        Event::Privacy(state) => on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, &[]),
+                        // a = the state, data = what to tell the user (may be empty).
+                        Event::Privacy(state) => {
+                            let (note, resend) = privacy.lock().unwrap().on_state(state);
+                            if let Some(mode) = resend {
+                                input.privacy(mode);
+                            }
+                            on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, note.unwrap_or("").as_bytes())
+                        }
                         Event::Bye(code) => bye = Some(code),
                         Event::HostError { retry, text } => {
                             log(&format!("viewer: host error (retry={retry}): {text}"));
@@ -681,11 +692,54 @@ pub unsafe extern "C" fn uulan_net_visible(h: *const NetSession, visible: bool) 
     }
 }
 
+/// Older apps: on = the black cover, off.
 #[no_mangle]
 pub unsafe extern "C" fn uulan_net_privacy(h: *const NetSession, on: bool) {
+    uulan_net_privacy_mode(h, on as u8);
+}
+
+/// Privacy screen on the host: mode 0 off, 1 black cover, 2 displays dark (熄屏). The answer comes
+/// as UULAN_EV_PRIVACY, with what to tell the user.
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_privacy_mode(h: *const NetSession, mode: u8) {
     if !h.is_null() {
-        (*h).input.privacy(on);
+        privacy_ask(&*h, mode);
     }
+}
+
+/// Syncs the viewer's configured privacy-screen picture (data_dir()/privacy-image) to the host
+/// right away (updates the picture live if the privacy screen is already up).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_net_sync_privacy_image(h: *const NetSession) {
+    if !h.is_null() {
+        (*h).input.sync_privacy_image();
+    }
+}
+
+/// Saves `data[..len]` as the viewer's privacy-screen picture (or clears it when NULL/0).
+/// Returns NULL on success, or an error string (free with `uulan_free_string`).
+#[no_mangle]
+pub unsafe extern "C" fn uulan_set_privacy_image(data: *const u8, len: usize) -> *mut c_char {
+    let slice = if data.is_null() || len == 0 {
+        None
+    } else {
+        Some(std::slice::from_raw_parts(data, len))
+    };
+    match uulan_core::config::set_privacy_image_bytes(slice) {
+        Ok(()) => std::ptr::null_mut(),
+        Err(e) => c_string(&e),
+    }
+}
+
+/// Whether the viewer currently has a custom privacy-screen picture saved.
+#[no_mangle]
+pub extern "C" fn uulan_has_privacy_image() -> bool {
+    uulan_core::config::has_privacy_image()
+}
+
+pub(crate) fn privacy_ask(s: &NetSession, mode: u8) {
+    s.privacy.lock().unwrap().ask(mode);
+    s.input.privacy(mode);
 }
 
 #[no_mangle]

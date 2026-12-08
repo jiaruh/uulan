@@ -1,8 +1,12 @@
+import PhotosUI
 import SwiftUI
 import UulanAppleCore
 
 struct SettingsView: View {
     @ObservedObject var appState: AppState
+    @State private var pickedPrivacyPhoto: PhotosPickerItem?
+    @State private var hasPrivacyImage = MobileBridge.hasPrivacyImage()
+    @State private var privacyImageMessage: String?
 
     private var settingsBinding: Binding<UulanConnectionSettings> {
         Binding(
@@ -103,6 +107,57 @@ struct SettingsView: View {
                     get: { appState.showStats },
                     set: { appState.showStats = $0 }
                 ))
+
+                PhotosPicker(selection: $pickedPrivacyPhoto, matching: .images) {
+                    HStack {
+                        Text("隐私屏图片")
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(hasPrivacyImage ? "已设置（更换）" : "默认黑屏（选图）")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: pickedPrivacyPhoto) { item in
+                    guard let item else { return }
+                    pickedPrivacyPhoto = nil
+                    Task {
+                        guard let raw = try? await item.loadTransferable(type: Data.self),
+                              let jpeg = SessionViewModel.encodePrivacyJPEG(raw)
+                        else {
+                            await MainActor.run { privacyImageMessage = "读取图片失败，请选择其他图片" }
+                            return
+                        }
+                        let err = MobileBridge.setPrivacyImage(jpeg)
+                        await MainActor.run {
+                            if let err {
+                                privacyImageMessage = err
+                            } else {
+                                hasPrivacyImage = true
+                                privacyImageMessage = nil
+                            }
+                        }
+                    }
+                }
+
+                if hasPrivacyImage {
+                    Button("恢复隐私屏黑屏", role: .destructive) {
+                        if let err = MobileBridge.setPrivacyImage(nil) {
+                            privacyImageMessage = err
+                        } else {
+                            hasPrivacyImage = false
+                            privacyImageMessage = nil
+                        }
+                    }
+                }
+
+                if let msg = privacyImageMessage {
+                    Text(msg)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+            .onAppear {
+                hasPrivacyImage = MobileBridge.hasPrivacyImage()
             }
 
             Section {

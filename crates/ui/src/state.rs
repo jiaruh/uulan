@@ -557,6 +557,14 @@ impl AppState {
         }
     }
 
+    /// Notifies a running session (if any) that the saved privacy-screen picture changed.
+    pub fn notify_privacy_image_changed(&self) {
+        if let Some(r) = &self.running {
+            r.ctl.privacy_image_rev.fetch_add(1, Relaxed);
+            r.ctl.notify();
+        }
+    }
+
     fn finish(&mut self, end: SessionEnd) {
         let Some(r) = self.running.take() else { return };
         self.cfg.settings = end.settings;

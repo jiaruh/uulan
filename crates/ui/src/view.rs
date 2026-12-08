@@ -4,6 +4,7 @@
 
 use crate::state::*;
 use crate::theme;
+use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{h_flex, v_flex};
 use gpui_kit::base::Disableable as _;
@@ -77,6 +78,16 @@ pub struct MainView {
     host_pw: Entity<InputState>,
     editing_host_pw: bool,
     host_pw_error: Option<&'static str>,
+    /// The privacy screen's picture as the 设置 page shows it: None until read, then Some(None)
+    /// for black. And why the last pick was refused.
+    privacy_img: Option<Option<Arc<Image>>>,
+    privacy_img_error: Option<String>,
+    privacy_img_note: Option<String>,
+    /// Last synced values for SelectState controls so async probe / in-session changes stay in sync.
+    seen_hevc: Option<bool>,
+    seen_resolution: Resolution,
+    seen_codec: CodecPref,
+    seen_display_id: u32,
     /// We minimized this window for a session and should bring it back when it ends.
     minimized_for_session: bool,
     seen_epoch: u64,
@@ -219,6 +230,13 @@ impl MainView {
             show_host_password: false,
             host_pw,
             editing_host_pw: false,
+            privacy_img: None,
+            privacy_img_error: None,
+            privacy_img_note: None,
+            seen_hevc: hevc,
+            seen_resolution: settings.resolution,
+            seen_codec: settings.codec,
+            seen_display_id,
             host_pw_error: None,
             minimized_for_session: false,
             seen_epoch: 0,
@@ -346,6 +364,11 @@ impl MainView {
         }
         if epoch != self.seen_epoch {
             self.seen_epoch = epoch;
+            // Reload the preview in case the user changed the privacy picture from the session menu.
+            self.privacy_img = None;
+            if !connected {
+                self.privacy_img_note = None;
+            }
             if connected && hide && !self.minimized_for_session {
                 self.minimized_for_session = true;
                 window.minimize_window();
@@ -804,6 +827,135 @@ impl MainView {
             )
     }
 
+    /// 选择图片…: the picture sent to the host when this viewer turns on the privacy screen.
+    fn pick_privacy_image(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("用作隐私屏".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else { return };
+            let Some(p) = paths.into_iter().next() else { return };
+            // Shrinking a large picture takes a moment: off the UI thread.
+            let r = cx.background_executor().spawn(async move { crate::picture::set_privacy_image_file(&p) }).await;
+            let _ = this.update(cx, |this, cx| {
+                match r {
+                    Ok(()) => {
+                        this.privacy_img_error = None;
+                        let s = this.state.read(cx);
+                        s.notify_privacy_image_changed();
+                        this.privacy_img_note =
+                            s.running.is_some().then(|| "图片已保存；正在进行的会话里会马上换上。".into());
+                    }
+                    Err(e) => {
+                        this.privacy_img_error = Some(e);
+                        this.privacy_img_note = None;
+                    }
+                }
+                this.privacy_img = None;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_privacy_image(&mut self, cx: &mut Context<Self>) {
+        match uulan_core::config::set_privacy_image(None) {
+            Ok(()) => {
+                self.privacy_img_error = None;
+                let s = self.state.read(cx);
+                s.notify_privacy_image_changed();
+                self.privacy_img_note =
+                    s.running.is_some().then(|| "已恢复默认黑屏；正在进行的会话里会马上换上。".into());
+            }
+            Err(e) => {
+                self.privacy_img_error = Some(e);
+                self.privacy_img_note = None;
+            }
+        }
+        self.privacy_img = None;
+        cx.notify();
+    }
+
+    /// 隐私屏图片 on the 设置 page: what this viewer sends to the host when turning on the privacy screen.
+    fn privacy_image_row(&mut self, first: bool, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
+        let pic = self.privacy_img.get_or_insert_with(privacy_preview).clone();
+        let preview = div()
+            .w(px(128.))
+            .h(px(72.))
+            .rounded(px(4.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(theme.border)
+            .bg(black())
+            .flex()
+            .items_center()
+            .justify_center()
+            .map(|d| match pic.clone() {
+                Some(img) => d.child(img_el(img).size_full().object_fit(ObjectFit::Cover)),
+                None => d.child(div().text_size(px(11.)).text_color(white().opacity(0.6)).child("黑屏")),
+            });
+        let buttons = h_flex()
+            .gap_1()
+            .child(
+                Button::new("privacy-pick")
+                    .outline()
+                    .small()
+                    .label(if pic.is_some() { "更换图片…" } else { "选择图片…" })
+                    .on_click(cx.listener(|this, _, _, cx| this.pick_privacy_image(cx))),
+            )
+            .when(pic.is_some(), |d| {
+                d.child(
+                    Button::new("privacy-clear")
+                        .ghost()
+                        .small()
+                        .label("恢复黑屏")
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_privacy_image(cx))),
+                )
+            });
+        setting_row(
+            "隐私屏图片",
+            Some(
+                match (&self.privacy_img_error, &self.privacy_img_note) {
+                    (Some(e), _) => e.clone(),
+                    (None, Some(n)) => n.clone(),
+                    (None, None) => {
+                        "开启隐私屏时在对方电脑屏幕上显示的画面；不设置就是黑屏。会话中也可以在菜单「隐私屏图片」里随时更换。".into()
+                    }
+                }
+                .into(),
+            ),
+            h_flex().gap_3().child(preview).child(buttons),
+            first,
+            theme,
+        )
+        .into_any_element()
+    }
+
+    /// 隐私屏 on the 本机 page: the key that takes it away at this computer.
+    fn privacy_block(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let hotkey = if cfg!(target_os = "macos") { "⌃⌥P（Control+Option+P）" } else { "Ctrl+Alt+P" };
+        v_flex()
+            .gap_2()
+            .child(section_with_hint("隐私屏", "对方在控制时可以让这台电脑的屏幕变黑或显示图片", &theme))
+            .child(group(&theme).child(setting_row(
+                "在这台电脑上关掉",
+                Some(
+                    format!(
+                        "隐私屏或熄屏开着时，在这台电脑的键盘上按 {hotkey} 就能关掉，屏幕马上恢复，对方会收到提示。"
+                    )
+                    .into(),
+                ),
+                div().font_family(theme.mono_font_family.clone()).text_sm().child(hotkey),
+                true,
+                &theme,
+            )))
+            .into_any_element()
+    }
+
     fn host_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.read(cx);
         let theme = cx.theme().clone();
@@ -1012,6 +1164,7 @@ impl MainView {
         });
         let (perm_top, perm_bottom) =
             if needs_perm || warning.is_some() { (perm_block, None) } else { (None, perm_block) };
+        let privacy = self.privacy_block(cx);
         v_flex()
             .gap_5()
             .child(page_header("本机", "让其他设备控制这台电脑", None, &theme))
@@ -1054,6 +1207,7 @@ impl MainView {
                         .child(info_row("密码", pw_row, false, &theme)),
                 ),
             )
+            .child(privacy)
             .children(perm_bottom)
             .child(div().text_sm().text_color(theme.muted_foreground).child(if cfg!(windows) {
                 "第一次开启时 Windows 防火墙可能会询问是否允许 uulan 访问网络，请勾选「专用网络」并允许。"
@@ -1622,6 +1776,23 @@ fn page_header(title: &'static str, desc: &'static str, action: Option<AnyElemen
                 .child(div().text_sm().text_color(theme.muted_foreground).child(desc)),
         )
         .children(action)
+}
+
+/// The privacy screen's picture for the 设置 page, read from the data folder (None: black).
+fn privacy_preview() -> Option<Arc<Image>> {
+    let bytes = std::fs::read(uulan_core::config::privacy_image_path()?).ok()?;
+    let format = match uulan_core::config::picture_kind(&bytes)? {
+        "png" => ImageFormat::Png,
+        "jpeg" => ImageFormat::Jpeg,
+        "bmp" => ImageFormat::Bmp,
+        "gif" => ImageFormat::Gif,
+        _ => ImageFormat::Tiff,
+    };
+    Some(Arc::new(Image::from_bytes(format, bytes)))
+}
+
+fn img_el(i: Arc<Image>) -> Img {
+    img(ImageSource::Image(i))
 }
 
 fn section(t: &'static str, theme: &Theme) -> impl IntoElement {
