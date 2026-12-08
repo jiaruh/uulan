@@ -221,25 +221,20 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
 
 在 [Releases](https://github.com/jizizr/uulan/releases) 下载：
 
-- `uulan-macos-arm64.pkg`：Apple 芯片的 Mac，macOS 14 以上，推荐用这个，安装和**更新**都是双击它：先退出正在运行的
+- `uulan-macos-arm64.pkg`：Apple 芯片的 Mac，macOS 14 以上，安装和**更新**都用它：先退出正在运行的
   uulan（远程会话会断开），装到「应用程序」，再自动打开（原来在菜单栏里跑着的，装好后照样回到菜单栏）。
-  它没有开发者签名，第一次打开会被拦，到「系统设置 → 隐私与安全性」里点「仍要打开」。
-- `uulan-macos-arm64.zip`：同一个应用，解压后把 `uulan.app` 拖进「应用程序」。第一次打开同样要「仍要打开」，
-  或者在终端里执行 `xattr -dr com.apple.quarantine /Applications/uulan.app`。
+  它没有 Apple 开发者签名，第一次打开会被拦，到「系统设置 → 隐私与安全性」里点「仍要打开」。
 
   macOS 的「屏幕录制」「辅助功能」权限认的是签名。发布版用 uulan 自己的证书签名（不是 Apple 开发者签名，所以第一次
   打开还是会被拦），每个版本签名一致，更新后授权照样有效，不用重新允许。从签名还不固定的旧版本（最早发布的那份 0.4.0
-  安装包和更早的版本，都是 ad-hoc 签名）更新过来时要再允许一次：旧授权已经失效，系统设置里却仍显示打开着。pkg 安装时
-  会把失效的旧授权清掉，uulan 打开后直接提示；用 zip 更新的，要在系统设置里先把 uulan 从这两个列表里删掉（「−」），
-  再重新添加。
-- `uulan-windows-x64-setup.exe`：Windows 10 / 11 x64 的安装包，推荐用这个。装到 `C:\Program Files\uulan`，
-  可以选装系统服务（锁屏和 UAC，见[系统服务](#windows-系统服务)）、开机启动和桌面快捷方式，并加一条防火墙规则「uulan」
-  （专用和域网络）。**更新**：下载新版安装包直接运行，设置和上次的选择都会保留；安装时会关掉正在运行的 uulan
-  （远程会话会断开），原来开着的装好后自动重新启动。**卸载**：「设置 → 应用」里的 uulan，系统服务一起卸载，
-  `%APPDATA%\uulan` 里的设置保留。
-- `uulan-windows-x64.exe`：同一个程序的免安装版，单文件，放哪儿都行。
+  和更早的版本，都是 ad-hoc 签名）更新过来时要再允许一次：pkg 安装时会自动把失效的旧授权清掉，uulan 打开后直接提示。
+- `uulan-windows-x64-setup.exe`：Windows 10 / 11 x64 安装包。装到 `C:\Program Files\uulan`，
+  默认装上系统服务与虚拟显示器驱动（锁屏、UAC、无显示器连接、熄屏和隐私屏盖输入法，见[系统服务](#windows-系统服务)）、
+  开机启动和桌面快捷方式，并加一条防火墙规则「uulan」（专用和域网络）。**更新**：直接运行新版安装包或在应用内点「立即更新」，
+  设置和上次的选择都会保留；安装时会关掉正在运行的 uulan（远程会话会断开），原来开着的装好后自动重新启动。**卸载**：
+  「设置 → 应用」里的 uulan，系统服务与虚拟显示器驱动一起卸载，`%APPDATA%\uulan` 里的设置保留。
 
-Windows 的两个文件都没有代码签名，SmartScreen 提示时点「更多信息 → 仍要运行」。
+Windows 安装包没有代码签名，SmartScreen 提示时点「更多信息 → 仍要运行」。
 
 手机和平板版（控制端，用来连电脑）单独发布，在 Releases 里找 `uulan Android` / `uulan iOS` 开头的版本：
 
@@ -258,9 +253,9 @@ Windows 的两个文件都没有代码签名，SmartScreen 提示时点「更多
    没有辅助功能权限就只能看、不能控。声音采集包含在屏幕录制权限里。「允许被控」开着但缺权限时，uulan 一打开
    （包括开机后在菜单栏里启动）就会弹出窗口停在「本机」页，缺的权限排在最上面：点「打开系统设置」打开开关，
    都打开后点「重新打开 uulan」。
-3. **Windows**：建议装上系统服务：安装包里默认勾着「锁屏和 UAC 支持（系统服务）」；免安装版在「本机」页点
-   「安装服务」（会弹一次 UAC）。装好后由系统服务负责被控，锁屏、登录界面、UAC 弹窗和管理员窗口都能看到、
-   能操作，没登录时也能连；见下面的[系统服务](#windows-系统服务)。
+3. **Windows**：安装包默认勾着「锁屏和 UAC 支持（系统服务）」；如果安装时没勾选，也可以在「本机」页点
+   「安装服务」（会弹一次 UAC）补装。装好后由系统服务负责被控，锁屏、登录界面、UAC 弹窗和管理员窗口都能看到、
+   能操作，隐私屏能盖住输入法候选框，且支持无显示器连接和熄屏；见下面的[系统服务](#windows-系统服务)。
 4. 防火墙放行 TCP 47800、UDP 47801（媒体）、UDP 47802（设备发现）。系统弹窗询问时选允许即可；Windows 安装包
    和系统服务会自己加好规则。
 
@@ -275,7 +270,7 @@ Windows 的两个文件都没有代码签名，SmartScreen 提示时点「更多
 Windows 被控端也一样：装了系统服务的电脑一块显示器都没有时（显示器深度待机后掉线、拔掉了，或者本来就没接），
 被控端会打开一块「uulan 虚拟显示器」，分辨率和刷新率跟控制端屏幕一致（缩放由 Windows 按推荐值定），会话结束
 15 秒后关掉。它用的是开源的 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
-（MIT，SignPath Foundation 签名），只有安装包带：安装包装系统服务时一起装上，平时是关着的。第一次装时 Windows
+（MIT，SignPath Foundation 签名），随安装包一起提供：装系统服务时一起装上，平时是关着的。第一次装时 Windows
 可能会问要不要安装「SignPath Foundation」发布的设备软件，选「安装」；不装的话服务照常，只是没有这个功能。
 电脑上已经有别的程序装的 Virtual Display Driver 时，uulan 不去动它，也没有这个功能。
 
@@ -285,13 +280,10 @@ Windows 被控端也一样：装了系统服务的电脑一块显示器都没有
 只能看到黑屏。没装服务的被控端遇到这种情况会告诉控制端，控制端提示「要在对方电脑上安装 uulan 系统服务」（连接时
 对方已经锁屏的，连接失败的原因也会这样说）。装成系统服务就没有这些限制：
 
-- 安装：安装包里勾上「锁屏和 UAC 支持（系统服务）」（默认勾着）。免安装版用「本机」页的「安装服务」按钮，
-  或者在管理员终端里运行 `uulan.exe --install-service`：程序会复制到 `C:\Program Files\uulan\uulan.exe`。
-  两种方式都注册开机自启的服务 `uulan`，并加一条防火墙规则「uulan 被控服务」（专用和域网络）。
-- 更新：用安装包装的，运行新版安装包，服务跟着更新。免安装版更新后在「本机」页再点一次（按钮会变成
-  「更新服务」），或者再运行一次同样的命令。
-- 卸载：用安装包装的，重新运行安装包去掉这一项，或者在「设置 → 应用」里整个卸载 uulan；免安装版用
-  `uulan.exe --uninstall-service`（管理员）。
+- 安装：安装包里勾上「锁屏和 UAC 支持（系统服务）」（默认勾着），或在「本机」页点「安装服务」按钮。
+  安装后会注册开机自启的服务 `uulan`，加一条防火墙规则「uulan 被控服务」（专用和域网络），并装上虚拟显示器驱动。
+- 更新：直接运行新版安装包（或在应用内点「立即更新」），程序、服务和驱动会跟着一起更新。
+- 卸载：重新运行安装包去掉这一项，或者在「设置 → 应用」里整个卸载 uulan（也可以管理员运行 `uulan.exe --uninstall-service`）。
 - 服务以 SYSTEM 身份在当前控制台会话里启动被控进程，跟着输入桌面在普通桌面和安全桌面之间切换。端口、密码、
   开关仍然在「本机」页设置，服务读取当前登录用户的 `config.json`，复制一份到 `%ProgramData%\uulan\host.json`
   （只有 SYSTEM 和管理员能读），没人登录时用这份。
@@ -347,7 +339,7 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 
 | | macOS | Windows |
 |---|---|---|
-| 程序 | `/Applications/uulan.app` | 安装包装在 `C:\Program Files\uulan\`；免安装版放哪儿都行 |
+| 程序 | `/Applications/uulan.app` | `C:\Program Files\uulan\` |
 | 设置 | `~/Library/Application Support/uulan/config.json` | `%APPDATA%\uulan\config.json` |
 | 日志 | `~/Library/Logs/uulan/host.log` | `%APPDATA%\uulan\host.log`、`client.log`；服务在 `%ProgramData%\uulan\` |
 | 收到的文件 | `~/Downloads` | 「下载」文件夹；服务模式下没人登录时是 `C:\Users\Public\Downloads` |
@@ -391,7 +383,7 @@ GPUI 编译着色器要用其中的 fxc.exe）。打安装包还要 [NSIS 3](htt
 .\tools\package-windows.ps1
 ```
 
-产出 `dist\uulan.exe`（免安装版）和 `dist\uulan-setup.exe`（安装包，[installer/uulan.nsi](installer/uulan.nsi)）。
+产出 `dist\uulan.exe`（程序本体）和 `dist\uulan-setup.exe`（对外发布的安装包，[installer/uulan.nsi](installer/uulan.nsi)）。
 只要程序本身的话 `cargo build --release -p uulan`，产出 `target\release\uulan.exe`。
 安装包的图标 `installer/uulan.ico` 由 `installer/make-ico.py` 从 Mac 版图标生成。
 
@@ -455,7 +447,7 @@ Windows 控制端在 `%APPDATA%\uulan\client.log`，被控端在 `host.log`（�
 
 每次推送和 PR 只跑改动涉及的那几个：只改手机端不跑桌面的，手机端在自己的代码或共用的 Rust 代码（`crates/core`、
 `crates/mobile-ffi`，iOS 还有 `host/Sources/UulanAppleCore`）变了时才跑。推送标签（要和对应的版本号一致）时打包并发布
-到 Releases：桌面版是 Mac 安装包和 zip、Windows 安装包和免安装版，标为 Latest（README 里的下载链接指向它）；手机版是
+到 Releases：桌面版只发 Mac 安装包（`.pkg`）和 Windows 安装包（`-setup.exe`），标为 Latest（README 里的下载链接指向它）；手机版是
 APK 或未签名 IPA，不标 Latest。改了共用协议的话，手机端新版本要能连旧的桌面端，反过来也一样（新功能靠握手里的能力标记协商）。
 
 发布说明由 `tools/release-notes.sh <标签>` 按同一个 App 上一个标签以来、改到它的提交生成：只改手机端的提交不进桌面版说明，
