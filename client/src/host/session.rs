@@ -843,6 +843,10 @@ fn video_loop(
                 let first = next_id.load(Relaxed);
                 let fps = if ctl.hidden.load(Relaxed) { HIDDEN_FPS } else { ctl.fps.load(Relaxed) };
                 let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, want);
+                let want_444 = chroma_444 && cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, want);
+                if chroma_444 && !want_444 {
+                    log("4:4:4: the GPU can't convert the desktop to AYUV at this size, switching to 4:2:0");
+                }
                 let e = Encoder::new(
                     &cap.device,
                     cap.vendor,
@@ -851,7 +855,7 @@ fn video_loop(
                     fps,
                     kbps,
                     hevc,
-                    chroma_444,
+                    want_444,
                     software,
                     next_id.clone(),
                     out.clone(),
@@ -860,6 +864,9 @@ fn video_loop(
                 let mut w = Writer::with_capacity(8);
                 w.u16(want.0 as u16).u16(want.1 as u16).u32(first);
                 ctl.send(T_STREAM_SIZE, &w.0);
+                if chroma_444 && !e.chroma_444 {
+                    ctl.send(T_CHROMA, &[0]);
+                }
                 log(format!("stream {}x{} -> {}x{} (window {:?})", cur.0, cur.1, want.0, want.1, vp));
                 cur = want;
                 *enc_slot = Some(e);
@@ -966,6 +973,7 @@ fn video_loop(
                             out.clone(),
                             ctl.enc_stats.clone(),
                         )?);
+                        ctl.send(T_CHROMA, &[0]);
                         continue;
                     }
                     Some(Err(e)) => return Err(e),

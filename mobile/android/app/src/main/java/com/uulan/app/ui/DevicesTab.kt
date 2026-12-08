@@ -98,9 +98,9 @@ fun DevicesTab(
     val uriHandler = LocalUriHandler.current
     val pullState = rememberPullToRefreshState()
     var pendingTarget by remember { mutableStateOf<ConnectTarget?>(null) }
-    var selectedPresetId by remember { mutableStateOf<String?>(null) }
 
-    val activePreset = ConnectionPreset.ALL.firstOrNull { it.id == selectedPresetId }
+    val hevc444Available = uiState.codecSummary?.hevc444Available == true
+    val activePreset = ConnectionPreset.matching(uiState.config.settings, hevc444Available)
 
     val startInset = paddingValues.calculateStartPadding(layoutDirection)
     val endInset = paddingValues.calculateEndPadding(layoutDirection)
@@ -182,24 +182,23 @@ fun DevicesTab(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            PresetChip(
-                                title = "沿用设置",
-                                selected = selectedPresetId == null,
-                                onClick = { selectedPresetId = null },
-                            )
                             ConnectionPreset.ALL.forEach { preset ->
+                                val title = if (preset.chroma444 && !hevc444Available) {
+                                    "2K 原画 90fps"
+                                } else {
+                                    preset.name
+                                }
                                 PresetChip(
-                                    title = preset.name,
-                                    selected = selectedPresetId == preset.id,
+                                    title = title,
+                                    selected = activePreset?.id == preset.id,
                                     onClick = {
-                                        selectedPresetId = preset.id
                                         engine.updateSettings { cur ->
                                             cur.copy(
                                                 resolution = preset.resolution,
                                                 fps = preset.fps,
                                                 quality = preset.quality,
                                                 codec = preset.codec,
-                                                chroma444 = if (uiState.codecSummary?.hevc444Available == true) preset.chroma444 else false,
+                                                chroma444 = if (hevc444Available) preset.chroma444 else false,
                                             )
                                         }
                                     },
@@ -209,9 +208,10 @@ fun DevicesTab(
                         Spacer(Modifier.height(10.dp))
                         val s = uiState.config.settings
                         Text(
-                            text = activePreset?.summary
-                                ?: "当前：${s.resolution.label} · ${s.fps} fps · ${s.quality.label} · ${s.codec.label}" +
-                                    if (s.chroma444) " · 4:4:4" else "",
+                            text = activePreset?.let {
+                                if (it.chroma444 && !hevc444Available) "2K · 90 fps · 原画 · 本机不支持 4:4:4" else it.summary
+                            } ?: "当前：${s.resolution.label} · ${s.fps} fps · ${s.quality.label} · ${s.codec.label}" +
+                                if (s.chroma444) " · 4:4:4" else "",
                             fontSize = 12.sp,
                             color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
                         )
@@ -369,7 +369,7 @@ fun DevicesTab(
                     rawAddr = addr,
                     password = password,
                     rememberPassword = rememberPwd,
-                    presetSettings = applyPresetToSettings(uiState.config.settings, activePreset),
+                    presetSettings = applyPresetToSettings(uiState.config.settings, activePreset, hevc444Available),
                 )
             },
         )
@@ -671,13 +671,17 @@ private fun ManualConnectDialog(
     }
 }
 
-private fun applyPresetToSettings(base: StreamSettings, preset: ConnectionPreset?): StreamSettings {
+private fun applyPresetToSettings(
+    base: StreamSettings,
+    preset: ConnectionPreset?,
+    hevc444Available: Boolean,
+): StreamSettings {
     if (preset == null) return base
     return base.copy(
         resolution = preset.resolution,
         fps = preset.fps,
         quality = preset.quality,
         codec = preset.codec,
-        chroma444 = preset.chroma444,
+        chroma444 = hevc444Available && preset.chroma444,
     )
 }

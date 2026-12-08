@@ -686,8 +686,20 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
     if req.screen.is_none() {
         req.screen = window::session_screen(&req);
     }
+    let can_444 = decoder::hevc_444_available();
+    let mut params = if req.settings.chroma_444 && !can_444 {
+        let mut r = req.clone();
+        r.settings.chroma_444 = false;
+        log_crumb(&format!("4:4:4 not requested on connect: this GPU can't ({})", d3d11va::describe_444()));
+        r.params(false)
+    } else {
+        req.params(false)
+    };
+    if !params.hevc {
+        params.chroma_444 = false;
+    }
     log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
-    let client = match crate::net::connect(&req.addr, req.port, &req.params(false)) {
+    let client = match crate::net::connect(&req.addr, req.port, &params) {
         Ok(c) => c,
         Err(e) => {
             let msg = format!("{e:#}");

@@ -578,6 +578,7 @@ fun SessionControlSidebar(
     onDismiss: () -> Unit,
 ) {
     val uiState by engine.state.collectAsState()
+    val hevcAvailable = uiState.codecSummary?.hevcAvailable != false
     val hevc444Supported = uiState.codecSummary?.hevc444Available == true
     val settings = session.settings
     val differentOs = session.info.hostOs != 2
@@ -837,7 +838,9 @@ fun SessionControlSidebar(
                             )
                             WindowDropdownPreference(
                                 title = "画质",
-                                items = Quality.entries.map { it.label },
+                                items = Quality.entries.map { q ->
+                                    if (q == Quality.Custom) "自定义 (${settings.customMbps} Mbit/s)" else q.label
+                                },
                                 selectedIndex = Quality.entries.indexOf(settings.quality).coerceAtLeast(0),
                                 onSelectedIndexChange = { idx ->
                                     val next = Quality.entries[idx]
@@ -848,22 +851,37 @@ fun SessionControlSidebar(
                             )
                             WindowDropdownPreference(
                                 title = "编码",
-                                items = CodecPref.entries.map { it.label },
-                                selectedIndex = CodecPref.entries.indexOf(settings.codec).coerceAtLeast(0),
+                                items = CodecPref.entries.map { c ->
+                                    if (c == CodecPref.Hevc && !hevcAvailable) "${c.label}（不支持硬解）" else c.label
+                                },
+                                selectedIndex = if (!hevcAvailable && settings.codec == CodecPref.Hevc) {
+                                    0
+                                } else {
+                                    CodecPref.entries.indexOf(settings.codec).coerceAtLeast(0)
+                                },
                                 onSelectedIndexChange = { idx ->
                                     val next = CodecPref.entries[idx]
+                                    if (next == CodecPref.Hevc && !hevcAvailable) {
+                                        engine.showNotice("当前设备不支持 HEVC 硬件解码")
+                                        return@WindowDropdownPreference
+                                    }
                                     if (next != settings.codec) {
                                         engine.reconnectWith(newSettings = settings.copy(codec = next))
                                     }
                                 },
                             )
+                            val allow444 = hevc444Supported && settings.codec != CodecPref.H264
                             SwitchPreference(
                                 title = "4:4:4 清晰文字",
-                                summary = if (hevc444Supported) null else "设备不支持 4:4:4 硬解",
-                                checked = hevc444Supported && settings.chroma444,
-                                enabled = hevc444Supported,
+                                summary = when {
+                                    !hevc444Supported -> "设备不支持 4:4:4 硬解"
+                                    settings.codec == CodecPref.H264 -> "仅 H.265 支持 4:4:4"
+                                    else -> null
+                                },
+                                checked = allow444 && settings.chroma444,
+                                enabled = allow444,
                                 onCheckedChange = { on ->
-                                    if (hevc444Supported) {
+                                    if (allow444) {
                                         engine.reconnectWith(newSettings = settings.copy(chroma444 = on))
                                     }
                                 },

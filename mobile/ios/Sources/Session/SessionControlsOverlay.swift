@@ -732,10 +732,17 @@ struct SessionControlSidebar: View {
                 viewModel.applySettings(s)
             }
 
+            let hevcAvail = hevcDecodeSupported()
+            let codecOptions: [(UulanCodecPref, String)] = UulanCodecPref.allCases.compactMap { c in
+                if c == .hevc && !hevcAvail { return nil }
+                return (c, c.label)
+            }
             sidebarMenuPicker(
                 title: "编码",
-                valueLabel: viewModel.settings.codec.label,
-                options: UulanCodecPref.allCases.map { ($0, $0.label) },
+                valueLabel: (!hevcAvail && viewModel.settings.codec == .hevc)
+                    ? "HEVC（不支持硬解）"
+                    : viewModel.settings.codec.label,
+                options: codecOptions,
                 selection: viewModel.settings.codec
             ) { next in
                 var s = viewModel.settings
@@ -743,7 +750,8 @@ struct SessionControlSidebar: View {
                 viewModel.applySettings(s)
             }
 
-            if hevc444Supported() {
+            let allow444 = hevc444Supported() && viewModel.settings.codec != .h264
+            if allow444 {
                 Toggle("4:4:4 清晰文字", isOn: Binding(
                     get: { viewModel.settings.chroma444 },
                     set: { on in
@@ -761,7 +769,7 @@ struct SessionControlSidebar: View {
                         .font(.system(size: 13))
                         .foregroundStyle(.secondary)
                     Spacer()
-                    Text("不支持硬解")
+                    Text(viewModel.settings.codec == .h264 ? "仅 H.265 支持" : "不支持硬解")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }

@@ -127,8 +127,9 @@ impl SessionRequest {
             p.width = w;
             p.height = h;
             if self.settings.codec == crate::config::CodecPref::Auto {
-                p.hevc = self.hevc_available && w as u64 * h as u64 > 2560 * 1600;
+                p.hevc = self.hevc_available && (self.settings.chroma_444 || w as u64 * h as u64 > 2560 * 1600);
             }
+            p.chroma_444 = self.settings.chroma_444 && p.hevc;
         }
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;

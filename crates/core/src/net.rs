@@ -126,6 +126,8 @@ pub enum Event {
     /// The host is ending the session because of a problem on its side (T_HOST_ERROR): what to
     /// tell the user, and whether reconnecting may help.
     HostError { retry: bool, text: String },
+    /// The host's chroma subsampling changed mid-session (T_CHROMA): false = 4:2:0, true = 4:4:4.
+    Chroma(bool),
     Disconnected(String),
 }
 
@@ -1122,6 +1124,7 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             let text = String::from_utf8_lossy(r.rest()).trim().to_string();
             (!text.is_empty()).then_some(Event::HostError { retry, text })
         }
+        T_CHROMA => Some(Event::Chroma(r.u8()? != 0)),
         _ => None,
     }
 }
@@ -2009,6 +2012,13 @@ mod tests {
         // Nothing to show: ignored.
         assert!(parse_event(T_HOST_ERROR, &[1]).is_none());
         assert!(parse_event(T_HOST_ERROR, &[]).is_none());
+    }
+
+    #[test]
+    fn chroma_event() {
+        assert!(matches!(parse_event(T_CHROMA, &[0]), Some(Event::Chroma(false))));
+        assert!(matches!(parse_event(T_CHROMA, &[1]), Some(Event::Chroma(true))));
+        assert!(parse_event(T_CHROMA, &[]).is_none());
     }
 
     #[test]

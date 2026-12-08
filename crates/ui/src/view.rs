@@ -317,10 +317,32 @@ impl MainView {
         let epoch = s.session_epoch;
         let connected = s.running.as_ref().is_some_and(|r| r.connected());
         let hide = s.cfg.ui.hide_during_session;
+        let hevc = s.hevc;
+        let res = s.cfg.settings.resolution;
+        let codec_pref = s.cfg.settings.codec;
         if let Some((a, p)) = auto {
             self.pick(&a, p, window, cx);
         } else {
             self.target_changed(window, cx);
+        }
+        if hevc != self.seen_hevc {
+            self.seen_hevc = hevc;
+            self.seen_codec = codec_pref;
+            let items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
+            let ix = CodecPref::ALL.iter().position(|c| *c == codec_pref).map(IndexPath::new);
+            self.codec.update(cx, |sel, cx| {
+                sel.set_items(items, window, cx);
+                sel.set_selected_index(ix, window, cx);
+            });
+        } else if codec_pref != self.seen_codec {
+            self.seen_codec = codec_pref;
+            let ix = CodecPref::ALL.iter().position(|c| *c == codec_pref).map(IndexPath::new);
+            self.codec.update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
+        }
+        if res != self.seen_resolution {
+            self.seen_resolution = res;
+            let ix = Resolution::ALL.iter().position(|r| *r == res).map(IndexPath::new);
+            self.resolution.update(cx, |sel, cx| sel.set_selected_index(ix, window, cx));
         }
         if epoch != self.seen_epoch {
             self.seen_epoch = epoch;
@@ -613,6 +635,7 @@ impl MainView {
 
         let size = settings.resolution.estimate(native);
         let hevc = settings.use_hevc(size, hevc_ok.unwrap_or(true));
+        let chroma_444 = hevc && settings.chroma_444;
         let kbps = settings.bitrate_kbps(size);
         let mut hints: Vec<&'static str> = Vec::new();
         if size.0 as u64 * size.1 as u64 > 2560 * 1600 && !hevc {
@@ -620,6 +643,11 @@ impl MainView {
         }
         if hevc && hevc_ok == Some(false) {
             hints.push("这台电脑不能解码 HEVC（显卡不支持 HEVC 硬件解码）：请改用 H.264。");
+        }
+        if settings.chroma_444 && settings.codec == CodecPref::H264 {
+            hints.push("提示：4:4:4 清晰文字仅支持 H.265 (HEVC)，当前选择了 H.264，连接时会自动回退 4:2:0。");
+        } else if settings.chroma_444 && hevc_ok == Some(false) {
+            hints.push("这台电脑不支持 HEVC 硬件解码，4:4:4 清晰文字无法生效，连接时会自动回退 4:2:0。");
         }
         if kbps > 150_000 {
             hints.push("码率很高：需要千兆有线网络。Wi-Fi 下建议「超清」或更低。");
@@ -687,11 +715,10 @@ impl MainView {
                     size.0,
                     size.1,
                     settings.fps,
-                    match (hevc, settings.chroma_444) {
+                    match (hevc, chroma_444) {
                         (true, true) => "HEVC 4:4:4",
                         (true, false) => "HEVC",
-                        (false, true) => "H.264 4:4:4",
-                        (false, false) => "H.264",
+                        (false, _) => "H.264",
                     },
                     kbps as f64 / 1000.0
                 ))
@@ -1072,6 +1099,32 @@ impl MainView {
                 }
             }),
         );
+        let chroma_no_hevc = s.hevc == Some(false);
+        let chroma_h264 = st.codec == CodecPref::H264;
+        let chroma_disabled = busy || chroma_no_hevc || chroma_h264;
+        let chroma_tip = if chroma_no_hevc {
+            "这台电脑不支持 HEVC 硬件解码，无法开启 4:4:4"
+        } else if chroma_h264 {
+            "当前在「设备」页选择了 H.264，仅 H.265 (HEVC) 支持 4:4:4"
+        } else {
+            "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0"
+        };
+        let (swap_title, swap_tip) = if cfg!(target_os = "macos") {
+            ("⌘ 与 Control 互换", "控制 Windows 时，⌘C/V/Z 等快捷键自动变成对方的 Ctrl+C/V/Z")
+        } else {
+            ("Ctrl 与 Command 互换", "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control")
+        };
+        let fullscreen_tip = if cfg!(target_os = "macos") {
+            "连接后直接无边框全屏（⌃⌥⇧F 切换）"
+        } else {
+            "连接后直接无边框全屏（Ctrl+Alt+Shift+F 切换）"
+        };
+        let toolbar_tip = if cfg!(target_os = "macos") {
+            "全屏时屏幕顶部的小按钮，点一下打开菜单（⌃⌥⇧T）"
+        } else {
+            "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）"
+        };
+        let privacy_img = self.privacy_image_row(false, &theme, cx);
         v_flex()
             .gap_5()
             .child(page_header("设置", "保存在本机，下次启动沿用", None, &theme))
@@ -1088,43 +1141,38 @@ impl MainView {
                 v_flex().gap_2().child(section_with_hint("远程会话", "下次连接生效，会话中可在工具条里改", &theme)).child(
                     group(&theme)
                         .child(toggle("audio", "声音", "播放对方电脑的声音（48 kHz 立体声）", st.audio, |c, v| c.settings.audio = v, true, cx))
-                        .child(toggle("clipboard", "剪贴板同步", "两边复制的文本自动同步", st.clipboard, |c, v| c.settings.clipboard = v, false, cx))
-                        .child(toggle(
-                            "chroma_444",
+                        .child(toggle("clipboard", "剪贴板同步", "两边复制的文本与文件自动同步", st.clipboard, |c, v| c.settings.clipboard = v, false, cx))
+                        .child(setting_row(
                             "4:4:4 清晰文字（办公/代码）",
-                            "开启后局域网小字与代码边缘更锐利，需双方硬件支持；不支持时自动回退 4:2:0",
-                            st.chroma_444,
-                            |c, v| c.settings.chroma_444 = v,
+                            Some(chroma_tip.into()),
+                            Switch::new("chroma_444")
+                                .checked(st.chroma_444 && !chroma_no_hevc && !chroma_h264)
+                                .small()
+                                .disabled(chroma_disabled)
+                                .on_click(cx.listener(|this, c: &bool, _, cx| {
+                                    let c = *c;
+                                    this.state.update(cx, |s, cx| {
+                                        s.cfg.settings.chroma_444 = c;
+                                        s.save();
+                                        cx.notify();
+                                    });
+                                })),
                             false,
-                            cx,
+                            &theme,
                         ))
-                        .child(toggle(
-                            "swap",
-                            "Ctrl 与 Command 互换",
-                            "控制 Mac 时，Windows 的 Ctrl+C/V/Z 变成 Command+C/V/Z；Win 键变成 Control",
-                            st.swap_ctrl_cmd,
-                            |c, v| c.settings.swap_ctrl_cmd = v,
-                            false,
-                            cx,
-                        ))
-                        .child(toggle(
-                            "fullscreen",
-                            "全屏启动",
-                            "连接后直接无边框全屏（Ctrl+Alt+Shift+F 切换）",
-                            st.fullscreen,
-                            |c, v| c.settings.fullscreen = v,
-                            false,
-                            cx,
-                        ))
-                        .child(toggle(
-                            "vsync",
-                            "垂直同步",
-                            "画面无撕裂，但多 0–1 帧延迟；默认关闭以获得最低延迟",
-                            st.vsync,
-                            |c, v| c.settings.vsync = v,
-                            false,
-                            cx,
-                        ))
+                        .child(toggle("swap", swap_title, swap_tip, st.swap_ctrl_cmd, |c, v| c.settings.swap_ctrl_cmd = v, false, cx))
+                        .child(toggle("fullscreen", "全屏启动", fullscreen_tip, st.fullscreen, |c, v| c.settings.fullscreen = v, false, cx))
+                        .when(cfg!(windows), |g| {
+                            g.child(toggle(
+                                "vsync",
+                                "垂直同步",
+                                "画面无撕裂，但多 0–1 帧延迟；默认关闭以获得最低延迟",
+                                st.vsync,
+                                |c, v| c.settings.vsync = v,
+                                false,
+                                cx,
+                            ))
+                        })
                         .child(toggle(
                             "cursor",
                             "光标画进视频",
@@ -1143,15 +1191,8 @@ impl MainView {
                             false,
                             cx,
                         ))
-                        .child(toggle(
-                            "toolbar",
-                            "全屏时显示悬浮按钮",
-                            "全屏时屏幕顶部的小按钮，点一下打开菜单（Ctrl+Alt+Shift+T）",
-                            st.show_toolbar,
-                            |c, v| c.settings.show_toolbar = v,
-                            false,
-                            cx,
-                        )),
+                        .child(toggle("toolbar", "全屏时显示悬浮按钮", toolbar_tip, st.show_toolbar, |c, v| c.settings.show_toolbar = v, false, cx))
+                        .child(privacy_img),
                 ),
             )
             .child(

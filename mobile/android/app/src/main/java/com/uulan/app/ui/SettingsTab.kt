@@ -133,27 +133,43 @@ fun SettingsTab(
                             )
                         }
                     }
+                    val hevcAvailable = uiState.codecSummary?.hevcAvailable != false
+                    val codecItems = CodecPref.entries.map { c ->
+                        if (c == CodecPref.Hevc && !hevcAvailable) "${c.label}（本机不支持硬解）" else c.label
+                    }
+                    val effectiveCodecIdx = if (!hevcAvailable && settings.codec == CodecPref.Hevc) {
+                        0
+                    } else {
+                        CodecPref.entries.indexOf(settings.codec).coerceAtLeast(0)
+                    }
                     WindowDropdownPreference(
                         title = "视频编码",
-                        summary = "自动模式下 4K 或 4:4:4 优先选择 HEVC",
-                        items = CodecPref.entries.map { it.label },
-                        selectedIndex = CodecPref.entries.indexOf(settings.codec).coerceAtLeast(0),
+                        summary = if (hevcAvailable) {
+                            "自动模式下 4K 或 4:4:4 优先选择 HEVC"
+                        } else {
+                            "当前设备不支持 HEVC 硬件解码，已限制使用 H.264"
+                        },
+                        items = codecItems,
+                        selectedIndex = effectiveCodecIdx,
                         onSelectedIndexChange = { idx ->
-                            engine.updateSettings { it.copy(codec = CodecPref.entries[idx]) }
+                            val picked = CodecPref.entries[idx]
+                            if (picked == CodecPref.Hevc && !hevcAvailable) return@WindowDropdownPreference
+                            engine.updateSettings { it.copy(codec = picked) }
                         },
                     )
                     val hevc444Supported = uiState.codecSummary?.hevc444Available == true
+                    val allow444 = hevc444Supported && settings.codec != CodecPref.H264
                     SwitchPreference(
                         title = "4:4:4 清晰文字（办公/代码）",
-                        summary = if (hevc444Supported) {
-                            "需要双方硬件编解码支持，不支持时自动回退 4:2:0"
-                        } else {
-                            "当前设备不支持 4:4:4 硬件解码"
+                        summary = when {
+                            !hevc444Supported -> "当前设备不支持 4:4:4 硬件解码"
+                            settings.codec == CodecPref.H264 -> "仅 H.265 (HEVC) 支持 4:4:4，请切换为自动或 HEVC"
+                            else -> "需要双方硬件编解码支持，不支持时自动回退 4:2:0"
                         },
-                        checked = hevc444Supported && settings.chroma444,
-                        enabled = hevc444Supported,
+                        checked = allow444 && settings.chroma444,
+                        enabled = allow444,
                         onCheckedChange = { on ->
-                            if (hevc444Supported) {
+                            if (allow444) {
                                 engine.updateSettings { it.copy(chroma444 = on) }
                             }
                         },

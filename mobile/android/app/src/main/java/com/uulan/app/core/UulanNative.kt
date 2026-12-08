@@ -29,6 +29,11 @@ object UulanNative {
     const val EV_CLIPBOARD_FILES = 7
     const val EV_NOTICE = 8
     const val EV_TRANSFER = 9
+    const val EV_CHROMA = 10
+
+    /** EV_CLOSED flags in parameter `a`. */
+    const val CLOSE_RETRY_RECOMMENDED = 1
+    const val CLOSE_BY_HOST_BYE = 2
 
     const val OS_MAC = 0
     const val OS_WINDOWS = 1

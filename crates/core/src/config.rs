@@ -219,13 +219,14 @@ impl Settings {
     pub fn to_params(&self, password: &str, display_id: u32, native: Option<(u32, u32)>, hevc_available: bool) -> Params {
         let (w, h) = self.resolution.request();
         let size = self.resolution.estimate(native);
+        let hevc = self.use_hevc(size, hevc_available);
         Params {
             width: w,
             height: h,
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
-            hevc: self.use_hevc(size, hevc_available),
-            chroma_444: self.chroma_444,
+            hevc,
+            chroma_444: self.chroma_444 && hevc,
             cursor_in_video: self.cursor_in_video,
             audio: self.audio,
             clipboard: self.clipboard,
@@ -465,11 +466,16 @@ mod tests {
         assert!(s.use_hevc((1920, 1080), true));
         // Without HEVC hardware support, Auto falls back to H.264.
         assert!(!s.use_hevc((1920, 1080), false));
-        // Explicit H.264 preference stays H.264.
+        // Explicit H.264 preference stays H.264 and disables 4:4:4.
         s.codec = CodecPref::H264;
         assert!(!s.use_hevc((3840, 2160), true));
-        // to_params forwards chroma_444.
+        let p_h264 = s.to_params("123456", 0, Some((1920, 1080)), true);
+        assert!(!p_h264.hevc && !p_h264.chroma_444);
+        // Without HEVC hardware support, Auto disables 4:4:4 too.
         s.codec = CodecPref::Auto;
+        let p_no_hevc = s.to_params("123456", 0, Some((1920, 1080)), false);
+        assert!(!p_no_hevc.hevc && !p_no_hevc.chroma_444);
+        // to_params forwards chroma_444 when HEVC is used.
         let p = s.to_params("123456", 0, Some((1920, 1080)), true);
         assert!(p.chroma_444 && p.hevc);
     }

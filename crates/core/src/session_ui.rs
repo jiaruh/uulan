@@ -509,10 +509,12 @@ fn file_items(st: &State) -> Vec<Entry> {
 }
 
 fn chroma_444_entry(st: &State) -> Entry {
-    if st.hevc_444_available {
-        Entry::cmd("4:4:4 清晰文字（办公/代码）", Cmd::Chroma444, st.settings.chroma_444)
-    } else {
+    if !st.hevc_444_available {
         Entry::cmd("4:4:4 清晰文字（办公/代码）（显卡不支持 4:4:4 硬件解码）", Cmd::Chroma444, false).disabled()
+    } else if st.settings.codec == CodecPref::H264 {
+        Entry::cmd("4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）", Cmd::Chroma444, false).disabled()
+    } else {
+        Entry::cmd("4:4:4 清晰文字（办公/代码）", Cmd::Chroma444, st.settings.chroma_444)
     }
 }
 
@@ -1119,6 +1121,17 @@ mod tests {
             _ => None,
         }).unwrap();
         assert!(matches!(&more_h264[0], Entry::Item { cmd: None, label, .. } if label.contains("H.264 4:4:4")));
+
+        // Disabled with explanatory suffix when H.264 is selected.
+        let mut h264_s = s.clone();
+        h264_s.codec = CodecPref::H264;
+        let q_h264 = menu(MenuKind::Quality, &state(Viewer::Windows, &h264_s, Some(&st_hevc)));
+        let item_h264 = q_h264.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
+        assert!(matches!(
+            item_h264,
+            Entry::Item { label, checked: false, enabled: false, .. }
+                if label == "4:4:4 清晰文字（办公/代码）（仅 H.265 支持 4:4:4）"
+        ));
 
         // Disabled with explanatory suffix when hevc_444_available is false.
         let mut dis = state(Viewer::Windows, &s, Some(&st_hevc));

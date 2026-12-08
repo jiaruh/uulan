@@ -865,6 +865,7 @@ impl Ui {
                     s.quality = g.quality;
                     s.custom_mbps = g.custom_mbps;
                     s.codec = g.codec;
+                    s.chroma_444 = g.chroma_444;
                     s.audio = g.audio;
                     s.clipboard = g.clipboard;
                     s.cursor_in_video = g.cursor_in_video;

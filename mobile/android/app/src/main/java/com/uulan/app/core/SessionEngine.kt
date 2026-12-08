@@ -152,14 +152,12 @@ class SessionEngine private constructor(context: Context) {
                 UulanNative.init(appContext.filesDir.absolutePath, downloadDir.absolutePath)
                 val loadedRaw = AppConfig.fromJsonString(UulanNative.configLoad())
                 val codecs = DeviceCodecs.inspect()
-                val loaded = if (!codecs.hevc444Available && loadedRaw.settings.chroma444) {
-                    val sanitized = loadedRaw.copy(settings = loadedRaw.settings.copy(chroma444 = false))
-                    runCatching { UulanNative.configSave(sanitized.toJsonString()) }
-                    sanitized
-                } else {
-                    loadedRaw
+                val loaded = sanitizeLoadedConfig(loadedRaw, codecs)
+                if (loaded != loadedRaw) {
+                    runCatching { UulanNative.configSave(loaded.toJsonString()) }
                 }
-                _state.update { it.copy(config = loaded, codecSummary = codecs) }
+                val hasImg = runCatching { UulanNative.hasPrivacyImage() }.getOrDefault(false)
+                _state.update { it.copy(config = loaded, codecSummary = codecs, hasPrivacyImage = hasImg) }
                 refreshDiscovery()
             }
         }
@@ -190,16 +188,31 @@ class SessionEngine private constructor(context: Context) {
         }
     }
 
+    fun hevcAvailable(): Boolean =
+        _state.value.codecSummary?.hevcAvailable ?: DeviceCodecs.hasHardwareHevc()
+
     fun hevc444Supported(): Boolean =
         _state.value.codecSummary?.hevc444Available ?: DeviceCodecs.hasHardwareHevc444()
+
+    private fun sanitizeLoadedConfig(raw: AppConfig, codecs: DeviceCodecSummary): AppConfig {
+        val next = sanitizeSettings(raw.settings, codecs.hevc444Available, codecs.hevcAvailable)
+        return if (next == raw.settings) raw else raw.copy(settings = next)
+    }
 
     private fun sanitizeSettings(
         settings: StreamSettings,
         hevc444Available: Boolean = hevc444Supported(),
-    ): StreamSettings = if (hevc444Available || !settings.chroma444) {
-        settings
-    } else {
-        settings.copy(chroma444 = false)
+        hevcAvail: Boolean = hevcAvailable(),
+    ): StreamSettings {
+        var next = settings
+        if (!hevcAvail && next.codec == com.uulan.app.model.CodecPref.Hevc) {
+            next = next.copy(codec = com.uulan.app.model.CodecPref.Auto)
+        }
+        val allow444 = hevc444Available && next.codec != com.uulan.app.model.CodecPref.H264
+        if (!allow444 && next.chroma444) {
+            next = next.copy(chroma444 = false)
+        }
+        return next
     }
 
     fun updateSettings(transform: (StreamSettings) -> StreamSettings) {
@@ -672,6 +685,23 @@ class SessionEngine private constructor(context: Context) {
                 val activeDetail = items.firstOrNull()?.let { "${it.title} ${it.detail}" }.orEmpty()
                 mainHandler.post {
                     FileTransferService.update(appContext, items.isNotEmpty(), activeDetail)
+                }
+            }
+
+            UulanNative.EV_CHROMA -> {
+                val chroma444 = a != 0
+                _state.update { s ->
+                    val sess = s.session ?: return@update s
+                    val nextInfo = sess.info.copy(chroma444 = chroma444)
+                    s.copy(
+                        session = sess.copy(
+                            info = nextInfo,
+                            stats = sess.stats.copy(codecLabel = nextInfo.codecLabel),
+                        ),
+                    )
+                }
+                if (!chroma444) {
+                    showNotice("对方已从 4:4:4 降级为 4:2:0")
                 }
             }
 

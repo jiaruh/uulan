@@ -57,24 +57,33 @@ struct SettingsView: View {
                     }
                 }
 
+                let hevcAvail = hevcDecodeSupported()
+                let codecChoices = UulanCodecPref.allCases.filter { hevcAvail || $0 != .hevc }
                 Picker("编码偏好", selection: settingsBinding.codec) {
-                    ForEach(UulanCodecPref.allCases) { c in
-                        if c == .hevc && !hevcDecodeSupported() {
-                            Text("HEVC (H.265)（不支持硬解）").tag(c)
-                        } else {
-                            Text(c.label).tag(c)
-                        }
+                    ForEach(codecChoices) { c in
+                        Text(c.label).tag(c)
+                    }
+                }
+                if !hevcAvail {
+                    HStack {
+                        Text("HEVC (H.265)")
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Text("本机不支持硬解")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
                 }
 
-                if hevc444Supported() {
+                let allow444 = hevc444Supported() && appState.connectionSettings.codec != .h264
+                if allow444 {
                     Toggle("4:4:4 清晰文字（办公/代码）", isOn: settingsBinding.chroma444)
                 } else {
                     HStack {
                         Text("4:4:4 清晰文字（办公/代码）")
                             .foregroundStyle(.secondary)
                         Spacer()
-                        Text("本机不支持")
+                        Text(appState.connectionSettings.codec == .h264 ? "仅 H.265 支持" : "本机不支持")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

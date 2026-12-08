@@ -41,6 +41,10 @@ pub(crate) const EV_CLOSED: u32 = 6;
 pub(crate) const EV_CLIPBOARD_FILES: u32 = 7;
 pub(crate) const EV_NOTICE: u32 = 8;
 pub(crate) const EV_TRANSFER: u32 = 9;
+pub(crate) const EV_CHROMA: u32 = 10;
+
+pub(crate) const CLOSED_RETRY: u32 = 1 << 0;
+pub(crate) const CLOSED_BY_HOST_BYE: u32 = 1 << 1;
 
 type FrameCb = extern "C" fn(ctx: *mut c_void, data: *const u8, len: usize, id: u32, key: bool);
 type EventCb =

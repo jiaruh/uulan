@@ -770,6 +770,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             applyCursor()
         case .transfer:
             break
+        case let .chroma(enabled):
+            updateStats()
+            onChromaChanged?(enabled)
         case let .closed(reason):
             disconnected(reason)
         }

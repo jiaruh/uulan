@@ -4,6 +4,7 @@ import com.uulan.app.model.AddressParser
 import com.uulan.app.model.AppConfig
 import com.uulan.app.model.Appearance
 import com.uulan.app.model.CodecPref
+import com.uulan.app.model.ConnectionPreset
 import com.uulan.app.model.DiscoveredHost
 import com.uulan.app.model.Quality
 import com.uulan.app.model.RemoteCombo
@@ -137,5 +138,25 @@ class ModelsSerializationTest {
 
         assertEquals(10, RemoteCombo.fallbackForHostOs(1).size)
         assertEquals(9, RemoteCombo.fallbackForHostOs(0).size)
+    }
+
+    @Test
+    fun connectionPresetsMatchSettingsAndCursorOverridePreservesSetting() {
+        val crisp = StreamSettings(
+            resolution = Resolution.R1440,
+            fps = 90,
+            quality = Quality.Original,
+            codec = CodecPref.Auto,
+            chroma444 = true,
+        )
+        assertEquals("crisp_444", ConnectionPreset.matching(crisp, hevc444Available = true)?.id)
+        assertNull(ConnectionPreset.matching(crisp, hevc444Available = false))
+
+        val base = StreamSettings(cursorInVideo = false)
+        val json = JSONObject(
+            base.toConnectParamsJson("192.168.1.20", 47800, "pw", 0, 1920, 1080, true, cursorInVideoOverride = true),
+        )
+        assertTrue(json.getBoolean("cursor_in_video"))
+        assertFalse(base.cursorInVideo)
     }
 }

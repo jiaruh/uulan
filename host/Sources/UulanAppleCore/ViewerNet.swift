@@ -18,6 +18,17 @@ public enum UulanEventKind {
     public static let clipboardFiles: UInt32 = 7
     public static let notice: UInt32 = 8
     public static let transfer: UInt32 = 9
+    public static let chroma: UInt32 = 10
+}
+
+public struct ViewerCloseFlags: Equatable, Sendable {
+    public let retryRecommended: Bool
+    public let byHostBye: Bool
+
+    public init(rawFlags: UInt32 = 0) {
+        self.retryRecommended = (rawFlags & 1) != 0
+        self.byHostBye = (rawFlags & 2) != 0
+    }
 }
 
 /// A display the remote host offers (HelloAck).
@@ -177,6 +188,8 @@ public enum ViewerEvent {
     case streamSize(w: Int, h: Int, first: UInt32)
     /// Real-time file transfer progress JSON array (UULAN_EV_TRANSFER).
     case transfer(String)
+    /// The host's chroma subsampling changed mid-session (UULAN_EV_CHROMA).
+    case chroma(Bool)
     /// The session is over (host closed it, network error). Sent once, not after close().
     case closed(String)
 }
@@ -592,6 +605,15 @@ public final class ViewerSession {
             lock.unlock()
             hold?()
             if was { return }
+        case let .chroma(c444):
+            lock.lock()
+            _info.chroma444 = c444
+            cb = stopped ? nil : _onEvent
+            lock.unlock()
+        default:
+            lock.lock()
+            cb = stopped ? nil : _onEvent
+            lock.unlock()
         }
         onEvent?(ev)
     }
@@ -755,6 +777,8 @@ private func viewerEventCallback(_ ctx: UnsafeMutableRawPointer?, _ kind: UInt32
         s.deliver(.streamSize(w: Int(a), h: Int(b), first: c))
     case UulanEventKind.transfer:
         s.deliver(.transfer(String(decoding: bytes, as: UTF8.self)))
+    case UulanEventKind.chroma:
+        s.deliver(.chroma(a != 0))
     case UulanEventKind.closed:
         s.deliver(.closed(String(decoding: bytes, as: UTF8.self)))
     default:

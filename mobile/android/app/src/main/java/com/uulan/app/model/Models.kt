@@ -126,7 +126,27 @@ data class ConnectionPreset(
                 codec = CodecPref.Auto,
                 chroma444 = false,
             ),
+            ConnectionPreset(
+                id = "crisp_444",
+                name = "4:4:4 清晰文字",
+                summary = "2K · 90 fps · 原画 · HEVC 4:4:4（办公/代码）",
+                resolution = Resolution.R1440,
+                fps = 90,
+                quality = Quality.Original,
+                codec = CodecPref.Auto,
+                chroma444 = true,
+            ),
         )
+
+        fun matching(settings: StreamSettings, hevc444Available: Boolean): ConnectionPreset? =
+            ALL.firstOrNull { p ->
+                val expected444 = hevc444Available && p.chroma444
+                settings.resolution == p.resolution &&
+                    settings.fps == p.fps &&
+                    settings.quality == p.quality &&
+                    settings.codec == p.codec &&
+                    settings.chroma444 == expected444
+            }
     }
 }
 

@@ -25,6 +25,7 @@ enum {
     UULAN_EV_CLIPBOARD_FILES = 7, // a=clip id, data = JSON {id, label, files, total, tops: [[name, is_dir]]}
     UULAN_EV_NOTICE = 8,          // data = UTF-8 text for the user (toast)
     UULAN_EV_TRANSFER = 9,        // data = UTF-8 JSON array [{dir, title, detail, fraction, cancelling}]
+    UULAN_EV_CHROMA = 10,         // a=mode (0=4:2:0, 1=4:4:4)
 };
 
 typedef void (*uulan_frame_cb)(void *ctx, const uint8_t *data, size_t len, uint32_t id, bool key);

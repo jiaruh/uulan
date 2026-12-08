@@ -291,6 +291,8 @@ final class Session {
     private var resizeScheduled = false
     private var encoderOutput: VideoEncoder.Output?
     private let encoderSink = EncoderSink()
+    private var hasDownscaler = false
+    private var lockObservers: [NSObjectProtocol] = []
     private var lastForcedKeyUs: UInt64 = 0
     private var pace = PaceController()
     private var tickIndex = 0
@@ -568,6 +570,7 @@ final class Session {
         // Capture stays at the base size; a smaller (window-sized) stream is area-averaged down here
         // for 4:2:0. For 4:4:4 or 32BGRA fallback, SCK handles scaling directly.
         let scaler = actual444 ? nil : Downscaler()
+        hasDownscaler = scaler != nil
         let cap = ScreenCapture { pb, pts, us in
             guard let enc = sink.get() else { return }
             if CVPixelBufferGetWidth(pb) == enc.width && CVPixelBufferGetHeight(pb) == enc.height {
@@ -1118,6 +1121,7 @@ final class Session {
             // stays 444v, the encoder converts it).
             log("4:4:4 not available at \(w)x\(h): streaming 4:2:0")
             sessionChroma444 = false
+            send(P.chroma, [0])
         }
         stateLock.lock()
         if stopped { stateLock.unlock(); enc.invalidate(); return }
@@ -1128,8 +1132,8 @@ final class Session {
         wr.u16(UInt16(w)); wr.u16(UInt16(h)); wr.u32(firstId)
         send(P.streamSize, wr.bytes)
         // Default for 4:2:0: capture keeps the base size and the sink area-averages it (crisp, ~+4 ms).
-        // For 4:4:4, 32BGRA fallback, or --fast-scale: let WindowServer scale during capture.
-        if Downscaler.fastScale || sessionChroma444 || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
+        // For 4:4:4, 32BGRA fallback, --fast-scale, or if Metal Downscaler is unavailable: let WindowServer scale during capture.
+        if Downscaler.fastScale || sessionChroma444 || !hasDownscaler || cap.pixelFormat != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange {
             cap.updateSize(width: w, height: h)
         }
         encoderSink.set(enc)

@@ -124,9 +124,8 @@ enum ConnectionPreset: String, CaseIterable, Identifiable {
             settings.resolution = .r1440
             settings.fps = 90
             settings.quality = .original
-            let allow444 = hevc444Supported()
-            settings.codec = allow444 ? .auto : .hevc
-            settings.chroma444 = allow444
+            settings.codec = .auto
+            settings.chroma444 = hevc444Supported()
         }
     }
 }
@@ -152,8 +151,16 @@ final class AppState: ObservableObject {
     init() {
         MobileBridge.initialize()
         var loaded = MobileBridge.loadConfig()
-        if !hevc444Supported() && loaded.settings.chroma444 {
+        var changed = false
+        if !hevcDecodeSupported() && loaded.settings.codec == UulanCodecPref.hevc.rawValue {
+            loaded.settings.codec = UulanCodecPref.auto.rawValue
+            changed = true
+        }
+        if (!hevc444Supported() || loaded.settings.codec == UulanCodecPref.h264.rawValue) && loaded.settings.chroma444 {
             loaded.settings.chroma444 = false
+            changed = true
+        }
+        if changed {
             MobileBridge.saveConfig(loaded)
         }
         self.config = loaded
@@ -169,7 +176,10 @@ final class AppState: ObservableObject {
         get { config.settings.connectionSettings }
         set {
             var sanitized = newValue
-            if !hevc444Supported() {
+            if !hevcDecodeSupported() && sanitized.codec == .hevc {
+                sanitized.codec = .auto
+            }
+            if !hevc444Supported() || sanitized.codec == .h264 {
                 sanitized.chroma444 = false
             }
             config.settings.apply(sanitized)
@@ -267,7 +277,10 @@ final class AppState: ObservableObject {
         let epoch = connectionEpoch
 
         var settings = overrideSettings ?? connectionSettings
-        if !hevc444Supported() {
+        if !hevcDecodeSupported() && settings.codec == .hevc {
+            settings.codec = .auto
+        }
+        if !hevc444Supported() || settings.codec == .h264 {
             settings.chroma444 = false
         }
         let params = settings.toViewerParams(

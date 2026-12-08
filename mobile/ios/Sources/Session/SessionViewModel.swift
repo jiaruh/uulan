@@ -385,7 +385,10 @@ final class SessionViewModel: ObservableObject {
     ) {
         guard !isClosed else { return }
         var effective = newSettings
-        if !hevc444Supported() {
+        if !hevcDecodeSupported() && effective.codec == .hevc {
+            effective.codec = .auto
+        }
+        if !hevc444Supported() || effective.codec == .h264 {
             effective.chroma444 = false
         }
         settings = effective

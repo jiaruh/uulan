@@ -373,8 +373,21 @@ private struct ConnectSheet: View {
                         }
                     }
                     Picker("编码", selection: $settings.codec) {
-                        ForEach(UulanCodecPref.allCases) { c in
+                        ForEach(codecChoices) { c in
                             Text(c.label).tag(c)
+                        }
+                    }
+                    let allow444 = hevc444Supported() && settings.codec != .h264
+                    if allow444 {
+                        Toggle("4:4:4 清晰文字（办公/代码）", isOn: $settings.chroma444)
+                    } else {
+                        HStack {
+                            Text("4:4:4 清晰文字")
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(settings.codec == .h264 ? "仅 H.265 支持" : "本机不支持")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }
                     }
                     Toggle("声音", isOn: $settings.audio)
