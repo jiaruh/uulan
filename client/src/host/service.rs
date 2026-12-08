@@ -37,8 +37,8 @@ use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, HANDLE, NO_ERROR, WAIT_OBJECT_0};
 use windows::Win32::Security::{
-    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TOKEN_ACCESS_MASK,
-    TOKEN_ALL_ACCESS,
+    DuplicateTokenEx, SecurityImpersonation, SetTokenInformation, TokenPrimary, TokenSessionId, TokenUIAccess,
+    TOKEN_ACCESS_MASK, TOKEN_ALL_ACCESS,
 };
 use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
@@ -443,6 +443,14 @@ unsafe fn spawn_system_host(sid: u32) -> Result<HANDLE> {
     r?;
     let r = (|| -> Result<HANDLE> {
         SetTokenInformation(dup, TokenSessionId, &sid as *const u32 as *const _, 4)?;
+        // UIAccess: the privacy screen's windows go in the band of input method candidates and
+        // the touch keyboard, so they can cover those (privacy.rs). SYSTEM may set it.
+        let on = 1u32;
+        if let Err(e) = SetTokenInformation(dup, TokenUIAccess, &on as *const u32 as *const _, 4) {
+            log(format!(
+                "service: no UIAccess for the system host ({e}): the privacy screen can't cover input method candidates"
+            ));
+        }
         let exe = std::env::current_exe()?;
         let mut cmd = wide(&format!("\"{}\" --system-host", exe.display()));
         let mut desk = wide("winsta0\\default");
