@@ -123,6 +123,7 @@ impl MainView {
         let s = state.read(cx);
         let settings = s.cfg.settings.clone();
         let hevc = s.hevc;
+        let seen_display_id = s.display_id;
         let res_ix = Resolution::ALL.iter().position(|r| *r == settings.resolution).unwrap_or(0);
         let codec_ix = CodecPref::ALL.iter().position(|c| *c == settings.codec).unwrap_or(0);
         let custom = settings.custom_mbps.to_string();
@@ -184,10 +185,11 @@ impl MainView {
                 }
             }
         }));
-        subs.push(cx.subscribe_in(&resolution, window, |this, _, ev: &SelectEvent<Choices>, _, cx| {
-            let SelectEvent::Confirm(Some(v)) = ev else { return };
-            if let Some(r) = Resolution::ALL.iter().find(|r| r.label() == v.as_ref()) {
-                let r = *r;
+        subs.push(cx.subscribe_in(&resolution, window, |this, select, ev: &SelectEvent<Choices>, _, cx| {
+            let SelectEvent::Confirm(Some(_)) = ev else { return };
+            let ix = select.read(cx).selected_index(cx).map(|i| i.row);
+            if let Some(&r) = ix.and_then(|i| Resolution::ALL.get(i)) {
+                this.seen_resolution = r;
                 this.state.update(cx, |s, cx| {
                     s.cfg.settings.resolution = r;
                     s.save();
@@ -195,11 +197,11 @@ impl MainView {
                 });
             }
         }));
-        subs.push(cx.subscribe_in(&codec, window, |this, _, ev: &SelectEvent<Choices>, _, cx| {
-            let SelectEvent::Confirm(Some(v)) = ev else { return };
-            let hevc = this.state.read(cx).hevc;
-            if let Some(c) = CodecPref::ALL.iter().find(|c| codec_label(**c, hevc) == v.as_ref()) {
-                let c = *c;
+        subs.push(cx.subscribe_in(&codec, window, |this, select, ev: &SelectEvent<Choices>, _, cx| {
+            let SelectEvent::Confirm(Some(_)) = ev else { return };
+            let ix = select.read(cx).selected_index(cx).map(|i| i.row);
+            if let Some(&c) = ix.and_then(|i| CodecPref::ALL.get(i)) {
+                this.seen_codec = c;
                 this.state.update(cx, |s, cx| {
                     s.cfg.settings.codec = c;
                     s.save();
@@ -211,6 +213,7 @@ impl MainView {
             let SelectEvent::Confirm(Some(_)) = ev else { return };
             let ix = select.read(cx).selected_index(cx).map(|i| i.row);
             if let Some(id) = ix.and_then(|i| this.display_ids.get(i).copied()) {
+                this.seen_display_id = id;
                 this.state.update(cx, |s, cx| {
                     s.display_id = id;
                     cx.notify();
@@ -308,7 +311,8 @@ impl MainView {
         if !displays.is_empty() && !ids.contains(&current) {
             current = displays.iter().find(|d| d.main).map_or(0, |d| d.id);
         }
-        if ids != self.display_ids {
+        let ids_changed = ids != self.display_ids;
+        if ids_changed {
             let items: Choices = displays.iter().map(|d| display_label(d).into()).collect();
             let ix = ids.iter().position(|i| *i == current).map(IndexPath::new);
             self.display.update(cx, |sel, cx| {
@@ -316,6 +320,13 @@ impl MainView {
                 sel.set_selected_index(ix, window, cx);
             });
             self.display_ids = ids;
+            self.seen_display_id = current;
+        } else if current != self.seen_display_id {
+            let ix = self.display_ids.iter().position(|i| *i == current).map(IndexPath::new);
+            self.display.update(cx, |sel, cx| {
+                sel.set_selected_index(ix, window, cx);
+            });
+            self.seen_display_id = current;
         }
         if current != self.state.read(cx).display_id {
             self.state.update(cx, |s, _| s.display_id = current);
@@ -752,7 +763,11 @@ impl MainView {
             if !st.is_empty() {
                 Some(st)
             } else if r.connected() {
-                Some("远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开菜单。".to_string())
+                Some(if cfg!(target_os = "macos") {
+                    "远程窗口已打开。⌃⌥⇧Q 断开，⌃⌥⇧O 打开菜单。".to_string()
+                } else {
+                    "远程窗口已打开。Ctrl+Alt+Shift+Q 断开，Ctrl+Alt+Shift+O 打开菜单。".to_string()
+                })
             } else {
                 None
             }

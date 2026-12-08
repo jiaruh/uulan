@@ -30,10 +30,13 @@ extension ViewerChromeStyle {
 // MARK: - Native NSMenu Builder
 
 enum ViewerMenuBuilder {
-    static func build(entries: [ViewerMenuEntry], target: AnyObject, action: Selector, delegate: NSMenuDelegate?) -> NSMenu {
+    static func build(entries: [ViewerMenuEntry], target: AnyObject, action: Selector, delegate: NSMenuDelegate?, dark: Bool = false) -> NSMenu {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = delegate
+        if dark {
+            menu.appearance = NSAppearance(named: .darkAqua)
+        }
         populate(menu, entries: entries, target: target, action: action)
         return menu
     }

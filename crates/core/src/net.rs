@@ -1014,6 +1014,8 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             while let Ok(msg) = tcp_rx.recv() {
                 let t0 = Instant::now();
                 if w.write_all(&msg).is_err() {
+                    // Wake tcp-rx immediately instead of leaving it blocked on silent link loss.
+                    let _ = w.shutdown(std::net::Shutdown::Both);
                     break;
                 }
                 let ms = t0.elapsed().as_millis();

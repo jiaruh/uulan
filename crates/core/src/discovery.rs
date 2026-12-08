@@ -305,30 +305,43 @@ pub fn discover_with_hosts(port: u16, saved_hosts: &[(&str, u16)], wait: Duratio
     let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
     let req = request();
     let mut dests: Vec<SocketAddrV4> = targets().into_iter().map(|t| SocketAddrV4::new(t, port + 2)).collect();
+    let mut hostnames: Vec<(&str, u16)> = Vec::new();
     for &(host, hport) in saved_hosts {
-        let p = if hport == 0 { port } else { hport };
-        if let Ok(addrs) = (host, p.saturating_add(2)).to_socket_addrs() {
+        let p = if hport == 0 { port } else { hport }.saturating_add(2);
+        if let Ok(ip) = host.trim().parse::<Ipv4Addr>() {
+            dests.push(SocketAddrV4::new(ip, p));
+        } else {
+            hostnames.push((host, p));
+        }
+    }
+    dests.sort_by_key(|a| (u32::from(*a.ip()), a.port()));
+    dests.dedup();
+    // Send broadcasts and direct IP probes first so offline hostnames never delay discovery.
+    for &t in &dests {
+        let _ = sock.send_to(&req, t);
+    }
+    for (host, p) in hostnames {
+        if let Ok(addrs) = (host, p).to_socket_addrs() {
             for a in addrs {
                 if let SocketAddr::V4(v4) = a {
-                    dests.push(v4);
+                    if !dests.contains(&v4) {
+                        let _ = sock.send_to(&req, v4);
+                        dests.push(v4);
+                    }
                 }
             }
         }
     }
     dests.sort_by_key(|a| (u32::from(*a.ip()), a.port()));
     dests.dedup();
-    let send_all = || {
-        for &t in &dests {
-            let _ = sock.send_to(&req, t);
-        }
-    };
-    send_all();
     let start = Instant::now();
     let mut resent = false;
     let mut buf = [0u8; 2048];
     while start.elapsed() < wait {
         if !resent && start.elapsed() > wait / 2 {
-            send_all(); // one retry for lossy Wi-Fi
+            for &t in &dests {
+                let _ = sock.send_to(&req, t); // one retry for lossy Wi-Fi
+            }
             resent = true;
         }
         let Ok((n, SocketAddr::V4(from))) = sock.recv_from(&mut buf) else { continue };

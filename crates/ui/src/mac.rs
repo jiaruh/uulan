@@ -79,21 +79,24 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     let st = state.clone();
     cx.on_action(move |_: &SessionDisconnect, cx| st.update(cx, |s, _| s.stop_session()));
 
-    set_menus(false, cx);
+    set_menus(false, false, cx);
     // Until a window opens (started with --background): menu bar only, no Dock icon.
     if !main_window_open(cx) {
         cx.set_activation_policy(ActivationPolicy::Accessory);
     }
 
     // Dock icon and 远程 menu follow the windows and the session.
-    let mut last: Option<(bool, bool)> = None;
+    let mut last: Option<(bool, bool, bool)> = None;
     cx.observe(state, move |state, cx| {
-        let in_session = state.read(cx).running.is_some();
+        let s = state.read(cx);
+        let in_session = s.running.is_some();
+        let host_os = s.running.as_ref().and_then(|r| *r.ctl.host_os.lock().unwrap());
+        let swap_enabled = in_session && host_os != Some(uulan_core::proto::OS_MAC);
         let regular = in_session || main_window_open(cx);
-        if last != Some((regular, in_session)) {
-            last = Some((regular, in_session));
+        if last != Some((regular, in_session, swap_enabled)) {
+            last = Some((regular, in_session, swap_enabled));
             cx.set_activation_policy(if regular { ActivationPolicy::Regular } else { ActivationPolicy::Accessory });
-            set_menus(in_session, cx);
+            set_menus(in_session, swap_enabled, cx);
         }
     })
     .detach();
@@ -118,7 +121,7 @@ fn session(cx: &mut App, cmd: &str) {
     }
 }
 
-fn set_menus(in_session: bool, cx: &mut App) {
+fn set_menus(in_session: bool, swap_enabled: bool, cx: &mut App) {
     let off = !in_session;
     cx.set_menus([
         Menu::new("uulan").items([
@@ -133,7 +136,7 @@ fn set_menus(in_session: bool, cx: &mut App) {
         Menu::new("远程").items([
             MenuItem::action("全屏", SessionFullscreen).disabled(off),
             MenuItem::action("游戏模式（锁定鼠标）", SessionGame).disabled(off),
-            MenuItem::action("交换 ⌘ 与 Control", SessionSwap).disabled(off),
+            MenuItem::action("交换 ⌘ 与 Control", SessionSwap).disabled(!swap_enabled),
             MenuItem::action("显示统计", SessionStats).disabled(off),
             MenuItem::action("全屏时显示悬浮按钮", SessionToolbar).disabled(off),
             MenuItem::separator(),

@@ -1014,6 +1014,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
                     let (w, h) = ((ps >> 48) as u32, ((ps >> 32) & 0xFFFF) as u32);
                     log_crumb(&format!("stream_resize {}x{} -> {}x{} at frame {}", c.s.video.0, c.s.video.1, w, h, f.id));
                     let d = decoder::Decoder::new(&renderer.device, c.s.hevc, w, h, c.s.fps)?;
+                    *shared.decoder_name.lock().unwrap() = d.name.to_string();
                     c.decoder = d;
                     c.s.video = (w, h);
                     video = (w, h);
@@ -1088,6 +1089,7 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             }
             if c.decoder.stream_changed {
                 c.decoder.stream_changed = false;
+                *shared.decoder_name.lock().unwrap() = c.decoder.name.to_string();
                 renderer.invalidate_inputs();
             }
         } else {

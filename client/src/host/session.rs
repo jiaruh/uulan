@@ -1150,7 +1150,14 @@ fn video_loop(
         }
         let interval = Duration::from_secs_f64(1.0 / fps as f64);
         let timeout = match pending {
-            Some(_) => next_due.saturating_duration_since(Instant::now()).as_millis() as u32,
+            Some(_) => {
+                let rem = next_due.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    0
+                } else {
+                    rem.as_micros().div_ceil(1000).min(16) as u32
+                }
+            }
             None => 16,
         };
         let got = cap.acquire(timeout)?;

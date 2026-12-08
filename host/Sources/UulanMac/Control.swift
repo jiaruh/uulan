@@ -380,6 +380,8 @@ final class Session {
             log("wrong password from \(ipString(peerIP))")
             sendAck(status: 1); return
         }
+        var sndTv = timeval(tv_sec: 2, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
         server.activate(self)
 
         let hevc = codec == 1
@@ -534,6 +536,7 @@ final class Session {
         w &= ~1
         h &= ~1
         let cursorInVideo = flags & P.flagCursorInVideo != 0
+        self.cursorInVideo = cursorInVideo
         let audio = flags & P.flagAudio != 0
 
         let ctrl = AdaptiveController(
@@ -674,16 +677,36 @@ final class Session {
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         timer.setEventHandler { [weak self] in self?.onMetricsTick() }
 
+        let dnc = DistributedNotificationCenter.default()
+        let lockObs = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isLive else { return }
+            log("host: macOS screen locked during session")
+            let msg = "对方 Mac 已锁屏：受系统安全限制，锁屏界面无法被普通应用捕获，请在那台 Mac 上解锁后继续"
+            msg.withCString { uulan_host_notice(self.token, $0) }
+        }
+        let unlockObs = dnc.addObserver(
+            forName: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let self, self.isLive else { return }
+            log("host: macOS screen unlocked, requesting keyframe")
+            self.triggerKeyframe()
+        }
+
         stateLock.lock()
         let alreadyStopped = stopped
         if !alreadyStopped {
             cursor = cm
             clipboard = cb
             metricsTimer = timer
+            lockObservers = [lockObs, unlockObs]
         }
         stateLock.unlock()
 
         if alreadyStopped {
+            dnc.removeObserver(lockObs)
+            dnc.removeObserver(unlockObs)
             timer.cancel()
             timer.resume()
             return
@@ -1520,10 +1543,14 @@ final class Session {
         let cap = capture, enc = encoder, inj = input, cm = cursor, cb = clipboard, mt = metricsTimer, aw = awdl
         let ka = awake
         let virtualScreen = holdsVirtualScreen
+        let obs = lockObservers
         capture = nil; encoder = nil; input = nil; cursor = nil; clipboard = nil; metricsTimer = nil; awdl = nil
         awake = nil
         holdsVirtualScreen = false
+        lockObservers = []
         stateLock.unlock()
+
+        for o in obs { DistributedNotificationCenter.default().removeObserver(o) }
 
         mt?.cancel()
         cm?.stop()

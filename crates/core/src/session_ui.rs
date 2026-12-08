@@ -475,7 +475,7 @@ fn stream_items(st: &State, out: &mut Vec<Entry>) {
         .iter()
         .map(|q| {
             let label = if *q == Quality::Custom {
-                format!("自定义（{} Mbit/s，在主窗口设置里修改）", s.custom_mbps)
+                format!("自定义（{} Mbit/s，在主窗口「设备」页修改）", s.custom_mbps)
             } else {
                 q.label().to_string()
             };

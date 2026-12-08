@@ -338,6 +338,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         }
 
         wireSessionCallbacks(session)
+        applyCursor()
         updateChromeVisibility()
         updateStatsDisplay()
     }
@@ -528,7 +529,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     private func popupMenu(kind: String, at point: NSPoint, in anchor: NSView, rightEdge: CGFloat? = nil, fromFab: Bool = false) {
         guard !closed, !menuOpen, let entries = uiModel.menus[kind], !entries.isEmpty else { return }
-        let menu = ViewerMenuBuilder.build(entries: entries, target: self, action: #selector(menuItemClicked(_:)), delegate: self)
+        let menu = ViewerMenuBuilder.build(entries: entries, target: self, action: #selector(menuItemClicked(_:)), delegate: self, dark: isFullscreen)
         menuOpen = true
         activeMenu = menu
         releaseKeys()
@@ -651,10 +652,11 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
                 let wasFiles = self.announcedLocalFiles
                 self.announcedLocalFiles = false
                 let vid = self.viewerId
-                if wasFiles {
-                    self.clipQueue.async { ViewerSession.clearViewerFiles(viewerId: vid) }
+                let sess = self.session
+                self.clipQueue.async {
+                    if wasFiles { ViewerSession.clearViewerFiles(viewerId: vid) }
+                    sess.clipboard(text)
                 }
-                self.session.clipboard(text)
             },
             sendFiles: bidir ? { [weak self] paths in
                 guard let self, !self.closed else { return }
@@ -754,6 +756,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
         lastStats = (Clock.nowUs(), 0, 0)
 
         wireSessionCallbacks(next)
+        applyCursor()
         next.start()
         scheduleViewport(delay: 0.05)
         if !visible { next.visibility(false) }
@@ -897,11 +900,18 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
 
     /// Host cursors come in stream pixels: scale them like the picture.
     private func applyCursor() {
-        guard !gameMode, let id = cursorId, let s = shapes[id] else { return }
-        let k = view.videoRect.width / max(view.streamSize.width, 1)
-        let size = NSSize(width: max(1, CGFloat(s.image.width) * k), height: max(1, CGFloat(s.image.height) * k))
-        let c = NSCursor(image: NSImage(cgImage: s.image, size: size),
+        guard !gameMode else { return }
+        let c: NSCursor
+        if session.info.cursorInVideo {
+            c = Self.invisibleCursor
+        } else if let id = cursorId, let s = shapes[id] {
+            let k = view.videoRect.width / max(view.streamSize.width, 1)
+            let size = NSSize(width: max(1, CGFloat(s.image.width) * k), height: max(1, CGFloat(s.image.height) * k))
+            c = NSCursor(image: NSImage(cgImage: s.image, size: size),
                          hotSpot: NSPoint(x: CGFloat(s.hotX) * k, y: CGFloat(s.hotY) * k))
+        } else {
+            c = .arrow
+        }
         view.cursor = c
         let p = view.convert(window.mouseLocationOutsideOfEventStream, from: nil)
         if window.isKeyWindow && view.videoRect.contains(p) {
@@ -1134,8 +1144,8 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private func updateStatsDisplay() {
         toolbarController.updateStats(lastStatsText, showStats: showStats, gameMode: gameMode)
         view.edgeChrome.updateStats(lastStatsText, showStats: showStats)
-        // Fallback top-left overlay only when stats are enabled but both titlebar and edge tab are absent.
-        let useFallbackOverlay = showStats && (gameMode || (isFullscreen && !showToolbar)) && !lastStatsText.isEmpty
+        // Fallback top-left overlay only in fullscreen when edge tab is absent (hidden or game mode).
+        let useFallbackOverlay = showStats && isFullscreen && (!showToolbar || gameMode) && !lastStatsText.isEmpty
         view.statsLayer.isHidden = !useFallbackOverlay
         if useFallbackOverlay {
             view.statsLayer.string = " \(lastStatsText) "
@@ -1213,6 +1223,9 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     func windowDidExitFullScreen(_ notification: Notification) {
         isFullscreen = false
         window.toolbar?.isVisible = true
+        let sw = max(view.streamSize.width, 16), sh = max(view.streamSize.height, 9)
+        window.contentAspectRatio = NSSize(width: sw, height: sh)
+        window.contentMinSize = NSSize(width: 320, height: 320 * sh / sw)
         updateChromeVisibility()
         updateStatsDisplay()
         scheduleViewport(delay: 0.05)

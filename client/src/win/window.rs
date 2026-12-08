@@ -203,7 +203,6 @@ struct Ui {
     bar_label: RefCell<String>,
     bar_size: Cell<(i32, i32)>,
     stats_short: RefCell<String>,
-    stats_long: RefCell<String>,
     notice: RefCell<Option<(String, Instant)>>,
     /// Where the window was when it closed (remembered per host in the settings).
     place: place::Memory,
@@ -477,7 +476,6 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             bar_label: RefCell::new(String::new()),
             bar_size: Cell::new((0, 0)),
             stats_short: RefCell::new(String::new()),
-            stats_long: RefCell::new(String::new()),
             notice: RefCell::new(None),
             place,
         });
@@ -1576,7 +1574,6 @@ impl Ui {
         let (sw, sh) = if ss != 0 { ((ss >> 32) as u32, ss as u32) } else { (i.width, i.height) };
         let mbps = s.bytes as f64 * 8.0 / 1e6;
         let tgt_fps = if s.target_fps > 0 { s.target_fps } else { i.fps };
-        let tgt_mbps = (if s.target_kbps > 0 { s.target_kbps } else { i.bitrate_kbps }) as f64 / 1000.0;
         let fps_tag = if tgt_fps != i.fps {
             format!("{}/{} fps", s.rendered, tgt_fps)
         } else {
@@ -1585,25 +1582,6 @@ impl Ui {
         *self.stats_short.borrow_mut() = format!(
             "{}×{} {}  ·  {}  ·  延迟 {:.0} ms  ·  {:.0} Mbit/s",
             sw, sh, codec, fps_tag, s.latency_avg_ms, mbps
-        );
-        *self.stats_long.borrow_mut() = format!(
-            "{}x{} {}  |  {}/{} fps  {:.0}/{:.0} Mbit/s  |  延迟 {:.1} ms (传输 {:.1}, 排队 {:.1}, 解码 {:.1}, 呈现 {:.1})  rtt {:.1} ms  |  重传 {} 丢帧 {}{}",
-            i.width,
-            i.height,
-            codec,
-            s.rendered,
-            tgt_fps,
-            mbps,
-            tgt_mbps,
-            s.latency_avg_ms,
-            s.net_avg_ms,
-            s.queue_avg_ms,
-            s.decode_avg_ms,
-            s.present_avg_ms,
-            s.rtt_ms,
-            s.nacks,
-            s.dropped,
-            if self.shared.tearing.load(Relaxed) { "" } else { "  [no tearing support]" },
         );
     }
 
@@ -1867,7 +1845,7 @@ impl Ui {
         if k.vkCode == VK_NUMLOCK.0 as u32 {
             sc = 0x45;
         } else if k.vkCode == VK_PAUSE.0 as u32 {
-            return false;
+            sc = 0xE11D;
         } else {
             if sc == 0 {
                 sc = unsafe { MapVirtualKeyW(k.vkCode, MAPVK_VK_TO_VSC_EX) } as u16;
