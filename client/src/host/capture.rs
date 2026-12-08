@@ -1,6 +1,10 @@
 //! Screen capture with DXGI Desktop Duplication, plus GPU colour conversion and scaling to NV12
 //! (BT.709 limited range) for the hardware encoder. Nothing leaves the GPU.
 //!
+//! Without a GPU video processor (no graphics driver: the Microsoft Basic Render Driver, VMs) or
+//! with UULAN_SOFTWARE_ENCODE=1, the picture is read back and converted on the CPU instead
+//! (`convert_cpu`) for the software encoder.
+//!
 //! The D3D11 device is created on the adapter that drives the monitor: on hybrid laptops
 //! duplicating an output of the other GPU fails with DXGI_ERROR_UNSUPPORTED.
 
@@ -32,32 +36,37 @@ const RING: usize = 6;
 struct Shared<T>(T);
 unsafe impl<T> Send for Shared<T> {}
 
+/// A D3D11 device and whether it was created with video support.
+struct CachedDevice {
+    luid: i64,
+    video: bool,
+    pair: Shared<(ID3D11Device, ID3D11DeviceContext)>,
+}
+
 /// The D3D11 device of the last adapter captured from, kept between sessions: creating one
 /// costs 100-200 ms (and the first encoder on a fresh device takes twice as long to open), which
 /// made every display switch slow. Sessions use it one at a time (see session::PipelineGate).
-static DEVICE: std::sync::Mutex<Option<(i64, Shared<(ID3D11Device, ID3D11DeviceContext)>)>> =
-    std::sync::Mutex::new(None);
+static DEVICE: std::sync::Mutex<Option<CachedDevice>> = std::sync::Mutex::new(None);
 
-/// The cached device for `luid` if it is still alive, else a new one. True when reused.
-unsafe fn device_for(adapter: &IDXGIAdapter1, luid: i64) -> Result<(ID3D11Device, ID3D11DeviceContext, bool)> {
-    let mut cache = DEVICE.lock().unwrap();
-    if let Some((k, Shared((d, c)))) = cache.as_ref() {
-        // A removed device (driver update or reset, TDR) cannot be used again.
-        if *k == luid && d.GetDeviceRemovedReason().is_ok() {
-            c.ClearState();
-            return Ok((d.clone(), c.clone(), true));
-        }
-    }
-    *cache = None;
+unsafe fn create_device(adapter: &IDXGIAdapter1, video: bool) -> Result<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device = None;
     let mut ctx = None;
-    let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
+    let mut flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    if video {
+        flags |= D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+    }
+    // Without video support it only has to duplicate and copy: older feature levels will do.
+    let levels: &[D3D_FEATURE_LEVEL] = if video {
+        &[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]
+    } else {
+        &[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_1, D3D_FEATURE_LEVEL_10_0]
+    };
     D3D11CreateDevice(
         adapter,
         D3D_DRIVER_TYPE_UNKNOWN,
         None,
-        D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-        Some(&levels),
+        flags,
+        Some(levels),
         D3D11_SDK_VERSION,
         Some(&mut device),
         None,
@@ -70,8 +79,42 @@ unsafe fn device_for(adapter: &IDXGIAdapter1, luid: i64) -> Result<(ID3D11Device
     if let Ok(mt) = device.cast::<ID3D11Multithread>() {
         let _ = mt.SetMultithreadProtected(true);
     }
-    *cache = Some((luid, Shared((device.clone(), ctx.clone()))));
-    Ok((device, ctx, false))
+    Ok((device, ctx))
+}
+
+/// The cached device for `luid` if it is still alive, else a new one: with video support when
+/// `want_video` and the adapter has it, else without (the CPU converts). (device, context,
+/// reused, has video support).
+unsafe fn device_for(
+    adapter: &IDXGIAdapter1,
+    luid: i64,
+    want_video: bool,
+) -> Result<(ID3D11Device, ID3D11DeviceContext, bool, bool)> {
+    let mut cache = DEVICE.lock().unwrap();
+    if let Some(c) = cache.as_ref() {
+        let (d, x) = &c.pair.0;
+        // A removed device (driver update or reset, TDR) cannot be used again.
+        if c.luid == luid && (c.video || !want_video) && d.GetDeviceRemovedReason().is_ok() {
+            x.ClearState();
+            return Ok((d.clone(), x.clone(), true, c.video));
+        }
+    }
+    *cache = None;
+    let (device, ctx, video) = match want_video.then(|| create_device(adapter, true)) {
+        Some(Ok((d, c))) => (d, c, true),
+        Some(Err(e)) => {
+            // No graphics driver (Microsoft Basic Render Driver, VMs): DXGI_ERROR_UNSUPPORTED.
+            super::log(format!("no D3D11 video support ({e:#}): capturing without it, the CPU converts"));
+            let (d, c) = create_device(adapter, false)?;
+            (d, c, false)
+        }
+        None => {
+            let (d, c) = create_device(adapter, false)?;
+            (d, c, false)
+        }
+    };
+    *cache = Some(CachedDevice { luid, video, pair: Shared((device.clone(), ctx.clone())) });
+    Ok((device, ctx, false, video))
 }
 
 /// Where the pointer is drawn into the picture: its cursor handle and top-left corner in `src`.
@@ -127,8 +170,11 @@ impl std::error::Error for SecureDesktop {}
 pub struct Capture {
     pub device: ID3D11Device,
     ctx: ID3D11DeviceContext,
-    vdev: ID3D11VideoDevice,
-    vctx: ID3D11VideoContext,
+    /// The GPU video processor; None without one (see `software`).
+    video: Option<(ID3D11VideoDevice, ID3D11VideoContext)>,
+    /// No GPU video processor, or UULAN_SOFTWARE_ENCODE: convert with `convert_cpu` for the
+    /// software encoder.
+    pub software: bool,
     output: IDXGIOutput1,
     dup: Option<IDXGIOutputDuplication>,
     retry_at: Option<Instant>,
@@ -141,6 +187,9 @@ pub struct Capture {
     /// Draw the mouse pointer into the picture (the viewer asked for F_CURSOR_IN_VIDEO).
     pub cursor_in_video: bool,
     pointer: Pointer,
+    /// CPU path: full-size readback texture and the NV12 picture made from it.
+    staging: Option<(ID3D11Texture2D, u32, u32, DXGI_FORMAT)>,
+    nv12: Vec<u8>,
     /// True when `src` came from GDI snapshot (already rotated to desktop orientation).
     src_rotated: bool,
     vp: Option<Vp>,
@@ -165,12 +214,18 @@ impl Capture {
             let desc = adapter.GetDesc1()?;
             let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
             let luid = ((desc.AdapterLuid.HighPart as i64) << 32) | desc.AdapterLuid.LowPart as i64;
-            let (device, ctx, reused) = device_for(&adapter, luid).map_err(|e| super::reason::no_gpu(&name, &e))?;
+            let want_video = !super::encoder::software_forced();
+            let (device, ctx, reused, has_video) =
+                device_for(&adapter, luid, want_video).map_err(|e| super::reason::no_gpu(&name, &e))?;
             let t1 = Instant::now();
-            let vdev: ID3D11VideoDevice = device
-                .cast()
-                .map_err(|e| super::reason::no_gpu(&name, &anyhow::Error::new(e).context("no D3D11 video device")))?;
-            let vctx: ID3D11VideoContext = ctx.cast()?;
+            let video = match (want_video && has_video).then(|| (device.cast::<ID3D11VideoDevice>(), ctx.cast::<ID3D11VideoContext>())) {
+                Some((Ok(vdev), Ok(vctx))) => Some((vdev, vctx)),
+                Some((Err(e), _) | (_, Err(e))) => {
+                    super::log(format!("no D3D11 video device ({e}): the CPU converts"));
+                    None
+                }
+                None => None,
+            };
             let mut freq = 0i64;
             let _ = QueryPerformanceFrequency(&mut freq);
             let od = output.GetDesc()?;
@@ -178,8 +233,8 @@ impl Capture {
             let mut c = Capture {
                 device,
                 ctx,
-                vdev,
-                vctx,
+                software: video.is_none(),
+                video,
                 output,
                 dup: None,
                 retry_at: None,
@@ -189,6 +244,8 @@ impl Capture {
                 origin: (r.left, r.top),
                 cursor_in_video: false,
                 pointer: Pointer::default(),
+                staging: None,
+                nv12: Vec::new(),
                 src_rotated: false,
                 vp: None,
                 vendor: desc.VendorId,
@@ -204,10 +261,11 @@ impl Capture {
                 return Err(if e.is::<SecureDesktop>() { e } else { e.context("Desktop Duplication") });
             }
             c.setup = format!(
-                "device {} {} ms, duplication {} ms",
+                "device {} {} ms, duplication {} ms{}",
                 if reused { "reused" } else { "created" },
                 (t1 - t0).as_millis(),
-                t1.elapsed().as_millis()
+                t1.elapsed().as_millis(),
+                if c.software { ", CPU conversion" } else { "" }
             );
             Ok(c)
         }
@@ -447,6 +505,58 @@ impl Capture {
         Ok(())
     }
 
+    /// The newest desktop image as NV12 of `w`×`h` in memory, converted on the CPU (no GPU video
+    /// processor, see `software`). Valid until the next call.
+    pub fn convert_cpu(&mut self, w: u32, h: u32) -> Result<&[u8]> {
+        unsafe {
+            let (src, sw, sh) = self.src.clone().ok_or_else(|| anyhow!("no desktop image yet"))?;
+            self.update_pointer();
+            if self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM && self.src_format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB {
+                return Err(anyhow!("desktop image format {:?} is not BGRA", self.src_format));
+            }
+            if self.staging.as_ref().map(|s| (s.1, s.2, s.3)) != Some((sw, sh, self.src_format)) {
+                self.staging = None;
+                let desc = D3D11_TEXTURE2D_DESC {
+                    Width: sw,
+                    Height: sh,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: self.src_format,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut t = None;
+                self.device.CreateTexture2D(&desc, None, Some(&mut t)).context("readback texture")?;
+                self.staging = Some((t.unwrap(), sw, sh, self.src_format));
+            }
+            let staging = self.staging.as_ref().unwrap().0.clone();
+            self.ctx.CopyResource(&staging, &src);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).context("map readback texture")?;
+            let pitch = m.RowPitch as usize;
+            let pixels = std::slice::from_raw_parts(m.pData as *const u8, pitch * (sh as usize - 1) + sw as usize * 4);
+            // Desktop Duplication hands out the unrotated scan-out image of a rotated monitor.
+            let turns = match self.rotation {
+                _ if self.src_rotated => 0,
+                DXGI_MODE_ROTATION_ROTATE90 => 1,
+                DXGI_MODE_ROTATION_ROTATE180 => 2,
+                DXGI_MODE_ROTATION_ROTATE270 => 3,
+                _ => 0,
+            };
+            if turns == 0 {
+                crate::pixels::bgra_to_nv12(pixels, pitch, (sw, sh), (w, h), &mut self.nv12);
+            } else {
+                let (upright, uw, uh) = crate::pixels::rotate_bgra(pixels, pitch, (sw, sh), turns);
+                crate::pixels::bgra_to_nv12(&upright, uw as usize * 4, (uw, uh), (w, h), &mut self.nv12);
+            }
+            self.ctx.Unmap(&staging, 0);
+            Ok(&self.nv12)
+        }
+    }
+
     /// Cold-start GDI screen snapshot when Desktop Duplication has no initial dirty frame yet.
     pub fn snapshot(&mut self) -> Result<Option<u64>> {
         unsafe {
@@ -549,6 +659,7 @@ impl Capture {
         unsafe {
             let (sw, sh) = self.src.as_ref().map(|s| (s.1, s.2)).ok_or_else(|| anyhow!("no desktop image yet"))?;
             self.update_pointer();
+            let vctx = self.video.as_ref().map(|v| v.1.clone()).ok_or_else(|| anyhow!("no GPU video processor"))?;
             let format = if chroma_444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 };
             let rotated = self.src_rotated;
             if self.vp.as_ref().map(|v| (v.in_size, v.out_size, v.format, v.rotated))
@@ -573,7 +684,7 @@ impl Capture {
                 pInputSurfaceRight: ManuallyDrop::new(None),
                 ppFutureSurfacesRight: std::ptr::null_mut(),
             };
-            let r = self.vctx.VideoProcessorBlt(&vp.vp, &view, 0, std::slice::from_ref(&stream));
+            let r = vctx.VideoProcessorBlt(&vp.vp, &view, 0, std::slice::from_ref(&stream));
             ManuallyDrop::drop(&mut stream.pInputSurface);
             r.context("VideoProcessorBlt")?;
             // The encoder reads this surface from its own context: submit our copy + conversion
@@ -586,6 +697,7 @@ impl Capture {
     /// Whether the video processor can write `format` (AYUV for 4:4:4) at `out` from the desktop
     /// image. Some GPUs encode 4:4:4 but can't convert to it.
     pub fn can_output(&self, format: DXGI_FORMAT, out: (u32, u32)) -> bool {
+        let Some((vdev, _)) = &self.video else { return false };
         unsafe {
             let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -597,13 +709,14 @@ impl Capture {
                 OutputHeight: out.1,
                 Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
             };
-            let Ok(en) = self.vdev.CreateVideoProcessorEnumerator(&desc) else { return false };
+            let Ok(en) = vdev.CreateVideoProcessorEnumerator(&desc) else { return false };
             en.CheckVideoProcessorFormat(format)
                 .is_ok_and(|f| f & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_OUTPUT.0 as u32 != 0)
         }
     }
 
     unsafe fn make_vp(&self, in_size: (u32, u32), out_size: (u32, u32), format: DXGI_FORMAT, rotated: bool) -> Result<Vp> {
+        let (vdev, vctx) = self.video.as_ref().ok_or_else(|| anyhow!("no GPU video processor"))?;
         let desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
             InputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
@@ -614,8 +727,8 @@ impl Capture {
             OutputHeight: out_size.1,
             Usage: D3D11_VIDEO_USAGE_OPTIMAL_QUALITY,
         };
-        let en = self.vdev.CreateVideoProcessorEnumerator(&desc).context("CreateVideoProcessorEnumerator")?;
-        let vp = self.vdev.CreateVideoProcessor(&en, 0).context("CreateVideoProcessor")?;
+        let en = vdev.CreateVideoProcessorEnumerator(&desc).context("CreateVideoProcessorEnumerator")?;
+        let vp = vdev.CreateVideoProcessor(&en, 0).context("CreateVideoProcessor")?;
 
         let ivd = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
             FourCC: 0,
@@ -623,7 +736,7 @@ impl Capture {
             Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_VPIV { MipSlice: 0, ArraySlice: 0 } },
         };
         let mut input = None;
-        self.vdev
+        vdev
             .CreateVideoProcessorInputView(&self.src.as_ref().unwrap().0, &en, &ivd, Some(&mut input))
             .context("CreateVideoProcessorInputView")?;
 
@@ -652,13 +765,13 @@ impl Capture {
             }
             let t = t.unwrap();
             let mut view = None;
-            self.vdev
+            vdev
                 .CreateVideoProcessorOutputView(&t, &en, &ovd, Some(&mut view))
                 .context("CreateVideoProcessorOutputView")?;
             outs.push((t, view.unwrap()));
         }
 
-        let v = &self.vctx;
+        let v = vctx;
         v.VideoProcessorSetStreamFrameFormat(&vp, 0, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE);
         v.VideoProcessorSetStreamAutoProcessingMode(&vp, 0, false);
         if let Ok(v1) = v.cast::<ID3D11VideoContext1>() {

@@ -77,6 +77,9 @@
   ScreenCaptureKit 自带的缩放在 HiDPI 文字上发虚、有锯齿，面积平均的效果接近在控制端缩放，编码器仍然只编小图。
 - **Windows**：DXGI Desktop Duplication 采集，D3D11 视频处理器一次完成缩放和 BGRA → NV12（BT.709 limited），
   纹理直接喂给硬件编码器。D3D11 设备建在驱动这块屏的显卡上（双显卡笔记本跨卡复制会失败），会话之间复用。
+  没装显卡驱动的电脑和虚拟机（Microsoft Basic Render Driver，没有视频处理器）、或硬件编码器都打不开时，
+  改成读回 CPU 做面积平均缩小和转 NV12，交给 Windows 自带的 H.264 软件编码器，画面限制在 1080p 左右；
+  设环境变量 `UULAN_SOFTWARE_ENCODE=1` 可以在有显卡的电脑上强制走这条路试。
 
 ### 编码
 

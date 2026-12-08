@@ -440,6 +440,7 @@ pub fn switch_test(rounds: u32, ms: u64) {
                 50_000,
                 true,
                 false,
+                cap.software,
                 Arc::new(AtomicU32::new(1)),
                 out,
                 Arc::new(encoder::EncStats::default()),
@@ -454,8 +455,12 @@ pub fn switch_test(rounds: u32, ms: u64) {
                 let t = fresh.or_else(|| cap.has_image().then(crate::net::now_us));
                 if let Some(t) = t {
                     if enc.wait_ready(Duration::from_millis(4)) {
-                        let tex = cap.convert(size.0, size.1, false)?;
-                        enc.submit(&tex, t)?;
+                        if enc.software {
+                            enc.submit_nv12(cap.convert_cpu(size.0, size.1)?, t)?;
+                        } else {
+                            let tex = cap.convert(size.0, size.1, false)?;
+                            enc.submit(&tex, t)?;
+                        }
                         submitted += 1;
                     }
                 }

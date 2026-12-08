@@ -1,5 +1,127 @@
-//! CPU pixel work for the Windows host: drawing the mouse pointer into the picture. Plain
-//! functions so they are tested on every platform.
+//! CPU pixel work for the Windows host when the GPU can't do it (no video processor, e.g. the
+//! Microsoft Basic Render Driver on PCs and VMs without a graphics driver), and for drawing the
+//! mouse pointer into the picture. Plain functions so they are tested on every platform.
+
+/// Quarter turns clockwise that make the duplicated scan-out image upright (DXGI_MODE_ROTATION
+/// ROTATE90 = 1, ROTATE180 = 2, ROTATE270 = 3), as the GPU path's video processor rotates it.
+pub fn rotate_bgra(src: &[u8], stride: usize, (sw, sh): (u32, u32), quarter_turns: u8) -> (Vec<u8>, u32, u32) {
+    let (sw, sh) = (sw as usize, sh as usize);
+    let (w, h) = if quarter_turns % 2 == 1 { (sh, sw) } else { (sw, sh) };
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let (sx, sy) = match quarter_turns % 4 {
+                1 => (y, sh - 1 - x),
+                2 => (sw - 1 - x, sh - 1 - y),
+                3 => (sw - 1 - y, x),
+                _ => (x, y),
+            };
+            let s = sy * stride + sx * 4;
+            out[(y * w + x) * 4..][..4].copy_from_slice(&src[s..s + 4]);
+        }
+    }
+    (out, w as u32, h as u32)
+}
+
+/// For each of `dst` output pixels, the source pixels it covers: [a, b), at least one.
+fn spans(src: usize, dst: usize) -> Vec<(usize, usize)> {
+    (0..dst)
+        .map(|i| {
+            let a = (i * src / dst).min(src - 1);
+            let b = ((i + 1) * src / dst).clamp(a + 1, src);
+            (a, b)
+        })
+        .collect()
+}
+
+/// BT.709 limited range, like the GPU path's video processor.
+fn luma(b: i32, g: i32, r: i32) -> u8 {
+    (((47 * r + 157 * g + 16 * b + 128) >> 8) + 16).clamp(0, 255) as u8
+}
+
+fn chroma(b: i32, g: i32, r: i32) -> (u8, u8) {
+    let u = ((-26 * r - 86 * g + 112 * b + 128) >> 8) + 128;
+    let v = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
+    (u.clamp(0, 255) as u8, v.clamp(0, 255) as u8)
+}
+
+/// Converts a BGRA image (`stride` bytes per row) to NV12 of `w`×`h` into `out`, shrinking by
+/// averaging the source pixels each output pixel covers (crisper text than bilinear).
+pub fn bgra_to_nv12(src: &[u8], stride: usize, (sw, sh): (u32, u32), (w, h): (u32, u32), out: &mut Vec<u8>) {
+    let (sw, sh, w, h) = (sw.max(1) as usize, sh.max(1) as usize, w.max(1) as usize, h.max(1) as usize);
+    let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
+    out.clear();
+    out.resize(w * h + cw * ch * 2, 0);
+    let (luma_plane, uv_plane) = out.split_at_mut(w * h);
+    let xs = spans(sw, w);
+    let ys = spans(sh, h);
+    let mut acc = vec![0u32; sw * 3];
+    // Two output rows of averaged B, G, R: chroma is taken from 2×2 blocks.
+    let mut rows = [vec![0i32; w * 3], vec![0i32; w * 3]];
+    for (y, &(ya, yb)) in ys.iter().enumerate() {
+        if (sw, sh) == (w, h) {
+            // Same size: no averaging.
+            let line = &src[y * stride..y * stride + sw * 4];
+            let row = &mut rows[y & 1];
+            for (o, p) in line.chunks_exact(4).enumerate() {
+                let (b, g, r) = (p[0] as i32, p[1] as i32, p[2] as i32);
+                row[o * 3..o * 3 + 3].copy_from_slice(&[b, g, r]);
+                luma_plane[y * w + o] = luma(b, g, r);
+            }
+            if y % 2 == 1 || y == h - 1 {
+                write_chroma(&rows, y, w, &mut uv_plane[(y / 2) * cw * 2..][..cw * 2]);
+            }
+            continue;
+        }
+        acc.fill(0);
+        for sy in ya..yb {
+            let line = &src[sy * stride..sy * stride + sw * 4];
+            for (a, p) in acc.chunks_exact_mut(3).zip(line.chunks_exact(4)) {
+                a[0] += p[0] as u32;
+                a[1] += p[1] as u32;
+                a[2] += p[2] as u32;
+            }
+        }
+        let row = &mut rows[y & 1];
+        for (o, &(xa, xb)) in xs.iter().enumerate() {
+            let n = ((yb - ya) * (xb - xa)) as u32;
+            let (mut b, mut g, mut r) = (0u32, 0u32, 0u32);
+            for a in acc[xa * 3..xb * 3].chunks_exact(3) {
+                b += a[0];
+                g += a[1];
+                r += a[2];
+            }
+            let px = &mut row[o * 3..o * 3 + 3];
+            px[0] = ((b + n / 2) / n) as i32;
+            px[1] = ((g + n / 2) / n) as i32;
+            px[2] = ((r + n / 2) / n) as i32;
+            luma_plane[y * w + o] = luma(px[0], px[1], px[2]);
+        }
+        if y % 2 == 1 || y == h - 1 {
+            write_chroma(&rows, y, w, &mut uv_plane[(y / 2) * cw * 2..][..cw * 2]);
+        }
+    }
+}
+
+/// One NV12 chroma row from 2×2 blocks of the two output rows ending at `y` (an odd last row
+/// pairs with itself).
+fn write_chroma(rows: &[Vec<i32>; 2], y: usize, w: usize, uv: &mut [u8]) {
+    let (top, bottom) = if y % 2 == 1 { (&rows[0], &rows[1]) } else { (&rows[0], &rows[0]) };
+    for (cx, out) in uv.chunks_exact_mut(2).enumerate() {
+        let (x0, x1) = (cx * 2, (cx * 2 + 1).min(w - 1));
+        let mut s = [0i32; 3];
+        for row in [top, bottom] {
+            for x in [x0, x1] {
+                for (c, v) in s.iter_mut().enumerate() {
+                    *v += row[x * 3 + c];
+                }
+            }
+        }
+        let (u, v) = chroma((s[0] + 2) / 4, (s[1] + 2) / 4, (s[2] + 2) / 4);
+        out[0] = u;
+        out[1] = v;
+    }
+}
 
 /// Draws a straight-alpha BGRA pointer image (`shape_w` pixels wide) over `region`, a `rw`×`rh`
 /// BGRA patch of the screen whose top-left is the shape's pixel (`ox`, `oy`).
@@ -26,6 +148,54 @@ mod tests {
 
     fn solid(w: usize, h: usize, bgra: [u8; 4]) -> Vec<u8> {
         bgra.iter().copied().cycle().take(w * h * 4).collect()
+    }
+
+    #[test]
+    fn nv12_of_white_black_and_red_is_bt709_limited() {
+        let mut out = Vec::new();
+        bgra_to_nv12(&solid(4, 2, [255, 255, 255, 255]), 16, (4, 2), (4, 2), &mut out);
+        assert_eq!(out.len(), 4 * 2 + 4);
+        assert!(out[..8].iter().all(|&y| y == 235), "{out:?}");
+        assert!(out[8..].iter().all(|&c| c == 128), "{out:?}");
+        bgra_to_nv12(&solid(4, 2, [0, 0, 0, 255]), 16, (4, 2), (4, 2), &mut out);
+        assert!(out[..8].iter().all(|&y| y == 16) && out[8..].iter().all(|&c| c == 128), "{out:?}");
+        // Pure red: Y 63, Cb 102, Cr 240 in BT.709 limited range.
+        bgra_to_nv12(&solid(2, 2, [0, 0, 255, 255]), 8, (2, 2), (2, 2), &mut out);
+        assert_eq!(out, [63, 63, 63, 63, 102, 240]);
+    }
+
+    #[test]
+    fn nv12_shrinks_by_averaging_and_honours_the_row_stride() {
+        // 4×2, padded to a 24-byte stride: left half black, right half white.
+        let mut src = vec![0xEEu8; 24 * 2];
+        for y in 0..2 {
+            for x in 0..4 {
+                let v = if x < 2 { 0 } else { 255 };
+                src[y * 24 + x * 4..][..4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let mut out = Vec::new();
+        bgra_to_nv12(&src, 24, (4, 2), (2, 2), &mut out);
+        assert_eq!(&out[..4], &[16, 235, 16, 235]);
+        // Shrunk to a single 2×1-averaged column pair: mid grey.
+        bgra_to_nv12(&src, 24, (4, 2), (2, 1), &mut out);
+        assert_eq!(&out[..2], &[16, 235]);
+        bgra_to_nv12(&src, 24, (4, 2), (1, 1), &mut out);
+        assert_eq!(out[0], luma(128, 128, 128));
+    }
+
+    #[test]
+    fn rotation_matches_the_video_processor() {
+        // 2×1: red, blue. A quarter turn clockwise puts red on top.
+        let src = [0, 0, 255, 255, 255, 0, 0, 255];
+        let (r, w, h) = rotate_bgra(&src, 8, (2, 1), 1);
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(r, [0, 0, 255, 255, 255, 0, 0, 255]);
+        let (r, _, _) = rotate_bgra(&src, 8, (2, 1), 2);
+        assert_eq!(r, [255, 0, 0, 255, 0, 0, 255, 255]);
+        let (r, w, h) = rotate_bgra(&src, 8, (2, 1), 3);
+        assert_eq!((w, h), (1, 2));
+        assert_eq!(r, [255, 0, 0, 255, 0, 0, 255, 255]);
     }
 
     #[test]

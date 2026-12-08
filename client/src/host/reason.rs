@@ -65,26 +65,26 @@ pub fn duplication(e: windows::core::Error) -> anyhow::Error {
     }
 }
 
-/// No D3D11 device with video support on the monitor's adapter.
+/// Not even a plain D3D11 device on the monitor's adapter (without a GPU video processor the
+/// CPU converts, so this is only when Direct3D 11 itself is unavailable).
 pub fn no_gpu(adapter: &str, e: &anyhow::Error) -> anyhow::Error {
     err(format!(
-        "对方电脑的显卡（{adapter}）用不了 Direct3D 11 视频处理（{e:#}）：uulan 被控端要用显卡来抓屏和编码，\
-         显卡驱动没装好、没有显卡的电脑或虚拟机都不行；装好显卡驱动再试"
+        "对方电脑的显示适配器（{adapter}）连 Direct3D 11 都打不开（{e:#}），uulan 抓不了屏：\
+         装好或更新显卡驱动再试"
     ))
 }
 
-pub const NO_ENCODER: &str = "对方电脑没有可用的硬件视频编码器：uulan 被控端目前要用显卡（NVIDIA、AMD 或 Intel 核显）来编码，\
-     没有显卡的电脑、虚拟机，或显卡驱动没装好时用不了";
+pub const NO_ENCODER: &str = "对方电脑上没有能用的视频编码器：没有显卡的硬件编码器，Windows 自带的 H.264 软件编码器也打不开\
+     （精简版或 N 版 Windows 会缺这个组件）；在那台电脑上装「媒体功能包」（Media Feature Pack）后再试";
 
 pub fn encoders_failed(details: &str) -> anyhow::Error {
     err(format!(
-        "对方电脑的硬件视频编码器打不开（{details}）：可能被其他录屏、直播或远程软件占满了，或显卡驱动有问题；\
-         关掉那些软件或更新显卡驱动再试"
+        "对方电脑的硬件视频编码器打不开（{details}），换用软件编码也失败了：硬件编码器可能被其他录屏、直播或远程软件占满了，\
+         或显卡驱动有问题；关掉那些软件或更新显卡驱动再试"
     ))
 }
 
-pub const NO_DISPLAY: &str = "对方电脑没有能抓的显示器：显示器关了或没接好；没有显卡的电脑和虚拟机上，\
-     Windows 只有软件渲染的显示适配器，uulan 抓不了它的画面";
+pub const NO_DISPLAY: &str = "对方电脑没有能抓的显示器：显示器关了、没接好，或 Windows 里没有在用的显示输出";
 
 pub const NO_MEDIA_FEATURES: &str =
     "对方电脑的 Windows 缺少媒体功能（N / KN 版系统）：在那台电脑上装「媒体功能包」（Media Feature Pack）后才能被控";

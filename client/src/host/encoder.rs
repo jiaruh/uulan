@@ -1,6 +1,9 @@
 //! Hardware H.264/HEVC encoding through the GPU vendor's Media Foundation encoder (NVENC, AMF,
 //! Quick Sync), fed with NV12 textures straight from the capture device.
 //!
+//! Without one (no graphics driver, VMs, or all of them busy) the Windows software H.264 encoder
+//! takes NV12 pictures in memory instead (`submit_nv12`); UULAN_SOFTWARE_ENCODE=1 forces it.
+//!
 //! These encoders are asynchronous MFTs: they ask for input (METransformNeedInput) and announce
 //! output (METransformHaveOutput) through events. An event thread pulls the output; the capture
 //! thread only submits a frame when the encoder has asked for one, so it always gets the newest
@@ -72,6 +75,23 @@ struct Inner {
 enum Backend {
     Nvenc(super::nvenc::NvencEncoder),
     Mft(MftEncoder),
+    Soft(SoftEncoder),
+}
+
+/// A synchronous software MFT (the Microsoft H.264 encoder): each picture is encoded on the
+/// capture thread inside `submit_nv12`.
+struct SoftEncoder {
+    mft: Com<IMFTransform>,
+    codec: Option<Com<ICodecAPI>>,
+    activate: Com<IMFActivate>,
+    provides_samples: bool,
+    out_bytes: u32,
+    frame_dur: AtomicI64,
+    force_key: AtomicBool,
+    last_time: AtomicI64,
+    next_id: Arc<AtomicU32>,
+    out: Output,
+    stats: Arc<EncStats>,
 }
 
 struct MftEncoder {
@@ -90,6 +110,8 @@ pub struct Encoder {
     pub height: u32,
     pub hevc: bool,
     pub chroma_444: bool,
+    /// The software encoder: give it `submit_nv12` pictures from Capture::convert_cpu.
+    pub software: bool,
     pub name: String,
 }
 
@@ -106,12 +128,25 @@ fn force_nvenc() -> bool {
     env_on("UULAN_NVENC")
 }
 
+/// CPU conversion and the software encoder even with a GPU (to try what PCs without one get).
+pub fn software_forced() -> bool {
+    env_on("UULAN_SOFTWARE_ENCODE")
+}
+
 unsafe fn enum_hw(subtype: GUID) -> Vec<IMFActivate> {
+    enum_mft(subtype, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
+}
+
+/// Software (synchronous) encoders, the Microsoft H.264 encoder among them.
+unsafe fn enum_sw(subtype: GUID) -> Vec<IMFActivate> {
+    enum_mft(subtype, MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_LOCALMFT | MFT_ENUM_FLAG_SORTANDFILTER)
+}
+
+unsafe fn enum_mft(subtype: GUID, flags: MFT_ENUM_FLAG) -> Vec<IMFActivate> {
     let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: MFVideoFormat_NV12 };
     let output = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: subtype };
     let mut list: *mut Option<IMFActivate> = std::ptr::null_mut();
     let mut n = 0u32;
-    let flags = MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER;
     if MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, flags, Some(&input), Some(&output), &mut list, &mut n).is_err()
         || list.is_null()
     {
@@ -145,6 +180,9 @@ pub fn describe() -> Vec<String> {
                     attr_string(&a, &MFT_ENUM_HARDWARE_VENDOR_ID_Attribute)
                 ));
             }
+        }
+        for a in enum_sw(MFVideoFormat_H264) {
+            out.push(format!("H.264 software: {}", attr_string(&a, &MFT_FRIENDLY_NAME_Attribute)));
         }
     }
     out
@@ -231,6 +269,45 @@ unsafe fn setup(
     Ok(mft)
 }
 
+/// Opens a software H.264 encoder: synchronous, NV12 in system memory.
+unsafe fn setup_sw(a: &IMFActivate, w: u32, h: u32, fps: u32, kbps: u32) -> Result<IMFTransform> {
+    let mft: IMFTransform = a.ActivateObject()?;
+    let r = (|| -> Result<()> {
+        if let Ok(attrs) = mft.GetAttributes() {
+            let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+        }
+        let codec: Option<ICodecAPI> = mft.cast().ok();
+        let tune = |c: &ICodecAPI| {
+            configure(c, fps, kbps);
+            // As fast as it goes: the CPU also captures and converts every picture.
+            let _ = c.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(0u32));
+        };
+        if let Some(c) = &codec {
+            tune(c);
+        }
+        // The output type goes first with this encoder.
+        let ot = video_type(&MFVideoFormat_H264, w, h, fps)?;
+        ot.SetUINT32(&MF_MT_AVG_BITRATE, kbps.saturating_mul(1000))?;
+        // Baseline: CAVLC and no B-frames, the least CPU per picture.
+        ot.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32)?;
+        mft.SetOutputType(0, &ot, 0).context("SetOutputType")?;
+        let it = video_type(&MFVideoFormat_NV12, w, h, fps)?;
+        let _ = it.SetUINT32(&MF_MT_DEFAULT_STRIDE, w);
+        mft.SetInputType(0, &it, 0).context("SetInputType (NV12)")?;
+        if let Some(c) = &codec {
+            tune(c);
+        }
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+        mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
+        Ok(())
+    })();
+    if let Err(e) = r {
+        let _ = a.ShutdownObject();
+        return Err(e);
+    }
+    Ok(mft)
+}
+
 impl Encoder {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -242,10 +319,14 @@ impl Encoder {
         kbps: u32,
         want_hevc: bool,
         want_444: bool,
+        software: bool,
         next_id: Arc<AtomicU32>,
         out: Output,
         stats: Arc<EncStats>,
     ) -> Result<Encoder> {
+        if software || software_forced() {
+            return Self::software(w, h, fps, kbps, next_id, out, stats);
+        }
         // The native NVENC session is only used where the MFT can't go: 4:4:4. Plain 4:2:0 stays
         // on the MFT, whose latency is measured (UULAN_NVENC=1 to compare).
         if vendor == 0x10DE && (want_444 || force_nvenc()) && !force_mft() {
@@ -275,6 +356,7 @@ impl Encoder {
                         height: h,
                         hevc,
                         chroma_444,
+                        software: false,
                         name,
                     });
                 }
@@ -304,10 +386,72 @@ impl Encoder {
                     }
                 }
             }
-            if errors.is_empty() {
-                return Err(super::reason::err(super::reason::NO_ENCODER));
+            // Better a slow picture than none: the CPU encodes (Capture::convert_cpu feeds it).
+            let hw = if errors.is_empty() { "none installed".to_string() } else { errors.join("; ") };
+            super::log(format!("no hardware encoder ({hw}): using the software H.264 encoder"));
+            Self::software(w, h, fps, kbps, next_id, out, stats).map_err(|e| {
+                super::log(format!("software encoder: {e:#}"));
+                if errors.is_empty() {
+                    super::reason::err(super::reason::NO_ENCODER)
+                } else {
+                    super::reason::encoders_failed(&errors.join("; "))
+                }
+            })
+        }
+    }
+
+    fn software(
+        w: u32,
+        h: u32,
+        fps: u32,
+        kbps: u32,
+        next_id: Arc<AtomicU32>,
+        out: Output,
+        stats: Arc<EncStats>,
+    ) -> Result<Encoder> {
+        unsafe {
+            let mut errors = Vec::new();
+            for a in enum_sw(MFVideoFormat_H264) {
+                let name = attr_string(&a, &MFT_FRIENDLY_NAME_Attribute);
+                let mft = match setup_sw(&a, w, h, fps, kbps) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        errors.push(format!("{name}: {e:#}"));
+                        continue;
+                    }
+                };
+                let info = mft.GetOutputStreamInfo(0)?;
+                let provides = (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0) as u32;
+                let codec = mft.cast::<ICodecAPI>().ok().map(Com);
+                let soft = SoftEncoder {
+                    mft: Com(mft),
+                    codec,
+                    activate: Com(a),
+                    provides_samples: info.dwFlags & provides != 0,
+                    out_bytes: info.cbSize.max(w * h * 3 / 2),
+                    frame_dur: AtomicI64::new(10_000_000 / fps.max(1) as i64),
+                    force_key: AtomicBool::new(true),
+                    last_time: AtomicI64::new(0),
+                    next_id,
+                    out,
+                    stats,
+                };
+                let name = format!("{} (软件编码)", if name.is_empty() { "H.264" } else { &name });
+                super::log(format!("encoder: {name} H.264 {w}x{h}@{fps}"));
+                return Ok(Encoder {
+                    backend: Backend::Soft(soft),
+                    width: w,
+                    height: h,
+                    hevc: false,
+                    chroma_444: false,
+                    software: true,
+                    name,
+                });
             }
-            Err(super::reason::encoders_failed(&errors.join("; ")))
+            if errors.is_empty() {
+                bail!("no software H.264 encoder installed");
+            }
+            bail!("{}", errors.join("; "))
         }
     }
 
@@ -370,6 +514,7 @@ impl Encoder {
             height: h,
             hevc,
             chroma_444: false,
+            software: false,
             name,
         };
         // On failure the encoder is dropped here, which shuts the MFT down properly.
@@ -385,7 +530,7 @@ impl Encoder {
     /// Waits until the encoder asks for a frame.
     pub fn wait_ready(&self, d: Duration) -> bool {
         match &self.backend {
-            Backend::Nvenc(_) => true,
+            Backend::Nvenc(_) | Backend::Soft(_) => true,
             Backend::Mft(m) => {
                 let c = m.inner.credit.lock().unwrap();
                 if *c > 0 {
@@ -401,6 +546,7 @@ impl Encoder {
         match &self.backend {
             Backend::Nvenc(n) => n.request_keyframe(),
             Backend::Mft(m) => m.inner.force_key.store(true, Relaxed),
+            Backend::Soft(s) => s.force_key.store(true, Relaxed),
         }
     }
 
@@ -415,6 +561,22 @@ impl Encoder {
                     }
                 }
             }
+            Backend::Soft(s) => {
+                s.frame_dur.store(10_000_000 / fps.max(1) as i64, Relaxed);
+                if let Some(c) = &s.codec {
+                    unsafe {
+                        let _ = c.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &VARIANT::from(kbps.saturating_mul(1000)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Encodes an NV12 picture in memory (the software encoder; see `software`).
+    pub fn submit_nv12(&self, nv12: &[u8], capture_us: u64) -> Result<()> {
+        match &self.backend {
+            Backend::Soft(s) => unsafe { s.encode(nv12, capture_us) },
+            _ => bail!("the hardware encoder takes GPU textures"),
         }
     }
 
@@ -422,6 +584,7 @@ impl Encoder {
         let inner = match &self.backend {
             Backend::Nvenc(n) => return n.submit(tex, capture_us),
             Backend::Mft(m) => &m.inner,
+            Backend::Soft(_) => bail!("the software encoder takes NV12 pictures in memory"),
         };
         unsafe {
             let buf = MFCreateDXGISurfaceBuffer(&ID3D11Texture2D::IID, tex, 0, BOOL(0))?;
@@ -552,6 +715,127 @@ fn event_loop(inner: &Inner, gen: &IMFMediaEventGenerator) {
     }
 }
 
+/// An encoded sample's Annex-B bytes (with the parameter sets in front of keyframes), whether it
+/// is a keyframe, and its sample time. None when empty.
+unsafe fn read_sample(mft: &IMFTransform, s: &IMFSample, hevc: bool) -> Result<Option<(Vec<u8>, bool, i64)>> {
+    let t = s.GetSampleTime().unwrap_or(0);
+    let buf = s.ConvertToContiguousBuffer()?;
+    let mut p: *mut u8 = std::ptr::null_mut();
+    let mut len = 0u32;
+    buf.Lock(&mut p, None, Some(&mut len))?;
+    let mut data = std::slice::from_raw_parts(p, len as usize).to_vec();
+    let _ = buf.Unlock();
+    if data.is_empty() {
+        return Ok(None);
+    }
+    let key = s.GetUINT32(&MFSampleExtension_CleanPoint).map(|v| v != 0).unwrap_or(false)
+        || nal_types(&data, hevc).any(|n| if hevc { (16..=21).contains(&n) } else { n == 5 });
+    if key && !nal_types(&data, hevc).any(|n| if hevc { n == 33 } else { n == 7 }) {
+        // The client needs the parameter sets in every keyframe.
+        if let Ok(ty) = mft.GetOutputCurrentType(0) {
+            if let Ok(n) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
+                let mut hdr = vec![0u8; n as usize];
+                if ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut hdr, None).is_ok() {
+                    hdr.extend_from_slice(&data);
+                    data = hdr;
+                }
+            }
+        }
+    }
+    Ok(Some((data, key, t)))
+}
+
+impl SoftEncoder {
+    unsafe fn encode(&self, nv12: &[u8], capture_us: u64) -> Result<()> {
+        let buf = MFCreateMemoryBuffer(nv12.len() as u32)?;
+        let mut p: *mut u8 = std::ptr::null_mut();
+        buf.Lock(&mut p, None, None)?;
+        std::ptr::copy_nonoverlapping(nv12.as_ptr(), p, nv12.len());
+        let _ = buf.Unlock();
+        buf.SetCurrentLength(nv12.len() as u32)?;
+        let s = MFCreateSample()?;
+        s.AddBuffer(&buf)?;
+        // Sample time carries the capture time (100 ns units) through the encoder; keep it increasing.
+        let mut t = capture_us as i64 * 10;
+        let last = self.last_time.load(Relaxed);
+        if t <= last {
+            t = last + 1;
+        }
+        self.last_time.store(t, Relaxed);
+        s.SetSampleTime(t)?;
+        s.SetSampleDuration(self.frame_dur.load(Relaxed))?;
+        if self.force_key.swap(false, Relaxed) {
+            if let Some(c) = &self.codec {
+                let _ = c.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &VARIANT::from(1u32));
+            }
+        }
+        let started = now_us();
+        match self.mft.ProcessInput(0, &s, 0) {
+            Err(e) if e.code() == MF_E_NOTACCEPTING => {
+                self.pull_all(started)?;
+                self.mft.ProcessInput(0, &s, 0).context("encoder ProcessInput")?;
+            }
+            r => r.context("encoder ProcessInput")?,
+        }
+        self.pull_all(started)
+    }
+
+    /// Takes every encoded picture the encoder has.
+    unsafe fn pull_all(&self, started: u64) -> Result<()> {
+        // One picture in gives one out in low-latency mode; the bound only guards against a
+        // misbehaving encoder that never says it needs more input.
+        for _ in 0..16 {
+            let sample = if self.provides_samples {
+                None
+            } else {
+                let s = MFCreateSample()?;
+                s.AddBuffer(&MFCreateMemoryBuffer(self.out_bytes)?)?;
+                Some(s)
+            };
+            let mut out = [MFT_OUTPUT_DATA_BUFFER {
+                dwStreamID: 0,
+                pSample: ManuallyDrop::new(sample),
+                dwStatus: 0,
+                pEvents: ManuallyDrop::new(None),
+            }];
+            let mut status = 0u32;
+            let r = self.mft.ProcessOutput(0, &mut out, &mut status);
+            let sample = ManuallyDrop::take(&mut out[0].pSample);
+            drop(ManuallyDrop::take(&mut out[0].pEvents));
+            match r {
+                Ok(()) => {}
+                Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => return Ok(()),
+                Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                    let t = self.mft.GetOutputAvailableType(0, 0)?;
+                    self.mft.SetOutputType(0, &t, 0)?;
+                    continue;
+                }
+                Err(e) => return Err(e).context("ProcessOutput"),
+            }
+            let Some(s) = sample else { continue };
+            let Some((data, key, t)) = read_sample(&self.mft, &s, false)? else { continue };
+            self.stats.frames.fetch_add(1, Relaxed);
+            if key {
+                self.stats.keyframes.fetch_add(1, Relaxed);
+            }
+            self.stats.encode_us_sum.fetch_add(now_us().saturating_sub(started), Relaxed);
+            let id = self.next_id.fetch_add(1, Relaxed);
+            (self.out)(Encoded { data, key, capture_us: (t / 10).max(0) as u64, id });
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SoftEncoder {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = self.mft.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
+            let _ = self.activate.ShutdownObject();
+        }
+    }
+}
+
 /// NAL unit types in an Annex-B access unit.
 fn nal_types(d: &[u8], hevc: bool) -> impl Iterator<Item = u8> + '_ {
     let mut i = 0usize;
@@ -604,31 +888,7 @@ impl Inner {
         if self.draining.load(Relaxed) {
             return Ok(()); // the session moved on: no frame ids for what the old encoder held
         }
-        let t = s.GetSampleTime().unwrap_or(0);
-        let buf = s.ConvertToContiguousBuffer()?;
-        let mut p: *mut u8 = std::ptr::null_mut();
-        let mut len = 0u32;
-        buf.Lock(&mut p, None, Some(&mut len))?;
-        let mut data = std::slice::from_raw_parts(p, len as usize).to_vec();
-        let _ = buf.Unlock();
-        if data.is_empty() {
-            return Ok(());
-        }
-        let hevc = self.hevc;
-        let key = s.GetUINT32(&MFSampleExtension_CleanPoint).map(|v| v != 0).unwrap_or(false)
-            || nal_types(&data, hevc).any(|n| if hevc { (16..=21).contains(&n) } else { n == 5 });
-        if key && !nal_types(&data, hevc).any(|n| if hevc { n == 33 } else { n == 7 }) {
-            // The client needs the parameter sets in every keyframe.
-            if let Ok(ty) = self.mft.GetOutputCurrentType(0) {
-                if let Ok(n) = ty.GetBlobSize(&MF_MT_MPEG_SEQUENCE_HEADER) {
-                    let mut hdr = vec![0u8; n as usize];
-                    if ty.GetBlob(&MF_MT_MPEG_SEQUENCE_HEADER, &mut hdr, None).is_ok() {
-                        hdr.extend_from_slice(&data);
-                        data = hdr;
-                    }
-                }
-            }
-        }
+        let Some((data, key, t)) = read_sample(&self.mft, &s, self.hevc)? else { return Ok(()) };
         let done = now_us();
         let submitted = {
             let mut q = self.submits.lock().unwrap();

@@ -220,6 +220,16 @@ fn window_size(native: (u32, u32), base: (u32, u32), viewport: Option<(u32, u32)
     (w.min(base.0), h.min(base.1))
 }
 
+/// At most about 1920×1080 worth of pixels, same shape (for `fit`): what the CPU path can keep up with.
+fn software_cap(size: (u32, u32)) -> (u32, u32) {
+    let (area, max) = (size.0 as f64 * size.1 as f64, 1920.0 * 1080.0);
+    if area <= max {
+        return size;
+    }
+    let k = (max / area).sqrt();
+    ((size.0 as f64 * k) as u32, (size.1 as f64 * k) as u32)
+}
+
 /// The controller's bitrate is for the full session size; a smaller stream needs less
 /// (sqrt: smaller pictures get more bits per pixel, so text stays crisp).
 fn effective_kbps(kbps: u32, base: (u32, u32), cur: (u32, u32)) -> u32 {
@@ -677,30 +687,44 @@ fn video_main(
         let mut cap = Capture::new(&display)?;
         cap.cursor_in_video = cursor_in_video;
         let t1 = Instant::now();
-        let base = fit(cap.native, req);
-        // The viewer's window if it told us in Hello, else the full session size.
-        let vp = *ctl.viewport.lock().unwrap();
-        let size = if vp.is_some() { window_size(cap.native, base, vp) } else { base };
-        let (fps, kbps) = (ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed));
-        let mut want_444 = hevc && want_444;
-        if want_444 && !cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, size) {
-            log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
-            want_444 = false;
+        let mut software = cap.software;
+        loop {
+            let mut base = fit(cap.native, req);
+            if software {
+                // The CPU converts and encodes every picture: keep it to about 1080p.
+                base = fit(cap.native, software_cap(base));
+            }
+            // The viewer's window if it told us in Hello, else the full session size.
+            let vp = *ctl.viewport.lock().unwrap();
+            let size = if vp.is_some() { window_size(cap.native, base, vp) } else { base };
+            let (fps, kbps) = (ctl.fps.load(Relaxed), ctl.kbps.load(Relaxed));
+            let mut want_444 = hevc && want_444;
+            if want_444 && !cap.can_output(windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_AYUV, size) {
+                log("4:4:4: the GPU can't convert the desktop to AYUV, streaming 4:2:0");
+                want_444 = false;
+            }
+            let enc = Encoder::new(
+                &cap.device,
+                cap.vendor,
+                size.0,
+                size.1,
+                fps,
+                effective_kbps(kbps, base, size),
+                hevc,
+                want_444,
+                software,
+                next_id.clone(),
+                out.clone(),
+                ctl.enc_stats.clone(),
+            )?;
+            // No hardware encoder opened and the CPU took over: at about 1080p, not the full size.
+            if enc.software && !software && fit(cap.native, software_cap(base)) != base {
+                drop(enc);
+                software = true;
+                continue;
+            }
+            return Ok((cap, enc, base, size, [(t1 - t0).as_millis(), t1.elapsed().as_millis()]));
         }
-        let enc = Encoder::new(
-            &cap.device,
-            cap.vendor,
-            size.0,
-            size.1,
-            fps,
-            effective_kbps(kbps, base, size),
-            hevc,
-            want_444,
-            next_id.clone(),
-            out.clone(),
-            ctl.enc_stats.clone(),
-        )?;
-        Ok((cap, enc, base, size, [(t1 - t0).as_millis(), t1.elapsed().as_millis()]))
     };
     let (mut cap, enc, base, size, ms) = match setup() {
         Ok(x) => x,
@@ -761,7 +785,8 @@ fn video_loop(
     let mut cold_snapshot_tried = false;
     let mut secure_desktop = false;
     while !ctl.stop.load(Relaxed) {
-        let (hevc, chroma_444) = enc_slot.as_ref().map_or((false, false), |e| (e.hevc, e.chroma_444));
+        let (hevc, chroma_444, software) =
+            enc_slot.as_ref().map_or((false, false, cap.software), |e| (e.hevc, e.chroma_444, e.software || cap.software));
         // Window-sized stream: re-create the encoder at the new size, continuing the frame ids.
         if ctl.viewport_changed.load(Relaxed) && last_resize.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
             ctl.viewport_changed.store(false, Relaxed);
@@ -782,6 +807,7 @@ fn video_loop(
                     kbps,
                     hevc,
                     chroma_444,
+                    software,
                     next_id.clone(),
                     out.clone(),
                     ctl.enc_stats.clone(),
@@ -870,11 +896,14 @@ fn video_loop(
         }
         if let Some(t) = pending {
             if Instant::now() >= next_due && enc.wait_ready(Duration::from_millis(2)) {
-                let tex = match cap.convert(cur.0, cur.1, enc.chroma_444) {
-                    Ok(tex) => tex,
+                // No GPU video processor or encoder: the CPU converts, the software MFT encodes.
+                let converted = if enc.software { None } else { Some(cap.convert(cur.0, cur.1, enc.chroma_444)) };
+                let tex = match converted {
+                    None => None,
+                    Some(Ok(tex)) => Some(tex),
                     // 4:4:4 conversion failed after all: carry on in 4:2:0 (the viewer follows the
                     // SPS of the next keyframe) rather than ending the session.
-                    Err(e) if enc.chroma_444 => {
+                    Some(Err(e)) if enc.chroma_444 => {
                         log(format!("4:4:4: conversion failed ({e:#}), switching to 4:2:0"));
                         *enc_slot = None;
                         let kbps = effective_kbps(ctl.kbps.load(Relaxed), base, cur);
@@ -887,15 +916,19 @@ fn video_loop(
                             kbps,
                             hevc,
                             false,
+                            software,
                             next_id.clone(),
                             out.clone(),
                             ctl.enc_stats.clone(),
                         )?);
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Some(Err(e)) => return Err(e),
                 };
-                enc.submit(&tex, t)?;
+                match tex {
+                    Some(tex) => enc.submit(&tex, t)?,
+                    None => enc.submit_nv12(cap.convert_cpu(cur.0, cur.1)?, t)?,
+                }
                 pending = None;
                 let slack = (interval / 8).min(Duration::from_millis(2));
                 next_due = Instant::now() + interval - slack;
@@ -947,5 +980,10 @@ mod tests {
         assert_eq!(fit((2560, 1440), (1920, 1080)), (1920, 1080));
         assert_eq!(fit((2560, 1600), (1920, 1080)), (1728, 1080));
         assert_eq!(window_size((2560, 1440), (2560, 1440), Some((1280, 800))), (1280, 720));
+        // The CPU path keeps to about 1080p, same shape.
+        assert_eq!(software_cap((1280, 800)), (1280, 800));
+        assert_eq!(fit((3840, 2160), software_cap((3840, 2160))), (1920, 1080));
+        let (w, h) = fit((2560, 1600), software_cap((2560, 1600)));
+        assert!(w * h <= 1920 * 1080 && w.abs_diff(h * 16 / 10) <= 2, "{w}x{h}");
     }
 }
