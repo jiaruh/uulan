@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
+import android.hardware.display.DisplayManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Environment
@@ -11,6 +12,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import android.view.Display
 import com.uulan.app.input.Keys
 import com.uulan.app.media.AudioPlayer
 import com.uulan.app.media.DeviceCodecSummary
@@ -423,6 +425,11 @@ class SessionEngine private constructor(context: Context) {
             put("display_id", displayId)
             put("viewport_w", viewportW)
             put("viewport_h", viewportH)
+            localScreen()?.let { (w, h, scale) ->
+                put("screen_w", w)
+                put("screen_h", h)
+                put("screen_scale", scale)
+            }
         }
         val handle = UulanNative.netConnect(merged.toString())
         val infoRaw = UulanNative.netInfo(handle)
@@ -433,6 +440,20 @@ class SessionEngine private constructor(context: Context) {
         }
         handle to info
     }
+
+    /**
+     * This phone's screen for Hello: physical pixels, landscape (sessions are watched sideways),
+     * and its density in percent. A Mac host with no display of its own makes a virtual one
+     * this size.
+     */
+    private fun localScreen(): Triple<Int, Int, Int>? = runCatching {
+        val dm = appContext.getSystemService(Context.DISPLAY_SERVICE) as DisplayManager
+        val display = dm.getDisplay(Display.DEFAULT_DISPLAY) ?: return@runCatching null
+        val mode = display.mode
+        val (w, h) = maxOf(mode.physicalWidth, mode.physicalHeight) to minOf(mode.physicalWidth, mode.physicalHeight)
+        val scale = (appContext.resources.displayMetrics.density * 100).toInt().coerceAtLeast(100)
+        if (w > 0 && h > 0) Triple(w, h, scale) else null
+    }.getOrNull()
 
     private fun installSession(
         handle: Long,

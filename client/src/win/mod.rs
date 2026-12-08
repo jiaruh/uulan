@@ -683,7 +683,10 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
         error: None,
     };
     req.resolve_native();
-    log_crumb(&format!("connect_start {}:{}", req.addr, req.port));
+    if req.screen.is_none() {
+        req.screen = window::session_screen(&req);
+    }
+    log_crumb(&format!("connect_start {}:{} screen {:?}", req.addr, req.port, req.screen));
     let client = match crate::net::connect(&req.addr, req.port, &req.params(false)) {
         Ok(c) => c,
         Err(e) => {

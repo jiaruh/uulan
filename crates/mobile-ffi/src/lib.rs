@@ -354,6 +354,10 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
         password: v["password"].as_str().unwrap_or_default().to_string(),
         swap_ctrl_cmd: flag("swap_ctrl_cmd"),
         viewport: (vw > 0 && vh > 0).then_some((vw, vh)),
+        screen: {
+            let (sw, sh) = (int("screen_w", 0) as u16, int("screen_h", 0) as u16);
+            (sw > 0 && sh > 0).then_some((sw, sh, int("screen_scale", 100) as u16))
+        },
     };
     let c = net::connect(&host, port, &p).map_err(|e| format!("{e:#}"))?;
     #[cfg(unix)]

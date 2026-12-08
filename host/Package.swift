@@ -15,6 +15,12 @@ let package = Package(
     targets: [
         // The C interface of the Rust functions Swift calls (crates/mobile-ffi, client/src/mac).
         .target(name: "CUulan", path: "Sources/CUulan"),
+        // CoreGraphics' private virtual display, for a Mac host with no display (VirtualScreen.swift).
+        .target(
+            name: "CVirtualDisplay",
+            path: "Sources/CVirtualDisplay",
+            linkerSettings: [.linkedFramework("CoreGraphics"), .linkedFramework("Foundation")]
+        ),
         .target(
             name: "UulanAppleCore",
             dependencies: [
@@ -30,7 +36,7 @@ let package = Package(
         ),
         .target(
             name: "UulanMac",
-            dependencies: ["CUulan", "UulanAppleCore"],
+            dependencies: ["CUulan", "CVirtualDisplay", "UulanAppleCore"],
             path: "Sources/UulanMac",
             linkerSettings: [
                 .linkedFramework("ScreenCaptureKit"),

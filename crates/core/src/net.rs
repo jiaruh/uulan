@@ -39,6 +39,9 @@ pub struct Params {
     /// The window's video area in physical pixels, when the window already exists (an in-place
     /// reconnect): sent after the password so the host starts the stream at that size.
     pub viewport: Option<(u16, u16)>,
+    /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A Mac
+    /// host with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
+    pub screen: Option<(u16, u16, u16)>,
 }
 
 #[derive(Clone, Debug)]
@@ -824,17 +827,9 @@ const HELLO_ACK_TIMEOUT: &str = "等了 15 秒被控端还没有回应：对方�
 /// Closed without a HelloAck: hosts before the refusal reasons, or not uulan at all.
 const HELLO_ACK_CLOSED: &str = "被控端没有回应就断开了连接：对方的 uulan 可能太旧，请两边都更新到最新版后再试";
 
-pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
-    let addr = (host, port)
-        .to_socket_addrs()
-        .ok()
-        .and_then(|mut a| a.find(|a| a.is_ipv4()))
-        .ok_or_else(|| anyhow!(crate::session::host_not_found(host)))?;
-    // Shown to the user as is (every viewer).
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
-    tcp.set_nodelay(true)?;
-
+/// The Hello message. After the password, optional and in this order (older hosts stop reading
+/// early): the window's video area (0×0 = none), then the screen it is shown on.
+fn hello(p: &Params) -> Vec<u8> {
     let pw = p.password.as_bytes();
     let flags = if p.cursor_in_video { F_CURSOR_IN_VIDEO } else { 0 }
         | if p.audio { F_AUDIO } else { 0 }
@@ -853,10 +848,30 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         .u32(p.display_id)
         .u16(pw.len() as u16)
         .bytes(pw);
-    if let Some((vw, vh)) = p.viewport.filter(|v| v.0 > 0 && v.1 > 0) {
+    let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
+    let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
+    if viewport.is_some() || screen.is_some() {
+        let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    write_msg(&mut tcp, T_HELLO, &w.0)?;
+    if let Some((sw, sh, scale)) = screen {
+        w.u16(sw).u16(sh).u16(scale);
+    }
+    w.0
+}
+
+pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
+    let addr = (host, port)
+        .to_socket_addrs()
+        .ok()
+        .and_then(|mut a| a.find(|a| a.is_ipv4()))
+        .ok_or_else(|| anyhow!(crate::session::host_not_found(host)))?;
+    // Shown to the user as is (every viewer).
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
+    tcp.set_nodelay(true)?;
+
+    write_msg(&mut tcp, T_HELLO, &hello(p))?;
 
     let (body, early_events) = read_hello_ack(&mut tcp)?;
     let mut r = Reader::new(&body);
@@ -2047,7 +2062,28 @@ mod tests {
             password: "secret".into(),
             swap_ctrl_cmd: true,
             viewport: None,
+            screen: None,
         }
+    }
+
+    #[test]
+    fn hello_trailers() {
+        let mut p = test_params();
+        let base = hello(&p).len();
+        let tail = |p: &Params| {
+            let h = hello(p);
+            h[base..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()
+        };
+        assert!(tail(&p).is_empty(), "nothing after the password without a window or screen");
+        p.viewport = Some((1280, 720));
+        assert_eq!(tail(&p), [1280, 720]);
+        // The screen comes after the viewport; without a window, a 0×0 viewport keeps its place.
+        p.screen = Some((3840, 2160, 150));
+        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150]);
+        p.viewport = None;
+        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150]);
+        p.screen = Some((0, 0, 100));
+        assert!(tail(&p).is_empty());
     }
 
     fn hello_ack_payload() -> Vec<u8> {

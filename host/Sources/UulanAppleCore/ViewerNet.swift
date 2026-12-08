@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 #if os(macOS)
 import CUulan
 #endif
@@ -423,6 +424,27 @@ public final class ViewerSession {
     /// Optional platform hook invoked when a session starts (e.g. AWDL guard on macOS).
     /// Returns a cleanup closure invoked once when the session ends.
     public static var onSessionStarted: ((_ tcpFd: Int32, _ host: String) -> (() -> Void)?)?
+    /// The screen this device shows sessions on: physical pixels and scale in percent, sent in
+    /// Hello so a Mac host with no display of its own (monitor off or unplugged) makes a virtual
+    /// one this size. iOS sets it at launch from UIScreen; on macOS nil means the main display.
+    public static var localScreen: (width: Int, height: Int, scale: Int)?
+
+    private static func screenForHello() -> (width: Int, height: Int, scale: Int)? {
+        if let s = localScreen { return s }
+        #if os(macOS)
+        let id = CGMainDisplayID()
+        guard let cur = CGDisplayCopyDisplayMode(id), cur.width > 0 else { return nil }
+        // The panel's own pixels: a scaled mode ("looks like 2560x1440" on a 4K panel) renders
+        // at another size and resamples.
+        let opts = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
+        let modes = (CGDisplayCopyAllDisplayModes(id, opts) as? [CGDisplayMode]) ?? []
+        let native = modes.first { $0.ioFlags & 0x0200_0000 != 0 }  // kDisplayModeNativeFlag
+        let (w, h) = native.map { ($0.pixelWidth, $0.pixelHeight) } ?? (cur.pixelWidth, cur.pixelHeight)
+        return (w, h, w * 100 / cur.width)
+        #else
+        return nil
+        #endif
+    }
 
     public let params: ViewerParams
     public let info: ViewerInfo
@@ -466,6 +488,11 @@ public final class ViewerSession {
         if let v = p.viewport, v.width > 0, v.height > 0 {
             req["viewport_w"] = v.width
             req["viewport_h"] = v.height
+        }
+        if let sc = screenForHello(), sc.width > 0, sc.height > 0 {
+            req["screen_w"] = sc.width
+            req["screen_h"] = sc.height
+            req["screen_scale"] = max(100, sc.scale)
         }
         guard let data = try? JSONSerialization.data(withJSONObject: req),
               let json = String(data: data, encoding: .utf8) else { throw ViewerError("参数无效") }

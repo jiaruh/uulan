@@ -45,6 +45,9 @@ usage: uulan                      open the main window
   --bitrate KBPS      video bitrate (default: from the quality preset)
   --codec auto|h264|hevc
   --display ID        host display id (default: main display)
+  --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
+                      one the window opens on): a host with no monitor of its own makes a
+                      virtual one this size
   --no-audio          don't stream the Mac's sound
   --no-clipboard      don't sync the clipboard
   --cursor-in-video   draw the Mac cursor into the video instead of locally
@@ -91,6 +94,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
     let mut port = proto::DEFAULT_PORT;
     let mut password = None;
     let mut display = None;
+    let mut screen = None;
     let (mut w, mut h) = (None, None);
     let mut bitrate = None;
     let mut headless = !cfg!(any(windows, target_os = "macos"));
@@ -143,6 +147,12 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
                 }
             }
             "--display" => display = Some(val("--display")?.parse::<u32>()?),
+            "--screen" => {
+                let v = val("--screen")?;
+                let (size, pct) = v.split_once('@').unwrap_or((&v, "100"));
+                let (sw, sh) = size.split_once(['x', 'X', '*']).context("--screen WxH[@PCT]")?;
+                screen = Some((sw.parse()?, sh.parse()?, pct.trim_end_matches('%').parse()?));
+            }
             "--no-audio" => s.audio = false,
             "--no-clipboard" => s.clipboard = false,
             "--cursor-in-video" => s.cursor_in_video = true,
@@ -193,6 +203,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             hevc_available: hevc_available(),
             size_override,
             bitrate_override: bitrate,
+            screen,
         },
         headless,
         dump,

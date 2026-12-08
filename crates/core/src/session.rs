@@ -19,6 +19,8 @@ pub struct SessionRequest {
     /// Command-line overrides; cleared as soon as the user picks a preset in the session menu.
     pub size_override: Option<(u16, u16)>,
     pub bitrate_override: Option<u32>,
+    /// The screen the session window opens on (net::Params::screen), filled in by the platform.
+    pub screen: Option<(u16, u16, u16)>,
 }
 
 /// T_SECURE_DESKTOP: what the viewer shows while the host can't capture its lock screen.
@@ -131,6 +133,7 @@ impl SessionRequest {
         if let Some(b) = self.bitrate_override {
             p.bitrate_kbps = b;
         }
+        p.screen = self.screen;
         // Game mode moves the Mac pointer relatively; without a local cursor the user
         // would not see it, so draw it into the video.
         p.cursor_in_video |= game_mode;
@@ -227,6 +230,7 @@ mod tests {
             password: "123456".into(),
             swap_ctrl_cmd: false,
             viewport: None,
+            screen: None,
         };
         let e = connect("127.0.0.1", port, &p).err().expect("connect should fail");
         host.join().unwrap();

@@ -257,6 +257,8 @@ final class Session {
     private var announcedLocalFiles = false
     private var awdl: AwdlGuard.Hold?
     private var awake: DisplayAwake?
+    /// Holds a VirtualScreen.acquire (released in stop).
+    private var holdsVirtualScreen = false
 
     // Session metadata for status updates & telemetry.
     private var telemetryEnabled = false
@@ -354,6 +356,13 @@ final class Session {
             log("malformed Hello: rejected")
             sendAck(status: 3, reason: ViewerReason.badHello); return
         }
+        // Trailers (older viewers stop before either): the window's viewport (u16 w, h; 0x0 = none;
+        // not used here), then the viewer's screen (u16 w, h, scale in percent).
+        _ = r.u16(); _ = r.u16()
+        var viewerScreen: (Int, Int, Int)?
+        if let sw = r.u16(), let sh = r.u16(), let sc = r.u16(), sw > 0, sh > 0 {
+            viewerScreen = (Int(sw), Int(sh), Int(sc))
+        }
         guard let server = server, constantTimeEqual(pwBytes, Array(server.password.utf8)) else {
             log("wrong password from \(ipString(peerIP))")
             sendAck(status: 1); return
@@ -385,8 +394,27 @@ final class Session {
                 log("display was asleep and did not wake within 5 s")
             }
         }
+        // No display of its own (its monitor dropped off in deep standby, or is unplugged): stream a
+        // virtual one the size of the viewer's screen, not macOS's 1080p 60 Hz placeholder.
+        var virtualId: CGDirectDisplayID?
+        if VirtualScreen.realDisplays().isEmpty || VirtualScreen.forced {
+            let spec = VirtualScreen.spec(screen: viewerScreen, reqW: Int(reqW), reqH: Int(reqH), fps: negotiatedFps)
+            virtualId = VirtualScreen.acquire(spec)
+            if let v = virtualId {
+                stateLock.lock()
+                let late = stopped
+                if !late { holdsVirtualScreen = true }
+                stateLock.unlock()
+                if late {
+                    VirtualScreen.release()
+                    return
+                }
+                log("no display of its own: streaming virtual display \(v) (viewer screen \(viewerScreen.map { "\($0.0)x\($0.1) @\($0.2)%" } ?? "unknown"))")
+            }
+        }
         let displays = DisplayInfo.all()
-        let chosen = displays.first { $0.id == displayId } ?? displays.first { $0.isMain } ?? displays.first
+        let chosen = virtualId.flatMap { v in displays.first { $0.id == v } }
+            ?? displays.first { $0.id == displayId } ?? displays.first { $0.isMain } ?? displays.first
         guard let chosen = chosen else {
             log("failed to start: no display (online \(DisplayWake.onlineDisplays().count))")
             sendAck(status: 3, reason: ViewerReason.noDisplay); return
@@ -1403,8 +1431,10 @@ final class Session {
         let wasStarted = started
         let cap = capture, enc = encoder, inj = input, cm = cursor, cb = clipboard, mt = metricsTimer, aw = awdl
         let ka = awake
+        let virtualScreen = holdsVirtualScreen
         capture = nil; encoder = nil; input = nil; cursor = nil; clipboard = nil; metricsTimer = nil; awdl = nil
         awake = nil
+        holdsVirtualScreen = false
         stateLock.unlock()
 
         mt?.cancel()
@@ -1431,6 +1461,7 @@ final class Session {
         writeLock.unlock()
         aw?.release()
         ka?.release()
+        if virtualScreen { VirtualScreen.release() }
         DispatchQueue.main.async { [self] in
             guard privacyActive else { return }
             privacyActive = false

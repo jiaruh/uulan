@@ -158,6 +158,11 @@ final class AppState: ObservableObject {
         }
         self.config = loaded
         self.mobilePrefs = MobileControlPrefs.load()
+        // Landscape: sessions are watched sideways.
+        let px = UIScreen.main.nativeBounds.size
+        ViewerSession.localScreen = (
+            Int(max(px.width, px.height)), Int(min(px.width, px.height)), Int(UIScreen.main.nativeScale * 100)
+        )
     }
 
     var connectionSettings: UulanConnectionSettings {

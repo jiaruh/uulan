@@ -44,6 +44,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Input::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// The monitor the session window will open on: Hello's screen trailer (net::Params::screen).
+pub(super) fn session_screen(req: &SessionRequest) -> Option<(u16, u16, u16)> {
+    place::screen(&req.settings.window_places, place::Memory::new(&req.addr, req.port).host())
+}
+
 pub struct Config {
     pub req: SessionRequest,
     pub ctl: SessionCtl,
@@ -765,6 +770,10 @@ impl Ui {
         let (w, h) = self.client_size();
         if !self.minimized.get() && w >= 64 && h >= 64 {
             params.viewport = Some((w.min(u16::MAX as u32) as u16, h.min(u16::MAX as u32) as u16));
+        }
+        // The monitor the window is on now (it may have moved since the first connect).
+        if let Some(s) = place::window_screen(self.hwnd) {
+            params.screen = Some(s);
         }
         let gen = self.gen.get() + 1;
         self.gen.set(gen);

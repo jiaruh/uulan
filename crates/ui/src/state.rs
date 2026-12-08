@@ -518,6 +518,7 @@ impl AppState {
             hevc_available: self.hevc.unwrap_or(true),
             size_override: None,
             bitrate_override: None,
+            screen: None,
         };
         let remember = self.remember;
         self.start_session(req, remember, cx);

@@ -82,6 +82,40 @@ fn monitors() -> Vec<Mon> {
     }
 }
 
+/// Monitor `h` for Hello's screen trailer: physical pixels (its current display mode, whatever
+/// this process's DPI awareness) and its scale in percent.
+unsafe fn screen_of(h: HMONITOR) -> Option<(u16, u16, u16)> {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !GetMonitorInfoW(h, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+        return None;
+    }
+    let mut dm = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    let (w, ht) = if EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+        (dm.dmPelsWidth, dm.dmPelsHeight)
+    } else {
+        let r = mi.monitorInfo.rcMonitor;
+        ((r.right - r.left).max(0) as u32, (r.bottom - r.top).max(0) as u32)
+    };
+    let (mut dx, mut dy) = (96, 96);
+    let _ = GetDpiForMonitor(h, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
+    let clamp = |v: u32| v.min(u16::MAX as u32) as u16;
+    (w > 0 && ht > 0).then(|| (clamp(w), clamp(ht), clamp(dx.max(96) * 100 / 96)))
+}
+
+/// The monitor a new session window for `host` opens on (as `start` picks it), as `screen_of`.
+pub(super) fn screen(places: &[WindowPlace], host: &str) -> Option<(u16, u16, u16)> {
+    let mons = monitors();
+    let list: Vec<Monitor> = mons.iter().map(|m| m.info.clone()).collect();
+    let t = placement::choose(places, host, &list)?;
+    unsafe { screen_of(MonitorFromRect(&to_win(mons[t.monitor].info.rect), MONITOR_DEFAULTTONEAREST)) }
+}
+
+/// The monitor `hwnd` is on, as `screen_of`.
+pub(super) fn window_screen(hwnd: HWND) -> Option<(u16, u16, u16)> {
+    unsafe { screen_of(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }
+}
+
 /// Where a new session window goes: outer rectangle, the DPI of that monitor, maximized.
 pub(super) struct Start {
     pub rect: RECT,

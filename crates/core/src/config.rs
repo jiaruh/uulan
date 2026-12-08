@@ -233,6 +233,7 @@ impl Settings {
             password: password.to_string(),
             swap_ctrl_cmd: self.swap_ctrl_cmd,
             viewport: None,
+            screen: None,
         }
     }
 }

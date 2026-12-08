@@ -586,6 +586,10 @@ func displayPixelSize(_ id: CGDirectDisplayID) -> (Int, Int) {
     if let mode = CGDisplayCopyDisplayMode(id) {
         return (mode.pixelWidth, mode.pixelHeight)
     }
+    // Our virtual display: this process may not see its mode (VirtualScreen.configure).
+    if let s = VirtualScreen.spec(of: id) {
+        return (s.pixelWidth, s.pixelHeight)
+    }
     return (Int(CGDisplayPixelsWide(id)), Int(CGDisplayPixelsHigh(id)))
 }
 
@@ -594,5 +598,5 @@ func displayRefreshRate(_ id: CGDirectDisplayID) -> Int {
     if let mode = CGDisplayCopyDisplayMode(id), mode.refreshRate > 1.0 {
         return Int(mode.refreshRate.rounded())
     }
-    return 60
+    return VirtualScreen.spec(of: id)?.hz ?? 60
 }
