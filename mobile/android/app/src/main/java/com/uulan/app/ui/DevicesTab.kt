@@ -1,5 +1,6 @@
 package com.uulan.app.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -30,6 +31,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -37,6 +39,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.uulan.app.BuildConfig
+import com.uulan.app.core.AppUpdate
 import com.uulan.app.core.MainUiState
 import com.uulan.app.core.SessionEngine
 import com.uulan.app.model.ConnectionPreset
@@ -91,6 +95,7 @@ fun DevicesTab(
     onOpenManualDialog: () -> Unit,
 ) {
     val layoutDirection = LocalLayoutDirection.current
+    val uriHandler = LocalUriHandler.current
     val pullState = rememberPullToRefreshState()
     var pendingTarget by remember { mutableStateOf<ConnectTarget?>(null) }
     var selectedPresetId by remember { mutableStateOf<String?>(null) }
@@ -123,6 +128,19 @@ fun DevicesTab(
             ),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            uiState.update.banner?.let { update ->
+                item(key = "update_banner") {
+                    CenteredColumn {
+                        UpdateBanner(
+                            update = update,
+                            onOpen = { runCatching { uriHandler.openUri(update.url) } },
+                            onSkip = { engine.skipUpdate() },
+                            onLater = { engine.dismissUpdate() },
+                        )
+                    }
+                }
+            }
+
             if (!uiState.connectError.isNullOrBlank()) {
                 item(key = "error_banner") {
                     CenteredColumn {
@@ -375,6 +393,67 @@ fun DevicesTab(
                     presetSettings = applyPresetToSettings(uiState.config.settings, activePreset),
                 )
             },
+        )
+    }
+}
+
+/** 有新版本时设备页顶上的提示：去 GitHub 发布页下 APK，直接安装覆盖。 */
+@Composable
+private fun UpdateBanner(
+    update: AppUpdate,
+    onOpen: () -> Unit,
+    onSkip: () -> Unit,
+    onLater: () -> Unit,
+) {
+    val dim = MiuixTheme.colorScheme.onSurfaceVariantSummary
+    Card(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 12.dp),
+        insideMargin = PaddingValues(14.dp),
+    ) {
+        Text(
+            text = if (update.nightly) "有新的测试版（${update.version}）" else "uulan 有新版本 ${update.version}",
+            color = MiuixTheme.colorScheme.primary,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = buildString {
+                append("当前是 ${BuildConfig.VERSION_NAME}")
+                if (update.date.isNotEmpty()) append("，新版 ${update.date} 发布")
+                append("。到 GitHub 下载 ${update.asset} 直接安装（覆盖现在这个），设置和连过的电脑都会保留。")
+            },
+            color = dim,
+            fontSize = 13.sp,
+        )
+        Spacer(Modifier.height(10.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            TextButton(
+                text = "稍后",
+                onClick = onLater,
+                modifier = Modifier.weight(1f),
+            )
+            TextButton(
+                text = "前往下载",
+                colors = ButtonDefaults.textButtonColorsPrimary(),
+                onClick = onOpen,
+                modifier = Modifier.weight(1f),
+            )
+        }
+        Text(
+            text = "跳过这个版本",
+            color = dim,
+            fontSize = 13.sp,
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .clip(RoundedCornerShape(8.dp))
+                .clickable(onClick = onSkip)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
         )
     }
 }

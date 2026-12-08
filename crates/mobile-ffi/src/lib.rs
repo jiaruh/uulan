@@ -261,6 +261,28 @@ pub unsafe extern "C" fn uulan_mobile_stream_options() -> *mut c_char {
     c_string(&session_ui::stream_options_json().to_string())
 }
 
+/// 检查更新：`releases_json` 是 update::RELEASES_URL 的内容（手机端用自己的网络库取），`channel`
+/// "android" / "ios"，`current` 是「关于」里的版本（"0.1.0" 或 "0.1.0-nightly (abc1234)"）。
+/// {"update": {version, nightly, url, date, notes} | null}，判断不了时 {"error": "…"}。
+pub(crate) fn update_check_impl(releases_json: &str, channel: &str, current: &str) -> String {
+    let Some(ch) = uulan_core::update::Channel::from_name(channel) else {
+        return json!({ "error": format!("unknown channel {channel}") }).to_string();
+    };
+    match uulan_core::update::check(releases_json, ch, current) {
+        Ok(u) => json!({ "update": u }).to_string(),
+        Err(e) => json!({ "error": e }).to_string(),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_mobile_update_check(
+    releases_json: *const c_char,
+    channel: *const c_char,
+    current: *const c_char,
+) -> *mut c_char {
+    c_string(&update_check_impl(&str_arg(releases_json), &str_arg(channel), &str_arg(current)))
+}
+
 pub(crate) fn mobile_build_params_impl(
     settings_json: &str,
     password: &str,
@@ -1259,6 +1281,26 @@ mod tests {
         let win_combos: Value = serde_json::from_str(&take_c_str(unsafe { uulan_mobile_combos(OS_WINDOWS) })).unwrap();
         assert!(!win_combos.as_array().unwrap().is_empty());
         assert_eq!(win_combos[0]["keys"], "Win");
+
+        let releases = CString::new(
+            r#"[{"tag_name":"android-v0.2.0","html_url":"https://github.com/jizizr/uulan/releases/tag/android-v0.2.0","body":"- 新功能"},
+                {"tag_name":"v9.0.0","html_url":"x"}]"#,
+        )
+        .unwrap();
+        let (android, ios, cur) =
+            (CString::new("android").unwrap(), CString::new("ios").unwrap(), CString::new("0.1.0").unwrap());
+        let found: Value = serde_json::from_str(&take_c_str(unsafe {
+            uulan_mobile_update_check(releases.as_ptr(), android.as_ptr(), cur.as_ptr())
+        }))
+        .unwrap();
+        assert_eq!(found["update"]["version"], "0.2.0");
+        assert_eq!(found["update"]["notes"], json!(["新功能"]));
+        let none: Value =
+            serde_json::from_str(&take_c_str(unsafe { uulan_mobile_update_check(releases.as_ptr(), ios.as_ptr(), cur.as_ptr()) }))
+                .unwrap();
+        assert!(none["update"].is_null() && none.get("error").is_none());
+        let bad: Value = serde_json::from_str(&update_check_impl("<html>", "android", "0.1.0")).unwrap();
+        assert!(bad["error"].as_str().unwrap().contains("不是发布列表"));
 
         let opts: Value = serde_json::from_str(&take_c_str(unsafe { uulan_mobile_stream_options() })).unwrap();
         assert!(!opts["resolutions"].as_array().unwrap().is_empty());

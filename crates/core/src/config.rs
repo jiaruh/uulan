@@ -274,11 +274,18 @@ pub struct UiConfig {
     pub hide_during_session: bool,
     /// Light / dark: the main window and the session window's title bar.
     pub appearance: Appearance,
+    /// 检查更新时「跳过这个版本」跳过的版本（update::Update::version）：不再为它提示。
+    pub skipped_update: String,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
-        UiConfig { close_to_tray: true, hide_during_session: true, appearance: Appearance::System }
+        UiConfig {
+            close_to_tray: true,
+            hide_during_session: true,
+            appearance: Appearance::System,
+            skipped_update: String::new(),
+        }
     }
 }
 

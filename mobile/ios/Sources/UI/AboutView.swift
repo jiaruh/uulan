@@ -2,14 +2,8 @@ import SwiftUI
 import UulanAppleCore
 
 struct AboutView: View {
-    private var appVersion: String {
-        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
-        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
-        if let sha = Bundle.main.infoDictionary?["UulanNightlySHA"] as? String, !sha.isEmpty {
-            return "\(ver)-nightly (\(sha))"
-        }
-        return "\(ver) (\(build))"
-    }
+    @ObservedObject var updates: UpdateChecker
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         List {
@@ -23,8 +17,46 @@ struct AboutView: View {
                 }
                 .padding(.vertical, 4)
 
-                LabeledContent("版本", value: appVersion)
+                LabeledContent("版本", value: AppVersion.display)
                 LabeledContent("协议版本", value: "v\(P.version)")
+            }
+
+            Section {
+                Button {
+                    updates.check(force: true)
+                } label: {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(updates.checking ? "正在检查更新…" : "检查更新")
+                                .foregroundStyle(.primary)
+                            Text(updateStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if updates.checking {
+                            ProgressView()
+                        }
+                    }
+                }
+                .disabled(updates.checking)
+
+                if let found = updates.found, let url = URL(string: found.url) {
+                    Button {
+                        openURL(url)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Label("前往下载 \(found.label)", systemImage: "arrow.down.circle")
+                            Text((found.notes.map { "· \($0)" } + [UpdateText.howTo(found)]).joined(separator: "\n"))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } header: {
+                Text("更新")
+            } footer: {
+                Text("打开 app 时在后台查一次 GitHub 上的发布（最多 12 小时一次），只读版本号，不发送本机的任何信息。")
             }
 
             Section("网络端口说明") {
@@ -60,5 +92,28 @@ struct AboutView: View {
             }
         }
         .navigationTitle("关于")
+    }
+
+    private var updateStatus: String {
+        if updates.checking { return "正在连接 GitHub…" }
+        if let found = updates.found {
+            var s = "有新版本 \(found.label)"
+            if !found.date.isEmpty { s += "（\(found.date) 发布）" }
+            if found.version == updates.skipped { s += "，已跳过" }
+            return s
+        }
+        if let error = updates.error { return "检查失败：\(error)" }
+        if let at = updates.checkedAt {
+            return "已是最新版本（\(at.formatted(.dateTime.month().day().hour().minute())) 检查）"
+        }
+        return "还没检查过，轻触检查"
+    }
+}
+
+/// 更新提示里「怎么装」那句：IPA 没签名，要用装这一版时的工具重新签名安装。
+enum UpdateText {
+    static func howTo(_ u: AppUpdate) -> String {
+        "到 GitHub 发布页下载 \(u.asset)，用装这一版时的工具（AltStore、SideStore、Sideloadly 或 TrollStore）安装，"
+            + "签名用同一个 Apple ID 就会直接覆盖升级，设置和连过的电脑都会保留。"
     }
 }

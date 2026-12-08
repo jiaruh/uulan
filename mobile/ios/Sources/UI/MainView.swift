@@ -65,7 +65,7 @@ struct MainView: View {
                     .tag(MainTab.settings)
 
                     NavigationStack {
-                        AboutView()
+                        AboutView(updates: appState.updates)
                     }
                     .tabItem {
                         Label(MainTab.about.title, systemImage: MainTab.about.systemImage)
@@ -99,7 +99,7 @@ struct MainView: View {
         case .settings:
             SettingsView(appState: appState)
         case .about:
-            AboutView()
+            AboutView(updates: appState.updates)
         }
     }
 

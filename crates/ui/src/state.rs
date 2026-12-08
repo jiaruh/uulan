@@ -4,6 +4,7 @@
 use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
+use uulan_core::update::Update;
 use uulan_core::config::{new_password, unix_now, Config, SavedHost};
 use uulan_core::discovery::{self, Found};
 use uulan_core::proto::DEFAULT_PORT;
@@ -33,6 +34,22 @@ pub enum Msg {
     /// Connect (Windows: `uulan <host>` started while the app was already running).
     Connect(SessionRequest),
     LogsExported(Result<std::path::PathBuf, String>),
+    /// A check for a newer version finished (update.rs).
+    UpdateChecked(Result<Option<Update>, String>),
+}
+
+/// 检查更新：后台定时查（update::spawn），也能在「关于」里手动查。
+#[derive(Clone, Default)]
+pub struct UpdateState {
+    pub checking: bool,
+    /// A newer version, from the latest successful check (a failed check keeps it).
+    pub found: Option<Update>,
+    /// Why the latest check failed (shown in 关于 only: background failures stay quiet).
+    pub error: Option<String>,
+    /// When the latest check finished.
+    pub checked_at: Option<std::time::Instant>,
+    /// 「稍后」: the banner stays closed for this version until the app restarts.
+    pub dismissed: Option<String>,
 }
 
 /// 关于 → 导出日志.
@@ -53,6 +70,8 @@ pub enum TrayCmd {
     ToggleHost,
     CopyHostInfo,
     Disconnect,
+    /// Opens the newer version's release page on GitHub.
+    OpenUpdate,
     Quit,
 }
 
@@ -143,6 +162,7 @@ pub struct AppState {
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     pub log_export: LogExport,
+    pub update: UpdateState,
     tx: mpsc::UnboundedSender<Msg>,
     _rx: Task<()>,
 }
@@ -195,6 +215,7 @@ impl AppState {
         let cfg = Config::load();
         let scanner = Scanner::spawn(DEFAULT_PORT, tx.clone());
         *scanner.saved.lock().unwrap() = cfg.hosts.iter().map(|h| (h.addr.clone(), h.port)).collect();
+        crate::update::spawn(crate::view::app_version(), tx.clone());
         AppState {
             platform,
             cfg,
@@ -213,6 +234,7 @@ impl AppState {
             host_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
+            update: UpdateState::default(),
             tx,
             _rx: rx_task,
         }
@@ -240,6 +262,7 @@ impl AppState {
             host_error: None,
             session_epoch: 0,
             log_export: LogExport::Idle,
+            update: UpdateState::default(),
             tx,
             _rx: rx_task,
         }
@@ -281,6 +304,18 @@ impl AppState {
             Msg::Tray(c) => self.tray(c, cx),
             Msg::Connect(req) if self.running.is_none() => self.start_session(req, true, cx),
             Msg::Connect(req) => self.set_message(true, format!("已经有一个会话在进行，没有连接 {}", req.addr)),
+            Msg::UpdateChecked(r) => {
+                let u = &mut self.update;
+                u.checking = false;
+                u.checked_at = Some(std::time::Instant::now());
+                match r {
+                    Ok(found) => {
+                        u.found = found;
+                        u.error = None;
+                    }
+                    Err(e) => u.error = Some(e),
+                }
+            }
             Msg::LogsExported(r) => {
                 self.log_export = match r {
                     Ok(path) => {
@@ -321,8 +356,56 @@ impl AppState {
                     }
                 }
             }
+            TrayCmd::OpenUpdate => self.open_update(cx),
             TrayCmd::Quit => self.quit(cx),
         }
+    }
+
+    /// The newer version to offer: not one the user chose to skip.
+    pub fn update_offer(&self) -> Option<&Update> {
+        self.update.found.as_ref().filter(|u| u.version != self.cfg.ui.skipped_update)
+    }
+
+    /// The newer version for the banner on top of the window: offered and not closed (「稍后」).
+    pub fn update_banner(&self) -> Option<&Update> {
+        self.update_offer().filter(|u| self.update.dismissed.as_deref() != Some(u.version.as_str()))
+    }
+
+    /// 关于 → 检查更新.
+    pub fn check_updates(&mut self) {
+        if self.update.checking {
+            return;
+        }
+        self.update.checking = true;
+        let tx = self.tx.clone();
+        let spawned = std::thread::Builder::new().name("update-check-now".into()).spawn(move || {
+            let _ = tx.unbounded_send(Msg::UpdateChecked(crate::update::check_now(&crate::view::app_version())));
+        });
+        if let Err(e) = spawned {
+            self.update.checking = false;
+            self.update.error = Some(e.to_string());
+        }
+    }
+
+    pub fn open_update(&self, cx: &mut Context<Self>) {
+        if let Some(u) = &self.update.found {
+            cx.open_url(&u.url);
+        }
+    }
+
+    /// 「跳过这个版本」: no banner or tray item for it again (关于 still shows it).
+    pub fn skip_update(&mut self, cx: &mut Context<Self>) {
+        if let Some(u) = &self.update.found {
+            self.cfg.ui.skipped_update = u.version.clone();
+            self.cfg.save();
+            cx.notify();
+        }
+    }
+
+    /// 「稍后」: closes the banner until the app starts again.
+    pub fn dismiss_update(&mut self, cx: &mut Context<Self>) {
+        self.update.dismissed = self.update.found.as_ref().map(|u| u.version.clone());
+        cx.notify();
     }
 
     pub fn quit(&mut self, cx: &mut Context<Self>) {

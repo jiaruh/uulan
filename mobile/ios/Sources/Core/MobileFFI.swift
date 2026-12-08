@@ -377,6 +377,11 @@ enum MobileBridge {
         return UulanRemoteCombos.combos(forHostOS: hostOS)
     }
 
+    /// 检查更新（纯判断，不联网）：{"update": {...} | null} 或 {"error": "..."}。
+    static func updateCheck(releasesJSON: String, current: String) -> String {
+        takeString(uulan_mobile_update_check(releasesJSON, "ios", current)) ?? #"{"error":"检查更新失败"}"#
+    }
+
     // MARK: - File Connection & Transfers
 
     static func bindViewer(viewerId: UInt64, sessionHandle: OpaquePointer?) {

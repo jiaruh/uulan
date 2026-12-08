@@ -36,6 +36,7 @@ struct DevicesView: View {
 
     var body: some View {
         List {
+            UpdateBannerSection(updates: appState.updates)
             manualConnectSection
             presetsSection
             discoveredSection
@@ -404,5 +405,50 @@ private struct ConnectSheet: View {
                 }
             }
         }
+    }
+}
+
+/// 有新版本时设备页顶上的提示。
+private struct UpdateBannerSection: View {
+    @ObservedObject var updates: UpdateChecker
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        if let update = updates.banner {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    Label(
+                        update.nightly ? "有新的测试版（\(update.version)）" : "uulan 有新版本 \(update.version)",
+                        systemImage: "arrow.down.circle.fill"
+                    )
+                    .font(.headline)
+                    .foregroundStyle(Color.accentColor)
+                    Text(detail(update))
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 10) {
+                        Button("前往下载") {
+                            if let url = URL(string: update.url) { openURL(url) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        Button("稍后") { updates.dismiss() }
+                            .buttonStyle(.bordered)
+                        Spacer(minLength: 0)
+                        Button("跳过这个版本") { updates.skip() }
+                            .buttonStyle(.borderless)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+        }
+    }
+
+    private func detail(_ u: AppUpdate) -> String {
+        var s = "当前是 \(AppVersion.forUpdateCheck)"
+        if !u.date.isEmpty { s += "，新版 \(u.date) 发布" }
+        return s + "。" + UpdateText.howTo(u)
     }
 }

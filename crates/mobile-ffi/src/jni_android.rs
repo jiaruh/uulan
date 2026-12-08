@@ -185,6 +185,21 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_combos<'a>(
 }
 
 #[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_updateCheck<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass,
+    releases_json: JString,
+    channel: JString,
+    current: JString,
+) -> jni::sys::jstring {
+    let releases_json = jstr_to_string(&mut env, &releases_json);
+    let channel = jstr_to_string(&mut env, &channel);
+    let current = jstr_to_string(&mut env, &current);
+    let out = crate::update_check_impl(&releases_json, &channel, &current);
+    new_jstring(&mut env, &out)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_com_uulan_app_core_UulanNative_streamOptions<'a>(
     mut env: JNIEnv<'a>,
     _class: JClass,

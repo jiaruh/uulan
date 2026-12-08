@@ -392,6 +392,7 @@ impl MainView {
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.state.read(cx).page;
         let host_warning = self.state.read(cx).host_warning().is_some();
+        let update = self.state.read(cx).update_offer().is_some();
         let theme = cx.theme().clone();
         let nav = |id: &'static str, icon: IconName, p: Page, cx: &mut Context<Self>| {
             let selected = page == p;
@@ -410,6 +411,7 @@ impl MainView {
                 .when(p == Page::Host && host_warning, |d| {
                     d.child(div().flex_1()).child(Icon::new(IconName::TriangleAlert).small().text_color(theme.warning))
                 })
+                .when(p == Page::About && update, |d| d.child(div().flex_1()).child(dot(theme.primary)))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         s.page = p;
@@ -1229,6 +1231,7 @@ impl MainView {
                         ),
                 ),
             )
+            .child(v_flex().gap_2().child(section("更新", &theme)).child(group(&theme).child(self.update_row(cx))))
             .child(v_flex().gap_2().child(section("远程窗口快捷键", &theme)).child(shortcuts))
             .child(
                 v_flex().gap_2().child(section("配置和日志", &theme)).child(
@@ -1330,6 +1333,139 @@ impl MainView {
     }
 }
 
+impl MainView {
+    /// On top of every page while a newer version is offered (not skipped, not closed).
+    fn update_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let u = self.state.read(cx).update_banner()?.clone();
+        let theme = cx.theme().clone();
+        let title = if u.nightly { format!("有新的测试版（{}）", u.version) } else { format!("uulan 有新版本 {}", u.version) };
+        let mut detail = format!("当前是 {}", app_version());
+        if !u.date.is_empty() {
+            detail += &format!("，新版 {} 发布", u.date);
+        }
+        detail += &format!("。到 GitHub 下载 {} 安装就行，设置和连接过的电脑都会保留。", crate::update::asset(&u));
+        let banner = h_flex()
+            .items_start()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(theme.primary.opacity(0.3))
+            .bg(theme.primary.opacity(0.07))
+            .child(div().pt(px(2.)).child(Icon::new(IconName::ArrowUp).text_color(theme.primary)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(div().text_sm().text_color(theme.muted_foreground).child(detail))
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .gap_2()
+                            .child(
+                                Button::new("update-open")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("前往下载")
+                                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_update(cx)))),
+                            )
+                            .child(
+                                Button::new("update-skip")
+                                    .ghost()
+                                    .small()
+                                    .label("跳过这个版本")
+                                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.skip_update(cx)))),
+                            ),
+                    ),
+            )
+            .child(
+                Button::new("update-later")
+                    .icon(IconName::Close)
+                    .ghost()
+                    .xsmall()
+                    .tooltip("稍后再说")
+                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.dismiss_update(cx)))),
+            );
+        Some(banner.into_any_element())
+    }
+
+    /// 关于 → 更新: the latest check's answer, checking by hand, and the download button.
+    fn update_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let s = self.state.read(cx);
+        let st = s.update.clone();
+        let skipped = st.found.as_ref().is_some_and(|u| u.version == s.cfg.ui.skipped_update);
+        let (status, color) = if st.checking {
+            ("正在检查…".to_string(), theme.muted_foreground)
+        } else if let Some(u) = &st.found {
+            let date = if u.date.is_empty() { String::new() } else { format!("（{} 发布）", u.date) };
+            (format!("有新版本 {}{date}{}", u.label(), if skipped { "，已跳过" } else { "" }), theme.primary)
+        } else if let Some(e) = &st.error {
+            (format!("检查失败：{e}"), theme.danger)
+        } else if st.checked_at.is_some() {
+            ("已是最新版本".to_string(), theme.success)
+        } else {
+            ("还没检查过".to_string(), theme.muted_foreground)
+        };
+        let notes = st.found.as_ref().map(|u| u.notes.clone()).unwrap_or_default();
+        let found = st.found.is_some();
+        let checking = st.checking;
+        v_flex().px_4().py_3().gap_2().child(
+            h_flex()
+                .gap_6()
+                .justify_between()
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .gap_0p5()
+                        .child(div().text_color(color).child(status))
+                        .children(notes.into_iter().map(|n| div().text_sm().child(format!("· {n}"))))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child("启动后和之后每 6 小时在后台查一次 GitHub 上的发布，只读版本号，不发送本机的任何信息。"),
+                        ),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_none()
+                        .when(found, |d| {
+                            d.child(
+                                Button::new("about-update-open")
+                                    .primary()
+                                    .small()
+                                    .icon(IconName::ExternalLink)
+                                    .label("前往下载")
+                                    .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, |s, cx| s.open_update(cx)))),
+                            )
+                        })
+                        .child(
+                            Button::new("check-updates")
+                                .icon(IconName::RefreshCw)
+                                .label(if checking { "正在检查" } else { "检查更新" })
+                                .small()
+                                .when(found, |b| b.ghost())
+                                .loading(checking)
+                                .disabled(checking)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.update(cx, |s, cx| {
+                                        s.check_updates();
+                                        cx.notify();
+                                    })
+                                })),
+                        ),
+                ),
+        )
+    }
+}
+
 impl Render for MainView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _ = window;
@@ -1340,6 +1476,7 @@ impl Render for MainView {
             Page::Settings => self.settings_page(cx),
             Page::About => self.about_page(cx),
         };
+        let banner = self.update_banner(cx);
         let theme = cx.theme().clone();
         v_flex()
             .size_full()
@@ -1358,7 +1495,18 @@ impl Render for MainView {
                             .flex_1()
                             .h_full()
                             .overflow_y_scroll()
-                            .child(div().w_full().max_w(px(720.)).mx_auto().px_6().pt_5().pb_8().child(content)),
+                            .child(
+                                v_flex()
+                                    .w_full()
+                                    .max_w(px(720.))
+                                    .mx_auto()
+                                    .px_6()
+                                    .pt_5()
+                                    .pb_8()
+                                    .gap_5()
+                                    .children(banner)
+                                    .child(content),
+                            ),
                     ),
             )
             .child(self.status_bar(cx))

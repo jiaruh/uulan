@@ -55,6 +55,12 @@ object UulanNative {
 
     @JvmStatic external fun streamOptions(): String
 
+    /**
+     * 检查更新：[releasesJson] 是 GitHub 发布列表（自己取），[channel] "android"，[current] 是
+     * BuildConfig.VERSION_NAME。{"update": {...} | null} 或 {"error": "..."}。
+     */
+    @JvmStatic external fun updateCheck(releasesJson: String, channel: String, current: String): String
+
     @JvmStatic external fun buildParams(
         settingsJson: String,
         password: String,

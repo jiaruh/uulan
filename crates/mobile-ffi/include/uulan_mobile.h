@@ -65,6 +65,12 @@ char *uulan_mobile_combos(uint8_t host_os);
 ///  codecs: [{id, label}], appearances: [{id, label}]}. Free with uulan_free_string.
 char *uulan_mobile_stream_options(void);
 
+/// 检查更新：`releases_json` 是 https://api.github.com/repos/jizizr/uulan/releases 的内容（自己取），
+/// `channel` "android" / "ios"，`current` 是 app 的版本（"0.1.0" 或 "0.1.0-nightly (abc1234)"）。
+/// {"update": {version, nightly, url, date, notes: [String]} | null}，或 {"error": "..."}。
+/// Free with uulan_free_string.
+char *uulan_mobile_update_check(const char *releases_json, const char *channel, const char *current);
+
 /// Builds connection params JSON for uulan_net_connect from Settings JSON + target metadata.
 /// Free with uulan_free_string.
 char *uulan_mobile_build_params(const char *settings_json, const char *password, uint32_t display_id,

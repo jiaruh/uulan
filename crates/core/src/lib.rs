@@ -12,6 +12,7 @@ pub mod placement;
 pub mod proto;
 pub mod session;
 pub mod session_ui;
+pub mod update;
 
 use std::sync::OnceLock;
 

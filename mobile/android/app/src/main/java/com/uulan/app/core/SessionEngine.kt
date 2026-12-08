@@ -85,6 +85,7 @@ data class MainUiState(
     val connectError: String? = null,
     val codecSummary: DeviceCodecSummary? = null,
     val session: ActiveSessionState? = null,
+    val update: UpdateUiState = UpdateUiState(),
 )
 
 class SessionEngine private constructor(context: Context) {
@@ -92,6 +93,7 @@ class SessionEngine private constructor(context: Context) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mobileStore = MobilePrefsStore(appContext)
+    private val updateStore = UpdateStore(appContext)
     private val wifiLatency = WifiLatency(appContext)
     private val clipboardManager = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 
@@ -112,6 +114,7 @@ class SessionEngine private constructor(context: Context) {
     private val _state = MutableStateFlow(
         MainUiState(
             mobilePrefs = mobileStore.load(),
+            update = updateStore.load(),
         ),
     )
     val state: StateFlow<MainUiState> = _state.asStateFlow()
@@ -129,6 +132,7 @@ class SessionEngine private constructor(context: Context) {
     private val cursorCache = ConcurrentHashMap<Int, RemoteCursor>()
     private var statsJob: Job? = null
     private var noticeJob: Job? = null
+    @Volatile private var lastUpdateAttempt = 0L
 
     @Volatile private var lastRemoteClipboardText: String? = null
     @Volatile private var viewportWidth: Int = 0
@@ -220,6 +224,52 @@ class SessionEngine private constructor(context: Context) {
 
     fun clearConnectError() {
         _state.update { it.copy(connectError = null) }
+    }
+
+    // ---- 检查更新 ----
+
+    /**
+     * 回到前台时调用：离上次查成功超过 12 小时就在后台查一次（失败的话隔 30 分钟再试）。
+     * [force] 是「关于」里手动点的，不看间隔。
+     */
+    fun checkUpdates(force: Boolean = false) {
+        val cur = _state.value.update
+        if (cur.checking) return
+        val sinceAttempt = SystemClock.elapsedRealtime() - lastUpdateAttempt
+        if (!force) {
+            val sinceCheck = System.currentTimeMillis() - cur.checkedAt
+            if (cur.checkedAt != 0L && sinceCheck in 0 until UpdateStore.INTERVAL_MS) return
+            if (lastUpdateAttempt != 0L && sinceAttempt < UpdateStore.RETRY_MS) return
+        }
+        lastUpdateAttempt = SystemClock.elapsedRealtime()
+        _state.update { it.copy(update = it.update.copy(checking = true)) }
+        scope.launch {
+            val result = runCatching { UpdateStore.check() }
+            val at = System.currentTimeMillis()
+            result.onSuccess { updateStore.saveResult(it, at) }
+            _state.update { s ->
+                val u = s.update
+                s.copy(
+                    update = result.fold(
+                        onSuccess = { u.copy(checking = false, found = it, error = null, checkedAt = at) },
+                        onFailure = { u.copy(checking = false, error = it.message ?: it.javaClass.simpleName) },
+                    ),
+                )
+            }
+        }
+    }
+
+    /** 「跳过这个版本」：这个版本不再提示，更新的版本出来时照常提示。 */
+    fun skipUpdate() {
+        val version = _state.value.update.offer?.version ?: return
+        updateStore.saveSkipped(version)
+        _state.update { it.copy(update = it.update.copy(skipped = version)) }
+    }
+
+    /** 「稍后」：关掉设备页的提示，下次启动 app 再说；「关于」里还看得到。 */
+    fun dismissUpdate() {
+        val version = _state.value.update.banner?.version ?: return
+        _state.update { it.copy(update = it.update.copy(dismissed = version)) }
     }
 
     private fun saveConfig(config: AppConfig) {
@@ -782,6 +832,7 @@ class SessionEngine private constructor(context: Context) {
             }
         }
         wifiLatency.hold(foreground && h != 0L)
+        if (foreground) checkUpdates()
     }
 
     fun updateViewport(w: Int, h: Int) {

@@ -144,6 +144,8 @@ final class AppState: ObservableObject {
     @Published var isConnecting = false
     @Published var connectError: String?
     @Published var activeSession: SessionViewModel?
+    /// 检查更新（自己是 ObservableObject：看它的界面直接观察它）。
+    let updates = UpdateChecker()
 
     private var connectionEpoch: UInt64 = 0
 
