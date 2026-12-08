@@ -32,7 +32,7 @@ final class DiscoveryResponder {
         let r = withUnsafePointer(to: &addr) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) }
         }
-        guard r == 0 else { throw HostError.socket("discovery bind :\(port): errno \(errno)") }
+        guard r == 0 else { throw bindFailed("局域网发现（UDP）", port: port, errno: errno) }
     }
 
     func start() {

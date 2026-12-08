@@ -153,6 +153,8 @@ struct Ui {
     lost: RefCell<Option<String>>,
     last_auto: Cell<Option<Instant>>,
     bye: Cell<Option<u8>>,
+    /// T_HOST_ERROR: the host is closing because of a problem on its side (retry?, words).
+    host_error: RefCell<Option<(bool, String)>>,
     video: Cell<(u32, u32)>,
     buttons: Cell<u32>,
     last_mouse: Cell<Option<(u16, u16)>>,
@@ -435,6 +437,7 @@ pub fn create(cfg: Config, client: Client) -> Result<Handle> {
             lost: RefCell::new(None),
             last_auto: Cell::new(None),
             bye: Cell::new(None),
+            host_error: RefCell::new(None),
             video: Cell::new(video),
             buttons: Cell::new(0),
             last_mouse: Cell::new(None),
@@ -711,6 +714,7 @@ impl Ui {
             }
         }
         self.bye.set(None);
+        *self.host_error.borrow_mut() = None;
         self.last_mouse.set(None);
         if self.privacy.get() {
             input.privacy(true); // the host turned it off with the old session
@@ -866,6 +870,14 @@ impl Ui {
         if let Some(code) = self.bye.take() {
             return self.fail(bye_message(code).to_string());
         }
+        // The host said what went wrong: say that, not how the socket closed.
+        let host_error = self.host_error.borrow_mut().take();
+        let retry = match &host_error {
+            Some((false, text)) => return self.fail(text.clone()),
+            Some((true, _)) => true,
+            None => false,
+        };
+        let why = host_error.map_or(why, |(_, text)| text);
         // A network hiccup or the Mac restarting capture: reconnect in place, but not in a loop.
         let now = Instant::now();
         if self.last_auto.get().is_some_and(|t| now - t < Duration::from_secs(10)) {
@@ -873,8 +885,8 @@ impl Ui {
         }
         self.last_auto.set(Some(now));
         self.drop_conn();
+        self.set_notice(&if retry { format!("连接中断，正在重连…（{why}）") } else { "连接中断，正在重连…".to_string() });
         *self.lost.borrow_mut() = Some(why);
-        self.set_notice("连接中断，正在重连…");
         self.start_connect(3);
     }
 
@@ -920,6 +932,7 @@ impl Ui {
                     // Live target_fps / target_kbps are already stored atomically on Stats by tcp-rx.
                 }
                 Event::Bye(code) => self.bye.set(Some(code)),
+                Event::HostError { retry, text } => *self.host_error.borrow_mut() = Some((retry, text)),
                 Event::SecureDesktop(true) => self.set_notice(crate::session::SECURE_DESKTOP_NOTICE),
                 Event::SecureDesktop(false) => {}
                 Event::InputBlocked(Some(app)) => self.set_notice(&crate::session::input_blocked_notice(&app)),

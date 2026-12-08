@@ -453,6 +453,7 @@ where
     {
         let spawned = std::thread::Builder::new().name("viewer-events".into()).spawn(move || {
             let mut bye = None;
+            let mut host_error: Option<String> = None;
             for msg in combined_rx.iter() {
                 match msg {
                     CombinedEvent::Net(ev) => match ev {
@@ -466,9 +467,18 @@ where
                         }
                         Event::Privacy(state) => on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, &[]),
                         Event::Bye(code) => bye = Some(code),
+                        Event::HostError { text, .. } => {
+                            log(&format!("viewer: host error: {text}"));
+                            host_error = Some(text);
+                        }
                         Event::Disconnected(reason) => {
                             log(&format!("viewer: disconnected: {reason}"));
-                            let msg = bye.map_or("连接已断开", uulan_core::session::bye_message);
+                            // What the host said before closing beats how the socket closed.
+                            let msg = match (bye, host_error.take()) {
+                                (Some(code), _) => uulan_core::session::bye_message(code).to_string(),
+                                (None, Some(text)) => text,
+                                (None, None) => format!("连接已断开：{reason}"),
+                            };
                             on_event(EV_CLOSED, 0, 0, 0, 0, 0, msg.as_bytes());
                             break;
                         }

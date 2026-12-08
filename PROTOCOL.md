@@ -18,7 +18,7 @@ u8  type
 | type | 方向 | 内容 |
 |---|---|---|
 | 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；旧端忽略） |
-| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时只有这一个字节。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name |
+| 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |
 | 0x05 Scroll | C→H | i16 dx, i16 dy（单位 1/120 格，dy>0 向上） |
@@ -33,6 +33,7 @@ u8  type
 | 0x21 FilePull | C→H | 空：请被控端把它剪贴板里复制的文件（Windows 资源管理器 Ctrl+C / 访达 ⌘C）通过文件连接发过来；没有文件时被控端在文件连接上回 FILE_NOTICE |
 | 0x22 SecureDesktop | H→C | u8 1=被控端进入了锁屏 / 登录界面 / UAC 授权窗口（安全桌面），而它不是系统服务、采集不到，控制端提示「在对方电脑上安装 uulan 系统服务」；0=回到了普通桌面。系统服务模式的被控端会跟着切到安全桌面，不发这条。旧控制端忽略 |
 | 0x23 InputBlocked | H→C | u8 1 + UTF-8 程序名：被控端前台窗口以管理员身份运行，而被控端没有（不是系统服务、也没以管理员身份运行），Windows 把注入的鼠标键盘全部丢掉；控制端提示「在对方电脑上安装 uulan 系统服务（或以管理员身份运行 uulan）」。控制端还在操作时每 15 秒重发一次；u8 0=又能操作了。旧控制端忽略 |
+| 0x24 HostError | H→C | u8 flags（bit0=重连可能有用）+ UTF-8 原因：被控端因为自己这边出了问题（抓屏 / 编码中途失败、Mac 上停止了屏幕共享、很久收不到控制端数据）要结束会话，关闭连接前先发这条；控制端显示原因，bit0 为 1 时先自动重连一次。旧控制端忽略，只看到连接关闭 |
 
 Hello flags / granted_flags：bit0 光标画进视频，bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 

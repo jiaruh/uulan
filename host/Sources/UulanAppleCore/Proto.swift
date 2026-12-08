@@ -41,6 +41,10 @@ public enum P {
     public static let privacyUnsupported: UInt8 = 2
     /// Client -> host: send the files on your clipboard over the file connection.
     public static let filePull: UInt8 = 0x21
+    /// Host -> client right before the host ends a session because of a problem on its side:
+    /// u8 flags (hostErrorRetry: reconnecting may help), then UTF-8 text for the user.
+    public static let hostError: UInt8 = 0x24
+    public static let hostErrorRetry: UInt8 = 1
     /// First message of a file connection (u32 session token) instead of `hello`. The rest of
     /// that connection is handled in Rust (crates/core/src/files.rs). Reply: u8 0 ok,
     /// 1 no such session, 2 file transfer not available in this host.

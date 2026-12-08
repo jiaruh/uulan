@@ -117,6 +117,9 @@ pub enum Event {
     /// Windows drops the viewer's input on the host: the window in front (this exe) runs as
     /// administrator and the host doesn't (T_INPUT_BLOCKED). None: input goes through again.
     InputBlocked(Option<String>),
+    /// The host is ending the session because of a problem on its side (T_HOST_ERROR): what to
+    /// tell the user, and whether reconnecting may help.
+    HostError { retry: bool, text: String },
     Disconnected(String),
 }
 
@@ -811,18 +814,22 @@ pub fn raise_thread_priority() {
     }
 }
 
+/// A HelloAck too short to parse: not a uulan host of a compatible version.
+const SHORT_HELLO_ACK: &str = "被控端的回复不完整：它可能不是 uulan，或两边的 uulan 版本不一致，请都更新到最新版";
+/// No HelloAck in 15 s.
+const HELLO_ACK_TIMEOUT: &str = "等了 15 秒被控端还没有回应：对方电脑可能卡住了或网络很差，请稍后再试";
+/// Closed without a HelloAck: hosts before the refusal reasons, or not uulan at all.
+const HELLO_ACK_CLOSED: &str = "被控端没有回应就断开了连接：对方的 uulan 可能太旧，请两边都更新到最新版后再试";
+
 pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     let addr = (host, port)
         .to_socket_addrs()
         .ok()
         .and_then(|mut a| a.find(|a| a.is_ipv4()))
-        .ok_or_else(|| anyhow!("找不到 {host}"))?;
-    // Shown to the user as is (both viewers).
-    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| match e.kind() {
-        std::io::ErrorKind::TimedOut => anyhow!("连接 {addr} 超时（对方没开被控端，或被防火墙拦住）"),
-        std::io::ErrorKind::ConnectionRefused => anyhow!("无法连接 {addr}：对方没有运行被控端"),
-        _ => anyhow!("无法连接 {addr}：{e}"),
-    })?;
+        .ok_or_else(|| anyhow!(crate::session::host_not_found(host)))?;
+    // Shown to the user as is (every viewer).
+    let mut tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| anyhow!(crate::session::connect_failed(addr, &e)))?;
     tcp.set_nodelay(true)?;
 
     let pw = p.password.as_bytes();
@@ -850,13 +857,9 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
 
     let (body, early_events) = read_hello_ack(&mut tcp)?;
     let mut r = Reader::new(&body);
-    let status = r.u8().ok_or_else(|| anyhow!("short HelloAck"))?;
-    match status {
-        0 => {}
-        1 => bail!("密码错误 (wrong password)"),
-        2 => bail!("版本不匹配：请把被控端和控制端更新到同一版本 (protocol mismatch)"),
-        4 => bail!("{}", crate::session::SECURE_DESKTOP_NOTICE),
-        _ => bail!("被控端无法开始采集/编码：检查它的屏幕录制权限，或显示器是否可用 (host failed to start capture)"),
+    let status = r.u8().ok_or_else(|| anyhow!(SHORT_HELLO_ACK))?;
+    if status != 0 {
+        bail!("{}", crate::session::hello_refused(status, r.rest()));
     }
     let parse = || -> Option<SessionInfo> {
         let mut r = Reader::new(&body[1..]);
@@ -897,7 +900,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             Some(info)
         })
     };
-    let info = parse().ok_or_else(|| anyhow!("short HelloAck"))?;
+    let info = parse().ok_or_else(|| anyhow!(SHORT_HELLO_ACK))?;
 
     let sock = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, Some(socket2::Protocol::UDP))?;
     // Big enough for a 4K keyframe burst; macOS caps it at kern.ipc.maxsockbuf (8 MB).
@@ -998,7 +1001,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
                             }
                         }
                     }
-                    Err(e) => break format!("control connection closed: {e}"),
+                    Err(e) => break crate::session::connection_broke(&e),
                 }
             };
             if stop.swap(true, Relaxed) {
@@ -1025,12 +1028,19 @@ fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
     let mut skipped = 0usize;
     let res = loop {
         let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
-            break Err(anyhow!("等待被控端回应超时或连接被关闭"));
+            break Err(anyhow!(HELLO_ACK_TIMEOUT));
         };
         tcp.set_read_timeout(Some(rem))?;
         let (ty, body) = match read_msg(tcp) {
             Ok(m) => m,
-            Err(_) => break Err(anyhow!("等待被控端回应超时或连接被关闭")),
+            Err(e) => {
+                break Err(match e.kind() {
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => anyhow!(HELLO_ACK_TIMEOUT),
+                    io::ErrorKind::UnexpectedEof => anyhow!(HELLO_ACK_CLOSED),
+                    io::ErrorKind::InvalidData => anyhow!(SHORT_HELLO_ACK),
+                    _ => anyhow!(crate::session::connection_broke(&e)),
+                })
+            }
         };
         if ty == T_HELLO_ACK {
             break Ok((body, early));
@@ -1042,7 +1052,7 @@ fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
             }
             continue;
         }
-        break Err(anyhow!("unexpected reply type {ty:#x}"));
+        break Err(anyhow!("被控端的回复无法识别（类型 {ty:#04x}）：它可能不是 uulan，或两边的 uulan 版本不一致，请都更新到最新版"));
     };
     let _ = tcp.set_read_timeout(None);
     res
@@ -1087,6 +1097,11 @@ fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
             0 => None,
             _ => Some(String::from_utf8_lossy(r.rest()).into_owned()),
         })),
+        T_HOST_ERROR => {
+            let retry = r.u8()? & HOST_ERROR_RETRY != 0;
+            let text = String::from_utf8_lossy(r.rest()).trim().to_string();
+            (!text.is_empty()).then_some(Event::HostError { retry, text })
+        }
         _ => None,
     }
 }
@@ -1963,6 +1978,20 @@ mod tests {
     }
 
     #[test]
+    fn host_error_event() {
+        let mut body = vec![HOST_ERROR_RETRY];
+        body.extend_from_slice("对方电脑的显卡驱动重置了".as_bytes());
+        match parse_event(T_HOST_ERROR, &body) {
+            Some(Event::HostError { retry: true, text }) => assert_eq!(text, "对方电脑的显卡驱动重置了"),
+            _ => panic!("expected HostError"),
+        }
+        assert!(matches!(parse_event(T_HOST_ERROR, b"\0x"), Some(Event::HostError { retry: false, .. })));
+        // Nothing to show: ignored.
+        assert!(parse_event(T_HOST_ERROR, &[1]).is_none());
+        assert!(parse_event(T_HOST_ERROR, &[]).is_none());
+    }
+
+    #[test]
     fn clipboard_files_event_round_trip() {
         let clip = crate::files::ClipFiles {
             id: 9,
@@ -2078,7 +2107,20 @@ mod tests {
         });
 
         let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
-        assert!(err.to_string().contains("unexpected reply type 0x55"), "got: {err}");
+        assert!(err.to_string().contains("无法识别（类型 0x55）"), "got: {err}");
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn connect_reports_a_host_that_closes_without_answering() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s).unwrap();
+        });
+        let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
+        assert_eq!(err.to_string(), HELLO_ACK_CLOSED);
         srv.join().unwrap();
     }
 }

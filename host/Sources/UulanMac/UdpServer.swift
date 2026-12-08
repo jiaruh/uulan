@@ -135,7 +135,7 @@ final class UdpServer {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard r == 0 else { throw HostError.socket("udp bind :\(port): errno \(errno)") }
+        guard r == 0 else { throw bindFailed("UDP", port: port, errno: errno) }
     }
 
     func start() {

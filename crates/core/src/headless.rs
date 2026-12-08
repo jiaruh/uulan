@@ -41,7 +41,11 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
         }
         while let Ok(ev) = client.events.try_recv() {
             match ev {
-                Event::Disconnected(why) => ended = Some(why),
+                // A T_BYE / T_HOST_ERROR before the close says more than the close itself.
+                Event::Disconnected(why) => {
+                    ended.get_or_insert(why);
+                }
+                Event::HostError { text, .. } => ended = Some(text),
                 Event::CursorShape { id, w, h, hot_x, hot_y, .. } => {
                     if ctl.is_none() {
                         eprintln!("cursor shape {id:08x} {w}x{h} hot=({hot_x},{hot_y})")
@@ -159,6 +163,7 @@ fn receive(client: &Client, o: &HeadlessOptions, ctl: Option<&SessionCtl>) -> Re
                 while ended.is_none() {
                     match client.events.recv_timeout(Duration::from_millis(500)) {
                         Ok(Event::Bye(code)) => ended = Some(crate::session::bye_message(code).to_string()),
+                        Ok(Event::HostError { text, .. }) => ended = Some(text),
                         Ok(Event::Disconnected(why)) => ended = Some(why),
                         Ok(_) => {}
                         Err(_) => break,

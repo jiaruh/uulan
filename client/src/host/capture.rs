@@ -125,12 +125,16 @@ impl Capture {
     pub fn new(d: &Display) -> Result<Capture> {
         unsafe {
             let t0 = Instant::now();
-            let (adapter, output) = displays::open(d).ok_or_else(|| anyhow!("显示器 {} 已断开", d.name))?;
+            let (adapter, output) = displays::open(d)
+                .ok_or_else(|| super::reason::err(format!("对方电脑的显示器「{}」断开或关掉了，换一块显示器再连", d.name)))?;
             let desc = adapter.GetDesc1()?;
+            let name = String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string();
             let luid = ((desc.AdapterLuid.HighPart as i64) << 32) | desc.AdapterLuid.LowPart as i64;
-            let (device, ctx, reused) = device_for(&adapter, luid)?;
+            let (device, ctx, reused) = device_for(&adapter, luid).map_err(|e| super::reason::no_gpu(&name, &e))?;
             let t1 = Instant::now();
-            let vdev: ID3D11VideoDevice = device.cast().context("no D3D11 video device")?;
+            let vdev: ID3D11VideoDevice = device
+                .cast()
+                .map_err(|e| super::reason::no_gpu(&name, &anyhow::Error::new(e).context("no D3D11 video device")))?;
             let vctx: ID3D11VideoContext = ctx.cast()?;
             let mut freq = 0i64;
             let _ = QueryPerformanceFrequency(&mut freq);
@@ -149,7 +153,7 @@ impl Capture {
                 src_rotated: false,
                 vp: None,
                 vendor: desc.VendorId,
-                adapter: String::from_utf16_lossy(&desc.Description).trim_end_matches('\0').to_string(),
+                adapter: name,
                 native: ((r.right - r.left) as u32, (r.bottom - r.top) as u32),
                 qpc_freq: freq.max(1),
                 lost_logged: false,
@@ -182,7 +186,7 @@ impl Capture {
             if e.code() == E_ACCESSDENIED && !super::system_mode() {
                 anyhow::Error::new(SecureDesktop)
             } else {
-                e.into()
+                super::reason::duplication(e)
             }
         })?;
         let desc = dup.GetDesc();

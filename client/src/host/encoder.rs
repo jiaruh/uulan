@@ -305,9 +305,9 @@ impl Encoder {
                 }
             }
             if errors.is_empty() {
-                bail!("这台电脑没有可用的硬件视频编码器");
+                return Err(super::reason::err(super::reason::NO_ENCODER));
             }
-            bail!("硬件编码器都无法使用：{}", errors.join("; "))
+            Err(super::reason::encoders_failed(&errors.join("; ")))
         }
     }
 

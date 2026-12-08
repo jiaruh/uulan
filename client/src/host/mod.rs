@@ -16,6 +16,7 @@ mod input;
 pub(crate) use input::self_elevated;
 mod nvenc;
 mod privacy;
+mod reason;
 pub mod service;
 mod session;
 mod udp;
@@ -335,7 +336,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
     let udp = udp::Udp::bind(opts.port + 1)?;
     udp.start();
     let listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], opts.port)))
-        .with_context(|| format!("TCP 端口 {} 已被占用（另一个被控端在运行？）", opts.port))?;
+        .with_context(|| format!("TCP 端口 {} 已被占用：另一个 uulan（或别的程序）正在用它，退出它后再打开「允许被控」", opts.port))?;
     let name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
     let enabled = Arc::new(AtomicBool::new(true));
     let server = Arc::new(Server {
@@ -356,7 +357,9 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
             if !s.enabled.load(Relaxed) {
-                continue; // dropped: the viewer sees the connection closed
+                // The viewer is told why instead of seeing the connection close.
+                let _ = std::thread::Builder::new().name("host-refuse".into()).spawn(move || session::refuse_off(stream));
+                continue;
             }
             let s = s.clone();
             let _ = std::thread::Builder::new().name("host-session".into()).spawn(move || session::run(s, stream));

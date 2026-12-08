@@ -23,7 +23,7 @@ pub use decoder::hevc_available;
 
 use crate::net::{now_us, AudioQueue, Client, Frame, InputSender, Stats};
 use crate::session::{SessionCtl, SessionEnd, SessionRequest};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -713,12 +713,34 @@ pub fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
             end.error = out.error;
         }
         Err(e) => {
-            let msg = format!("{e:#}");
-            log_crumb(&format!("session_err {msg}"));
+            let msg = in_words(&e, "打开远程窗口时");
+            log_crumb(&format!("session_err {e:#}"));
             end.error = Some(msg);
         }
     }
     end
+}
+
+/// A viewer-side failure for the user: as is when it already explains itself (in Chinese), else
+/// the technical text inside a sentence saying where it broke and what to do.
+fn in_words(e: &anyhow::Error, when: &str) -> String {
+    let msg = format!("{e:#}");
+    if !e.to_string().is_ascii() {
+        return msg;
+    }
+    format!("{when}出错了（{msg}）。可以再连一次；一直这样的话，在「关于 › 导出日志」后把日志发给开发者")
+}
+
+/// The video decoder couldn't be opened.
+fn decoder_error(e: anyhow::Error, hevc: bool) -> anyhow::Error {
+    if !e.to_string().is_ascii() {
+        return e; // already says why (no HEVC decoder or extension)
+    }
+    let (codec, other) = if hevc { ("HEVC", "H.264") } else { ("H.264", "HEVC") };
+    e.context(format!(
+        "这台电脑打不开 {codec} 硬件解码，没法显示画面：显卡驱动没装好，或显卡不支持（没有显卡的电脑、虚拟机）。\
+         更新显卡驱动，或在连接设置里把编码换成 {other} 试试"
+    ))
 }
 
 fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<window::Outcome> {
@@ -751,7 +773,8 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
     // Create the D3D11 device and DXGI swap chain on the HWND owner thread BEFORE showing the
     // window, installing WH_KEYBOARD_LL, or minimizing eframe's OpenGL launcher window.
     log_crumb("renderer_new_start");
-    let renderer = renderer::Renderer::new(ui.video_hwnd(), shared.size(), shared.vsync.load(Relaxed))?;
+    let renderer = renderer::Renderer::new(ui.video_hwnd(), shared.size(), shared.vsync.load(Relaxed))
+        .context("这台电脑没法用 Direct3D 11 显示画面：显卡驱动没装好，或是在远程桌面 / 虚拟机里")?;
     shared.tearing.store(renderer.tearing(), Relaxed);
     log_crumb("renderer_new_ok");
 
@@ -766,8 +789,8 @@ fn session(req: SessionRequest, ctl: SessionCtl, client: Client) -> Result<windo
         let shared = shared.clone();
         std::thread::Builder::new().name("render".into()).spawn(move || {
             if let Err(e) = render_thread(renderer, &shared, stream_rx, hwnd) {
-                let msg = format!("{e:#}");
-                log_crumb(&format!("render_fatal {msg}"));
+                log_crumb(&format!("render_fatal {e:#}"));
+                let msg = in_words(&e, "显示画面时");
                 if !shared.quit.load(Relaxed) {
                     *shared.fatal.lock().unwrap() = Some(msg);
                     post(hwnd, WM_APP_FATAL, 0);
@@ -841,7 +864,8 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
     // Declare COM/MF guards first so `last`, `cur`, and `renderer` drop BEFORE MFShutdown/CoUninitialize
     // on both normal exit and early `?` error returns.
     let _com = ComGuard::init();
-    let _mf = MfGuard::startup()?;
+    let _mf = MfGuard::startup()
+        .context("这台电脑的 Windows 缺少媒体功能（N / KN 版系统），装上「媒体功能包」才能显示画面")?;
     let mut renderer = renderer;
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -861,7 +885,8 @@ fn render_thread(renderer: renderer::Renderer, shared: &Shared, streams: Receive
             drop(cur.take());
             renderer.invalidate_inputs();
             log_crumb(&format!("decoder_new_start {}x{}@{} hevc={}", s.video.0, s.video.1, s.fps, s.hevc));
-            let decoder = decoder::Decoder::new(&renderer.device, s.hevc, s.video.0, s.video.1, s.fps)?;
+            let decoder = decoder::Decoder::new(&renderer.device, s.hevc, s.video.0, s.video.1, s.fps)
+                .map_err(|e| decoder_error(e, s.hevc))?;
             log_crumb(&format!("decoder_new_ok {}", decoder.name));
             *shared.decoder_name.lock().unwrap() = decoder.name.to_string();
             s.stats.flag_vsync.store(shared.vsync.load(Relaxed), Relaxed);

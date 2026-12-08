@@ -12,7 +12,7 @@ use super::{log, Server};
 use crate::files::{Dir, EventFn, FileEvent, FileLink, Purpose, Shelf};
 use crate::net::{now_us, read_msg, write_msg};
 use crate::proto::*;
-use anyhow::{anyhow, Result};
+use anyhow::Result;
 use std::net::{IpAddr, Ipv4Addr, Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -91,9 +91,15 @@ impl Ctl {
         self.keyframe.store(true, Relaxed);
     }
 
-    /// Ends the session from a worker thread: the control thread sees the socket close.
-    fn fail(&self, why: String) {
+    /// Ends the session from a worker thread: the viewer is told why (T_HOST_ERROR, worth a
+    /// reconnect), then the control thread sees the socket close.
+    fn fail(&self, why: String, for_viewer: String) {
         *self.fail.lock().unwrap() = Some(why);
+        if self.hello_sent.load(Relaxed) {
+            let mut b = vec![HOST_ERROR_RETRY];
+            b.extend_from_slice(for_viewer.as_bytes());
+            self.send(T_HOST_ERROR, &b);
+        }
         let _ = self.tcp.lock().unwrap().shutdown(Shutdown::Both);
     }
 }
@@ -170,8 +176,19 @@ impl Session {
     }
 }
 
-fn ack_error(tcp: &mut TcpStream, status: u8) {
-    let _ = write_msg(tcp, T_HELLO_ACK, &[status]);
+/// A refused HelloAck: the status, then why in words (older viewers read only the status).
+fn ack_error(tcp: &mut TcpStream, status: u8, why: &str) {
+    let mut b = vec![status];
+    b.extend_from_slice(why.as_bytes());
+    let _ = write_msg(tcp, T_HELLO_ACK, &b);
+}
+
+/// A connection while 允许被控 is off: read the viewer's Hello, then say so.
+pub fn refuse_off(mut stream: TcpStream) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    if let Ok((T_HELLO, _)) = read_msg(&mut stream) {
+        ack_error(&mut stream, 3, super::reason::HOST_OFF);
+    }
 }
 
 pub(super) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -232,17 +249,21 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         return;
     }
     let mut r = Reader::new(&body);
-    let Some(version) = r.u16() else { return };
+    let Some(version) = r.u16() else { return ack_error(&mut rd, 3, super::reason::BAD_HELLO) };
     if version != VERSION {
         log(format!("client protocol v{version}, host v{VERSION}: rejected"));
-        return ack_error(&mut rd, 2);
+        return ack_error(&mut rd, 2, &super::reason::version_mismatch(version));
     }
     let (Some(req_w), Some(req_h), Some(req_fps), Some(req_kbps), Some(codec), Some(flags), Some(display_id), Some(pw_len)) =
         (r.u16(), r.u16(), r.u16(), r.u32(), r.u8(), r.u8(), r.u32(), r.u16())
     else {
-        return;
+        log("malformed Hello: rejected");
+        return ack_error(&mut rd, 3, super::reason::BAD_HELLO);
     };
-    let Some(pw) = r.bytes(pw_len as usize) else { return };
+    let Some(pw) = r.bytes(pw_len as usize) else {
+        log("malformed Hello: rejected");
+        return ack_error(&mut rd, 3, super::reason::BAD_HELLO);
+    };
     // Optional trailer (newer viewers, on an in-place reconnect): the window's video area, so the
     // stream starts at the window's size instead of being re-created at it right after.
     let hello_viewport = match (r.u16(), r.u16()) {
@@ -251,7 +272,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     };
     if !server.password_matches(pw) {
         log(format!("wrong password from {ip}"));
-        return ack_error(&mut rd, 1);
+        return ack_error(&mut rd, 1, "");
     }
 
     let fps = (req_fps as u32).clamp(10, server.opts.max_fps);
@@ -271,7 +292,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let all = displays::all();
     let Some(display) = displays::choose(&all, display_id) else {
         log("no display to capture");
-        return ack_error(&mut rd, 3);
+        return ack_error(&mut rd, 3, super::reason::NO_DISPLAY);
     };
 
     let token = {
@@ -351,13 +372,17 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
             .name("host-video".into())
             .spawn(move || video_main(ctl, udp, display, req, codec == 1, want_444, token, tx));
     }
-    let init = rx.recv().unwrap_or_else(|_| Err(anyhow!("video thread died")));
+    let init = rx.recv().unwrap_or_else(|_| Err(super::reason::err(super::reason::VIDEO_THREAD_DIED)));
     let init = match init {
         Ok(i) => i,
         Err(e) => {
             log(format!("failed to start: {e:#}"));
             // 4: the viewer says how to fix it (install the system service).
-            ack_error(&mut rd, if e.is::<super::capture::SecureDesktop>() { 4 } else { 3 });
+            if e.is::<super::capture::SecureDesktop>() {
+                ack_error(&mut rd, 4, "");
+            } else {
+                ack_error(&mut rd, 3, &super::reason::for_viewer(&e, "开始推流时"));
+            }
             session.stop("start failed", 0);
             server.finished(&session);
             return;
@@ -629,12 +654,12 @@ fn video_main(
     let _mf = match crate::win::MfGuard::startup() {
         Ok(m) => m,
         Err(e) => {
-            let _ = init_tx.send(Err(e));
+            let _ = init_tx.send(Err(e.context(super::reason::ForViewer(super::reason::NO_MEDIA_FEATURES.into()))));
             return;
         }
     };
     if ctl.stop.load(Relaxed) {
-        let _ = init_tx.send(Err(anyhow!("session replaced while waiting")));
+        let _ = init_tx.send(Err(super::reason::err(super::reason::REPLACED_WHILE_STARTING)));
         return;
     }
     raise_priority();
@@ -697,7 +722,7 @@ fn video_main(
     let mut enc = Some(enc);
     if let Err(e) = video_loop(&ctl, &udp, &mut cap, &mut enc, base, size, &next_id, &out, token) {
         log(format!("video pipeline stopped: {e:#}"));
-        ctl.fail(format!("video pipeline: {e}"));
+        ctl.fail(format!("video pipeline: {e:#}"), super::reason::for_viewer(&e, "推流中途"));
     }
     let t = Instant::now();
     drop(enc);

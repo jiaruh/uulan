@@ -40,6 +40,11 @@ pub const T_SECURE_DESKTOP: u8 = 0x22;
 /// drops this host's injected input to it (the host isn't elevated, e.g. not the system service);
 /// sent again while the viewer keeps trying. u8 0 = input goes through again. Older viewers ignore it.
 pub const T_INPUT_BLOCKED: u8 = 0x23;
+/// Host -> client, right before the host ends the session because something went wrong on its
+/// side: u8 flags (HOST_ERROR_RETRY: reconnecting may help), then UTF-8 text for the user. Older
+/// viewers ignore it and only see the connection close.
+pub const T_HOST_ERROR: u8 = 0x24;
+pub const HOST_ERROR_RETRY: u8 = 1;
 pub const BYE_REPLACED: u8 = 1;
 pub const BYE_CLOSED_ON_HOST: u8 = 2;
 

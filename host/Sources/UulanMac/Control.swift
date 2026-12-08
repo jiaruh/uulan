@@ -114,7 +114,7 @@ final class ControlServer {
                 bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard r == 0 else { throw HostError.socket("tcp bind :\(opts.port): errno \(errno)") }
+        guard r == 0 else { throw bindFailed("TCP", port: opts.port, errno: errno) }
         guard listen(fd, 4) == 0 else { throw HostError.socket("listen: \(errno)") }
 
         let t = Thread { [weak self] in
@@ -343,14 +343,17 @@ final class Session {
         let (type, payload) = first
         guard type == P.hello else { return }
         var r = Reader(payload)
-        guard let version = r.u16() else { return }
+        guard let version = r.u16() else { sendAck(status: 3, reason: ViewerReason.badHello); return }
         guard version == P.version else {
             log("client protocol v\(version), host v\(P.version): rejected")
-            sendAck(status: 2); return
+            sendAck(status: 2, reason: ViewerReason.versionMismatch(viewer: version)); return
         }
         guard let reqW = r.u16(), let reqH = r.u16(), let reqFps = r.u16(), let reqKbps = r.u32(),
               let codec = r.u8(), let flags = r.u8(), let displayId = r.u32(),
-              let pwLen = r.u16(), let pwBytes = r.bytes(Int(pwLen)) else { return }
+              let pwLen = r.u16(), let pwBytes = r.bytes(Int(pwLen)) else {
+            log("malformed Hello: rejected")
+            sendAck(status: 3, reason: ViewerReason.badHello); return
+        }
         guard let server = server, constantTimeEqual(pwBytes, Array(server.password.utf8)) else {
             log("wrong password from \(ipString(peerIP))")
             sendAck(status: 1); return
@@ -386,7 +389,7 @@ final class Session {
         let chosen = displays.first { $0.id == displayId } ?? displays.first { $0.isMain } ?? displays.first
         guard let chosen = chosen else {
             log("failed to start: no display (online \(DisplayWake.onlineDisplays().count))")
-            sendAck(status: 3); return
+            sendAck(status: 3, reason: ViewerReason.noDisplay); return
         }
 
         let want444 = (flags & P.flagChroma444) != 0
@@ -399,7 +402,7 @@ final class Session {
             )
         } catch {
             log("failed to start: \(error)")
-            sendAck(status: 3)
+            sendAck(status: 3, reason: ViewerReason.forError(error, when: "开始推流时"))
             return
         }
         if result.chroma444 { granted |= P.flagChroma444 }
@@ -549,7 +552,8 @@ final class Session {
         cap.onResumed = { [weak self] in self?.triggerKeyframe() }
         cap.onStoppedByUser = { [weak self] in
             DispatchQueue.global(qos: .userInitiated).async {
-                self?.stop(reason: "screen capture stopped from the screen-sharing menu")
+                self?.stop(reason: "screen capture stopped from the screen-sharing menu",
+                           hostError: (ViewerReason.stoppedFromMenu, retry: false))
             }
         }
         if audio {
@@ -721,7 +725,8 @@ final class Session {
     private func onMetricsTick() {
         if let silent = udp.clientSilenceUs(token: token), silent > Self.clientSilenceLimitUs {
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.stop(reason: "nothing from the client for \(silent / 1_000_000) s")
+                self?.stop(reason: "nothing from the client for \(silent / 1_000_000) s",
+                           hostError: (ViewerReason.clientSilent(seconds: silent / 1_000_000), retry: true))
             }
             return
         }
@@ -1075,7 +1080,8 @@ final class Session {
         } catch {
             log("resize to \(w)x\(h) failed: \(error)")
             curW = oldW; curH = oldH
-            stop(reason: "encoder restart failed")
+            stop(reason: "encoder restart failed",
+                 hostError: (ViewerReason.forError(error, when: "推流中途"), retry: true))
             return
         }
         enc.sendBacklogUs = { [udp] in udp.videoBacklogUs() }
@@ -1389,7 +1395,8 @@ final class Session {
         }
     }
 
-    func stop(reason: String, bye: UInt8 = 0) {
+    /// `hostError`: what went wrong here, told to the viewer (P.hostError) before the close.
+    func stop(reason: String, bye: UInt8 = 0, hostError: (String, retry: Bool)? = nil) {
         stateLock.lock()
         if stopped { stateLock.unlock(); return }
         stopped = true
@@ -1412,6 +1419,9 @@ final class Session {
         enc?.invalidate()
         inj?.releaseAll()
         udp.endSession(token: token)
+        if let (text, retry) = hostError, wasStarted {
+            send(P.hostError, [retry ? P.hostErrorRetry : 0] + Array(text.utf8))
+        }
         if bye != 0 && wasStarted { send(P.bye, [bye]) }
         fdLock.lock()
         if !fdClosed { shutdown(fd, SHUT_RDWR) }
@@ -1473,9 +1483,11 @@ final class Session {
         }
     }
 
-    private func sendAck(status: UInt8) {
+    /// A refused HelloAck: the status, then why in words (older viewers read only the status).
+    private func sendAck(status: UInt8, reason: String = "") {
         var w = Writer()
         w.u8(status)
+        w.raw(reason.utf8)
         send(P.helloAck, w.bytes)
     }
 }
