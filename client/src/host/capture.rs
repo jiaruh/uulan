@@ -117,12 +117,14 @@ unsafe fn device_for(
     Ok((device, ctx, false, video))
 }
 
-/// Where the pointer is drawn into the picture: its cursor handle and top-left corner in `src`.
+/// Where the pointer is drawn into the picture: its cursor handle, top-left corner in `src`,
+/// and scan-out rotation (so switching between GDI snapshot and DXGI scan-out invalidates it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct PointerAt {
     cursor: usize,
     x: i32,
     y: i32,
+    turns: u8,
 }
 
 struct DrawnPointer {
@@ -135,11 +137,15 @@ struct DrawnPointer {
 /// The mouse pointer drawn into the picture (the viewer asked for the cursor in the video).
 #[derive(Default)]
 struct Pointer {
-    /// Rendered pointer images by cursor handle (None: the cursor couldn't be rendered).
+    /// Rendered upright pointer images by cursor handle (None: the cursor couldn't be rendered).
     shapes: HashMap<usize, Option<Rc<Shape>>>,
+    /// Pre-rotated pointer images keyed by (cursor handle, scanout_turns) for rotated monitors.
+    rotated: HashMap<(usize, u8), Rc<Shape>>,
     drawn: Option<DrawnPointer>,
     /// 128×128 readback texture for the pixels under the pointer (render() caps shapes at 128).
     staging: Option<(ID3D11Texture2D, DXGI_FORMAT)>,
+    /// Rate-limit transient draw failures without permanently disabling cursor_in_video.
+    err_logged: bool,
 }
 
 struct Vp {
@@ -394,15 +400,25 @@ impl Capture {
         self.src.is_some()
     }
 
-    /// The pointer as it should be drawn now: None when it is hidden, on another monitor, or
-    /// can't be drawn (a rotated monitor's scan-out image, a non-BGRA picture).
+    /// Quarter turns clockwise needed to make `src` upright (0 when already upright or GDI snapshot).
+    fn scanout_turns(&self) -> u8 {
+        if self.src_rotated {
+            return 0;
+        }
+        match self.rotation {
+            DXGI_MODE_ROTATION_ROTATE90 => 1,
+            DXGI_MODE_ROTATION_ROTATE180 => 2,
+            DXGI_MODE_ROTATION_ROTATE270 => 3,
+            _ => 0,
+        }
+    }
+
+    /// The pointer as it should be drawn now, already oriented into `src`'s coordinates; None when
+    /// it is hidden, on another monitor, or `src` is a non-BGRA picture.
     unsafe fn pointer_now(&mut self) -> Option<(PointerAt, Rc<Shape>)> {
         let (sw, sh) = self.src.as_ref().map(|s| (s.1 as i32, s.2 as i32))?;
-        let upright = self.src_rotated
-            || self.rotation == DXGI_MODE_ROTATION_IDENTITY
-            || self.rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
         let bgra = self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM || self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-        if !upright || !bgra {
+        if !bgra {
             return None;
         }
         let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
@@ -413,19 +429,39 @@ impl Capture {
         let key = ci.hCursor.0 as usize;
         if self.pointer.shapes.len() > 64 {
             self.pointer.shapes.clear();
+            self.pointer.rotated.clear();
         }
-        let shape = self
+        let base = self
             .pointer
             .shapes
             .entry(key)
             .or_insert_with(|| super::cursor::render(ci.hCursor, 1.0).map(Rc::new))
             .clone()?;
-        let x = ci.ptScreenPos.x - self.origin.0 - shape.hot.0 as i32;
-        let y = ci.ptScreenPos.y - self.origin.1 - shape.hot.1 as i32;
-        if x >= sw || y >= sh || x + shape.w as i32 <= 0 || y + shape.h as i32 <= 0 {
+        let ux = ci.ptScreenPos.x - self.origin.0 - base.hot.0 as i32;
+        let uy = ci.ptScreenPos.y - self.origin.1 - base.hot.1 as i32;
+        let turns = self.scanout_turns();
+        let (x, y, rw, rh) = match turns {
+            1 => (uy, sh - ux - base.w as i32, base.h as i32, base.w as i32),
+            2 => (sw - ux - base.w as i32, sh - uy - base.h as i32, base.w as i32, base.h as i32),
+            3 => (sw - uy - base.h as i32, ux, base.h as i32, base.w as i32),
+            _ => (ux, uy, base.w as i32, base.h as i32),
+        };
+        if x >= sw || y >= sh || x + rw <= 0 || y + rh <= 0 {
             return None;
         }
-        Some((PointerAt { cursor: key, x, y }, shape))
+        let shape = if turns == 0 {
+            base
+        } else {
+            self.pointer
+                .rotated
+                .entry((key, turns))
+                .or_insert_with(|| {
+                    let (bgra, w, h) = crate::pixels::rotate_bgra(&base.bgra, base.w as usize * 4, (base.w, base.h), 4 - turns);
+                    Rc::new(Shape { w, h, hot: (0, 0), bgra })
+                })
+                .clone()
+        };
+        Some((PointerAt { cursor: key, x, y, turns }, shape))
     }
 
     /// The pointer moved or changed since it was last drawn into the picture: time for a new
@@ -443,10 +479,15 @@ impl Capture {
         if !self.cursor_in_video {
             return;
         }
-        if let Err(e) = unsafe { self.draw_pointer() } {
-            // Else every loop would ask for a new frame to draw it again.
-            super::log(format!("cursor in video: drawing the pointer failed, giving up: {e:#}"));
-            self.cursor_in_video = false;
+        match unsafe { self.draw_pointer() } {
+            Ok(()) => self.pointer.err_logged = false,
+            Err(e) => {
+                // Transient GPU/readback failure: keep cursor_in_video enabled so the next frame retries.
+                if !self.pointer.err_logged {
+                    super::log(format!("cursor in video: drawing the pointer failed (will retry): {e:#}"));
+                    self.pointer.err_logged = true;
+                }
+            }
         }
     }
 
@@ -539,13 +580,7 @@ impl Capture {
             let pitch = m.RowPitch as usize;
             let pixels = std::slice::from_raw_parts(m.pData as *const u8, pitch * (sh as usize - 1) + sw as usize * 4);
             // Desktop Duplication hands out the unrotated scan-out image of a rotated monitor.
-            let turns = match self.rotation {
-                _ if self.src_rotated => 0,
-                DXGI_MODE_ROTATION_ROTATE90 => 1,
-                DXGI_MODE_ROTATION_ROTATE180 => 2,
-                DXGI_MODE_ROTATION_ROTATE270 => 3,
-                _ => 0,
-            };
+            let turns = self.scanout_turns();
             if turns == 0 {
                 crate::pixels::bgra_to_nv12(pixels, pitch, (sw, sh), (w, h), &mut self.nv12);
             } else {
