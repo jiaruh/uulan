@@ -1677,6 +1677,11 @@ const NO_BROWSE: &str = "对方电脑不支持浏览文件";
 fn serve_dir(link: &Arc<Inner>, req: u32, path: &str, hidden: bool) {
     let Some(browse) = link.browse() else { return req_failed(link, req, NO_BROWSE) };
     let list = match (browse.access)() {
+        // The top level is only the check: `places` runs after the access ends (see Browse).
+        Ok(access) if path.is_empty() => {
+            drop(access);
+            browse_dir(path, hidden, &browse)
+        }
         Ok(_access) => browse_dir(path, hidden, &browse),
         Err(why) => Err(why),
     };
@@ -1792,7 +1797,9 @@ pub struct DirList {
 
 /// Host: what the viewer may browse.
 pub struct Browse {
-    /// The top level: places (Place) and drives / volumes (Drive), in the order shown.
+    /// The top level: places (Place) and drives / volumes (Drive), in the order shown. Called
+    /// without `access` in effect: the Windows system host looks the signed-in user up as
+    /// SYSTEM, which it can't while reading as that user (the list came back empty).
     pub places: Box<dyn Fn() -> Vec<DirEntry> + Send + Sync>,
     /// Called on a thread before it reads for the viewer; the access lasts while the value
     /// returned lives (the Windows system host reads as the signed-in user). Err: why not now.
@@ -3178,6 +3185,43 @@ mod tests {
         host.set_browse(Arc::new(Browse { places: Box::new(Vec::new), access: Box::new(|| Err("对方电脑还没有用户登录".into())) }));
         assert_eq!(viewer.list_dir("", false, t).unwrap_err(), "对方电脑还没有用户登录");
         assert_eq!(listing(&viewer_dir), Vec::<String>::new());
+        for d in [src, viewer_dir] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    /// The Windows system host: folders are read as the signed-in user (`access`), but the top
+    /// level is listed as SYSTEM (looking the user up fails while reading as them).
+    #[test]
+    fn browse_top_level_outside_access() {
+        use std::cell::Cell;
+        thread_local! { static AS_USER: Cell<bool> = const { Cell::new(false) }; }
+        struct AsUser;
+        impl Drop for AsUser {
+            fn drop(&mut self) {
+                AS_USER.with(|a| a.set(false));
+            }
+        }
+        let (src, viewer_dir) = (tmpdir("src"), tmpdir("viewer"));
+        fs::create_dir_all(src.join("docs")).unwrap();
+        fs::write(src.join("docs/a.txt"), b"a").unwrap();
+        let t = Duration::from_secs(10);
+        let (viewer, _vrx, host, _hrx) = pair(to(&src), to(&viewer_dir));
+        let top = src.clone();
+        host.set_browse(Arc::new(Browse {
+            places: Box::new(move || match AS_USER.with(|a| a.get()) {
+                true => Vec::new(),
+                false => place("文档", &top.join("docs"), EntryKind::Place).into_iter().collect(),
+            }),
+            access: Box::new(|| {
+                AS_USER.with(|a| a.set(true));
+                Ok(Box::new(AsUser))
+            }),
+        }));
+        let list = viewer.list_dir("", false, t).unwrap();
+        assert_eq!(list.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["文档"]);
+        let docs = viewer.list_dir(&list.entries[0].path, false, t).unwrap();
+        assert_eq!(docs.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["a.txt"]);
         for d in [src, viewer_dir] {
             let _ = fs::remove_dir_all(d);
         }

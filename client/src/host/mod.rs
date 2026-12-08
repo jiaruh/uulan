@@ -218,9 +218,23 @@ pub(crate) fn reveal(p: &std::path::Path) {
     }
 }
 
-/// Files and folders copied in Explorer.
-pub(crate) fn clipboard_files() -> Vec<std::path::PathBuf> {
-    crate::win::shell::clipboard_files()
+/// Files and folders copied in Explorer, for 接收对方复制的文件 (waits up to a second while
+/// another program has the clipboard open). Err: what to tell the viewer.
+pub(crate) fn copied_files() -> Result<Vec<std::path::PathBuf>, String> {
+    use crate::win::shell::{read_clipboard_files, ClipRead};
+    read_clipboard_files(std::time::Duration::from_secs(1)).map_err(|e| {
+        log(format!("file pull: no files taken off the clipboard: {e:?}"));
+        match e {
+            ClipRead::NoFiles => "对方电脑的剪贴板里没有文件：先在那台电脑上选中文件，按 Ctrl+C 复制".into(),
+            ClipRead::NotOnDisk => {
+                "对方复制的不是磁盘上的文件（比如压缩包里或手机里的文件）：先在那台电脑上把它们粘贴到某个文件夹，再从那里复制".into()
+            }
+            ClipRead::Busy => "对方电脑的剪贴板正被其他程序占用，请稍后再试".into(),
+            ClipRead::Unreadable(e) => {
+                format!("读不到对方电脑剪贴板里的文件（错误 0x{:08X}）：请在那台电脑上重新复制一次再试", e.code().0)
+            }
+        }
+    })
 }
 
 /// Grants SYSTEM / Administrators / interactive desktop users local COM access so Explorer in

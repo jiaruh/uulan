@@ -562,13 +562,14 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
             let Some(link) = link else {
                 return log("file pull without a file connection");
             };
-            let paths = super::clipboard_files();
-            if paths.is_empty() {
-                link.notice("对方电脑的剪贴板里没有文件：先在那台电脑上选中文件，按 Ctrl+C 复制");
-            } else {
-                log(format!("sending {} copied item(s) to the viewer", paths.len()));
-                link.send(paths);
-            }
+            // Off this thread: it injects input, and the clipboard may be busy for a moment.
+            let _ = std::thread::Builder::new().name("host-file-pull".into()).spawn(move || match super::copied_files() {
+                Ok(paths) => {
+                    log(format!("sending {} copied item(s) to the viewer", paths.len()));
+                    link.send(paths);
+                }
+                Err(why) => link.notice(&why),
+            });
         }
         T_PRIVACY => {
             let on = r.u8() == Some(1);

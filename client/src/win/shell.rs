@@ -111,27 +111,51 @@ unsafe fn hdrop_paths(h: HDROP) -> Vec<PathBuf> {
 
 /// Files and folders copied in Explorer (Ctrl+C), if any.
 pub fn clipboard_files() -> Vec<PathBuf> {
+    read_clipboard_files(std::time::Duration::from_millis(50)).unwrap_or_default()
+}
+
+/// Why no files could be taken off the clipboard.
+#[derive(Debug)]
+pub enum ClipRead {
+    /// Nothing copied as files (text, a picture, nothing).
+    NoFiles,
+    /// Copied things that aren't files on a disk: inside a zip, on a phone, mail attachments.
+    NotOnDisk,
+    /// Another program kept the clipboard open the whole time.
+    Busy,
+    /// The program that copied them didn't hand the list over.
+    Unreadable(windows::core::Error),
+}
+
+/// Files and folders copied in Explorer; waits up to `patience` while another program has the
+/// clipboard open.
+pub fn read_clipboard_files(patience: std::time::Duration) -> Result<Vec<PathBuf>, ClipRead> {
+    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP).is_err() {
-            return Vec::new();
+            let virtual_files = RegisterClipboardFormatW(windows::core::w!("FileGroupDescriptorW"));
+            return Err(if virtual_files != 0 && IsClipboardFormatAvailable(virtual_files).is_ok() {
+                ClipRead::NotOnDisk
+            } else {
+                ClipRead::NoFiles
+            });
         }
-        let mut opened = false;
-        for _ in 0..10 {
-            if OpenClipboard(None).is_ok() {
-                opened = true;
-                break;
+        let until = std::time::Instant::now() + patience;
+        while OpenClipboard(None).is_err() {
+            if std::time::Instant::now() >= until {
+                return Err(ClipRead::Busy);
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        if !opened {
-            return Vec::new();
-        }
         let out = match GetClipboardData(CF_HDROP) {
-            Ok(h) => hdrop_paths(HDROP(h.0)),
-            Err(_) => Vec::new(),
+            Ok(h) => Ok(hdrop_paths(HDROP(h.0))),
+            Err(e) => Err(ClipRead::Unreadable(e)),
         };
         let _ = CloseClipboard();
-        out
+        match out {
+            Ok(paths) if paths.is_empty() => Err(ClipRead::NoFiles),
+            out => out,
+        }
     }
 }
 
