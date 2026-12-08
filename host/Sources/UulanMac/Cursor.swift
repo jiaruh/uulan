@@ -10,6 +10,8 @@ final class CursorMonitor {
     private var sent: Set<UInt32> = []
     private let scale: Double
     private let send: (_ type: UInt8, _ payload: [UInt8]) -> Void
+    private let lock = NSLock()
+    private var stopped = false
 
     /// `scale` = stream pixels per display point, so the cursor matches the video.
     init(scale: Double, send: @escaping (_ type: UInt8, _ payload: [UInt8]) -> Void) {
@@ -17,9 +19,15 @@ final class CursorMonitor {
         self.send = send
     }
 
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
     func start() {
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !self.isStopped else { return }
             let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] _ in self?.poll() }
             RunLoop.main.add(t, forMode: .common)
             self.timer = t
@@ -28,6 +36,9 @@ final class CursorMonitor {
     }
 
     func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
         DispatchQueue.main.async {
             self.timer?.invalidate()
             self.timer = nil
@@ -35,6 +46,7 @@ final class CursorMonitor {
     }
 
     private func poll() {
+        guard !isStopped else { return }
         guard let cursor = NSCursor.currentSystem else { return }
         let image = cursor.image
         let size = image.size

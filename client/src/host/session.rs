@@ -55,6 +55,7 @@ impl Drop for PipelineGate {
 /// State shared by the session's threads.
 pub struct Ctl {
     pub stop: AtomicBool,
+    hello_sent: AtomicBool,
     tcp: Mutex<TcpStream>,
     keyframe: AtomicBool,
     last_keyframe_us: AtomicU64,
@@ -281,6 +282,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     };
     let ctl = Arc::new(Ctl {
         stop: AtomicBool::new(false),
+        hello_sent: AtomicBool::new(false),
         tcp: Mutex::new(stream),
         keyframe: AtomicBool::new(false),
         last_keyframe_us: AtomicU64::new(0),
@@ -384,6 +386,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         t.u8(STREAM_TARGETS_SCHEMA).u8(0).u16(fps as u16).u32(ctl.kbps.load(Relaxed)).u32(1);
         ctl.send(T_STREAM_TARGETS, &t.0);
     }
+    ctl.hello_sent.store(true, Relaxed);
     session.started.store(true, Relaxed);
     log(format!(
         "session started for {ip}: {} {}x{}@{fps} {kbps} kbps {} c444={} via {} on {} audio={} clipboard={} file_clip={} bidir={}",
@@ -797,7 +800,7 @@ fn video_loop(
             None => 16,
         };
         let got = cap.acquire(timeout)?;
-        if cap.secure_desktop != secure_desktop {
+        if ctl.hello_sent.load(Relaxed) && cap.secure_desktop != secure_desktop {
             secure_desktop = cap.secure_desktop;
             ctl.send(T_SECURE_DESKTOP, &[secure_desktop as u8]);
             log(if secure_desktop {

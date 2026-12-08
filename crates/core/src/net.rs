@@ -848,12 +848,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     }
     write_msg(&mut tcp, T_HELLO, &w.0)?;
 
-    tcp.set_read_timeout(Some(Duration::from_secs(15)))?;
-    let (ty, body) = read_msg(&mut tcp).map_err(|_| anyhow!("等待被控端回应超时或连接被关闭"))?;
-    tcp.set_read_timeout(None)?;
-    if ty != T_HELLO_ACK {
-        bail!("unexpected reply type {ty:#x}");
-    }
+    let (body, early_events) = read_hello_ack(&mut tcp)?;
     let mut r = Reader::new(&body);
     let status = r.u8().ok_or_else(|| anyhow!("short HelloAck"))?;
     match status {
@@ -960,6 +955,9 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     });
 
     let (ev_tx, ev_rx) = channel();
+    for ev in early_events {
+        let _ = ev_tx.send(ev);
+    }
 
     {
         let mut tcp = tcp;
@@ -1015,6 +1013,39 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
     std::thread::Builder::new().name("udp-rx".into()).spawn(move || rx.run())?;
 
     Ok(Client { info, input, stats, audio, frames: frame_rx, frame_sink, events: ev_rx, closer })
+}
+
+fn read_hello_ack(tcp: &mut TcpStream) -> Result<(Vec<u8>, Vec<Event>)> {
+    // Older Mac hosts (<= v0.4.0) started CursorMonitor before sending T_HELLO_ACK, so
+    // T_CURSOR_SHAPE (0x07) / T_CURSOR_SET (0x08) could arrive ahead of T_HELLO_ACK.
+    // Buffer a small number of those early cursor messages within the same 15 s deadline.
+    const MAX_EARLY: usize = 16;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut early = Vec::new();
+    let mut skipped = 0usize;
+    let res = loop {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+            break Err(anyhow!("等待被控端回应超时或连接被关闭"));
+        };
+        tcp.set_read_timeout(Some(rem))?;
+        let (ty, body) = match read_msg(tcp) {
+            Ok(m) => m,
+            Err(_) => break Err(anyhow!("等待被控端回应超时或连接被关闭")),
+        };
+        if ty == T_HELLO_ACK {
+            break Ok((body, early));
+        }
+        if matches!(ty, T_CURSOR_SHAPE | T_CURSOR_SET) && skipped < MAX_EARLY {
+            skipped += 1;
+            if let Some(ev) = parse_event(ty, &body) {
+                early.push(ev);
+            }
+            continue;
+        }
+        break Err(anyhow!("unexpected reply type {ty:#x}"));
+    };
+    let _ = tcp.set_read_timeout(None);
+    res
 }
 
 fn parse_event(ty: u8, body: &[u8]) -> Option<Event> {
@@ -1965,5 +1996,89 @@ mod tests {
             assert_eq!(combined & f, 0);
             combined |= f;
         }
+    }
+
+    fn test_params() -> Params {
+        Params {
+            width: 2560,
+            height: 1440,
+            fps: 120,
+            bitrate_kbps: 58_000,
+            hevc: false,
+            chroma_444: false,
+            cursor_in_video: false,
+            audio: true,
+            clipboard: true,
+            display_id: 0,
+            password: "secret".into(),
+            swap_ctrl_cmd: true,
+            viewport: None,
+        }
+    }
+
+    fn hello_ack_payload() -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(0) // status ok
+            .u32(42) // token
+            .u16(47801) // udp_port
+            .u16(2228) // width
+            .u16(1440) // height
+            .u16(120) // fps
+            .u32(58_000) // bitrate_kbps
+            .u8(0) // H.264
+            .u8(F_AUDIO | F_CLIPBOARD | F_TELEMETRY) // granted
+            .u32(1); // display_id
+        write_displays(
+            &mut w,
+            &[DisplayInfo { id: 1, width: 3456, height: 2234, main: true, name: "Built-in".into() }],
+        );
+        w.str8("MacBook Pro").u8(OS_MAC);
+        w.0
+    }
+
+    #[test]
+    fn connect_tolerates_early_cursor_shape_before_hello_ack() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let (ty, _) = read_msg(&mut s).unwrap();
+            assert_eq!(ty, T_HELLO);
+            // Simulate an older Mac host sending CursorShape (0x07) ahead of HelloAck (0x02).
+            let mut cur = Writer::default();
+            cur.u32(0x12345678).u16(1).u16(2).u16(2).u16(2).bytes(&[0u8; 16]);
+            write_msg(&mut s, T_CURSOR_SHAPE, &cur.0).unwrap();
+            write_msg(&mut s, T_HELLO_ACK, &hello_ack_payload()).unwrap();
+            // Keep socket alive until client drops it.
+            let _ = read_msg(&mut s);
+        });
+
+        let client = connect("127.0.0.1", port, &test_params()).expect("connect should succeed");
+        assert_eq!(client.info.host_name, "MacBook Pro");
+        assert_eq!(client.info.width, 2228);
+        assert_eq!(client.info.height, 1440);
+        match client.events.recv_timeout(Duration::from_secs(2)).unwrap() {
+            Event::CursorShape { id, hot_x, hot_y, w, h, bgra } => {
+                assert_eq!((id, hot_x, hot_y, w, h, bgra.len()), (0x12345678, 1, 2, 2, 2, 16));
+            }
+            _ => panic!("expected early CursorShape event to be preserved"),
+        }
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn connect_rejects_unexpected_reply_type() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = read_msg(&mut s).unwrap();
+            write_msg(&mut s, 0x55, &[1, 2, 3]).unwrap();
+        });
+
+        let err = connect("127.0.0.1", port, &test_params()).err().expect("should fail");
+        assert!(err.to_string().contains("unexpected reply type 0x55"), "got: {err}");
+        srv.join().unwrap();
     }
 }

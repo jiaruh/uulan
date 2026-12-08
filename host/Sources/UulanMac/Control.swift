@@ -234,9 +234,12 @@ final class Session {
     }
 
     private let writeLock = NSLock()
+    private let fdLock = NSLock()
     private let stateLock = NSLock()
     private let telemetryLock = NSLock()
 
+    private var sendClosed = false
+    private var fdClosed = false
     private var stopped = false
     private var started = false
     private var capture: ScreenCapture?
@@ -329,7 +332,13 @@ final class Session {
         self.server = server
     }
 
+    deinit {
+        closeFd()
+    }
+
     func run(first: (UInt8, [UInt8])) {
+        // LIFO: stop() shuts down the socket and drains writers before closeFd() recycles fd.
+        defer { closeFd() }
         defer { stop(reason: "connection closed") }
         let (type, payload) = first
         guard type == P.hello else { return }
@@ -381,7 +390,7 @@ final class Session {
         }
 
         let want444 = (flags & P.flagChroma444) != 0
-        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32)
+        let result: (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double)
         do {
             result = try startPipeline(
                 display: chosen, reqW: Int(reqW), reqH: Int(reqH),
@@ -419,7 +428,14 @@ final class Session {
         let late = stopped
         if !late { awdl = hold; awake = keepAwake }
         stateLock.unlock()
-        if late { hold?.release(); keepAwake.release() }
+        if late {
+            hold?.release()
+            keepAwake.release()
+            return
+        }
+        // Start TCP-producing background monitors only after HelloAck is on the wire,
+        // so CursorShape (0x07) / Clipboard / StreamTargets can never overtake HelloAck.
+        startSessionServices(cursorScale: result.cursorScale, flags: granted)
 
         log("session started for \(peerStr): \(chosen.name) \(result.width)x\(result.height)@\(result.activeFps)fps " +
             "(cap \(negotiatedFps)) \(result.activeKbps)kbps (cap \(negotiatedKbps)) " +
@@ -453,7 +469,7 @@ final class Session {
         display info: DisplayInfo, reqW: Int, reqH: Int,
         reqFps: Int, negotiatedFps: Int, negotiatedKbps: Int,
         hevc: Bool, chroma444: Bool, flags: UInt8, telemetryEnabled: Bool
-    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32) {
+    ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double) {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
         for _ in 0..<15 where !displays.contains(where: { $0.displayID == info.id }) {
@@ -550,70 +566,85 @@ final class Session {
         }
 
         stateLock.lock()
-        encoder = enc
-        input = inj
-        capture = cap
-        stateLock.unlock()
-
-        if !cursorInVideo {
-            let scale = Double(w) / Double(display.width)
-            let cm = CursorMonitor(scale: scale) { [weak self] t, p in self?.send(t, p) }
-            cm.start()
-            stateLock.lock(); cursor = cm; stateLock.unlock()
+        let alreadyStopped = stopped
+        if !alreadyStopped {
+            encoder = enc
+            input = inj
+            capture = cap
         }
-        if flags & P.flagClipboard != 0 {
+        stateLock.unlock()
+        if alreadyStopped {
+            cap.stop()
+            enc.invalidate()
+            udp.endSession(token: sessionToken)
+            throw HostError.capture("session stopped during startup")
+        }
+
+        let cursorScale = Double(w) / Double(display.width)
+        return (w, h, activeFps, activeKbps, actual444, ctrl.revision, cursorScale)
+    }
+
+    private func startSessionServices(cursorScale: Double, flags: UInt8) {
+        let cursorInVideo = flags & P.flagCursorInVideo != 0
+        let cm: CursorMonitor? = cursorInVideo ? nil : CursorMonitor(scale: cursorScale) { [weak self] t, p in
+            self?.send(t, p)
+        }
+        let cb: ClipboardSync? = (flags & P.flagClipboard == 0) ? nil : ClipboardSync(
             // One queue, so a copy announced later never overtakes an earlier one (counting
             // copied files can take a moment).
-            let cb = ClipboardSync(
-                send: { [weak self] text in
-                    guard let self else { return }
-                    self.withdrawRemoteFiles(clearPasteboard: false)
-                    let wasFiles = self.takeAnnouncedLocalFiles()
-                    self.clipQueue.async { [weak self] in
-                        if wasFiles { uulan_host_clear_files() }
-                        var w = Writer(capacity: text.utf8.count + 1)
-                        w.u8(P.clipText); w.raw(text.utf8)
-                        self?.send(P.clipboard, w.bytes)
-                    }
-                },
-                sendFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] paths in
-                    guard let self else { return }
-                    self.withdrawRemoteFiles(clearPasteboard: false)
-                    self.setAnnouncedLocalFiles(true)
-                    self.clipQueue.async { [weak self] in self?.announceFiles(paths) }
-                },
-                onWithdrawLocalFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] in
-                    guard let self else { return }
-                    self.withdrawRemoteFiles(clearPasteboard: false)
-                    if self.takeAnnouncedLocalFiles() {
-                        self.clipQueue.async { [weak self] in
-                            uulan_host_clear_files()
-                            self?.announceFiles([])
-                        }
-                    }
-                },
-                onLocalOverwrite: { [weak self] in
-                    self?.withdrawRemoteFiles(clearPasteboard: false)
+            send: { [weak self] text in
+                guard let self else { return }
+                self.withdrawRemoteFiles(clearPasteboard: false)
+                let wasFiles = self.takeAnnouncedLocalFiles()
+                self.clipQueue.async { [weak self] in
+                    if wasFiles { uulan_host_clear_files() }
+                    var w = Writer(capacity: text.utf8.count + 1)
+                    w.u8(P.clipText); w.raw(text.utf8)
+                    self?.send(P.clipboard, w.bytes)
                 }
-            )
-            cb.start()
-            stateLock.lock(); clipboard = cb; stateLock.unlock()
-        }
+            },
+            sendFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] paths in
+                guard let self else { return }
+                self.withdrawRemoteFiles(clearPasteboard: false)
+                self.setAnnouncedLocalFiles(true)
+                self.clipQueue.async { [weak self] in self?.announceFiles(paths) }
+            },
+            onWithdrawLocalFiles: flags & P.flagFileClip == 0 ? nil : { [weak self] in
+                guard let self else { return }
+                self.withdrawRemoteFiles(clearPasteboard: false)
+                if self.takeAnnouncedLocalFiles() {
+                    self.clipQueue.async { [weak self] in
+                        uulan_host_clear_files()
+                        self?.announceFiles([])
+                    }
+                }
+            },
+            onLocalOverwrite: { [weak self] in
+                self?.withdrawRemoteFiles(clearPasteboard: false)
+            }
+        )
 
         let timer = DispatchSource.makeTimerSource(queue: metricsQueue)
         timer.schedule(deadline: .now() + .milliseconds(500), repeating: .milliseconds(500))
         timer.setEventHandler { [weak self] in self?.onMetricsTick() }
+
         stateLock.lock()
         let alreadyStopped = stopped
         if !alreadyStopped {
+            cursor = cm
+            clipboard = cb
             metricsTimer = timer
         }
         stateLock.unlock()
+
         if alreadyStopped {
             timer.cancel()
+            timer.resume()
+            return
         }
+        cm?.start()
+        cb?.start()
         timer.resume()
-        return (w, h, activeFps, activeKbps, actual444, ctrl.revision)
     }
 
     private func triggerKeyframe() {
@@ -1382,8 +1413,12 @@ final class Session {
         inj?.releaseAll()
         udp.endSession(token: token)
         if bye != 0 && wasStarted { send(P.bye, [bye]) }
-        shutdown(fd, SHUT_RDWR)
-        close(fd)
+        fdLock.lock()
+        if !fdClosed { shutdown(fd, SHUT_RDWR) }
+        fdLock.unlock()
+        writeLock.lock()
+        sendClosed = true
+        writeLock.unlock()
         aw?.release()
         ka?.release()
         DispatchQueue.main.async { [self] in
@@ -1407,6 +1442,18 @@ final class Session {
 
     // MARK: - TCP framing
 
+    private func closeFd() {
+        writeLock.lock()
+        sendClosed = true
+        writeLock.unlock()
+        fdLock.lock()
+        if !fdClosed {
+            fdClosed = true
+            close(fd)
+        }
+        fdLock.unlock()
+    }
+
     private func readMessage() -> (UInt8, [UInt8])? { UulanMac.readMessage(fd) }
 
     func send(_ type: UInt8, _ payload: [UInt8]) {
@@ -1416,6 +1463,7 @@ final class Session {
         w.raw(payload)
         writeLock.lock()
         defer { writeLock.unlock() }
+        guard !sendClosed else { return }
         var sent = 0
         let total = w.bytes.count
         while sent < total {

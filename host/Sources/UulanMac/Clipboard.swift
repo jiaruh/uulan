@@ -17,7 +17,15 @@ final class ClipboardSync {
     private var ownFiles = -1
     /// Whether the most recent local copy we announced was a file list.
     private var announcedLocalFiles = false
+    private let stopLock = NSLock()
+    private var stopped = false
     static let maxBytes = 1 << 20 - 64
+
+    private var isStopped: Bool {
+        stopLock.lock()
+        defer { stopLock.unlock() }
+        return stopped
+    }
 
     init(
         pasteboard: NSPasteboard = .general,
@@ -39,7 +47,7 @@ final class ClipboardSync {
 
     func start(checkExistingFiles: Bool = false, skipChangeCount: Int = -1) {
         onMain { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isStopped else { return }
             self.lastChange = self.pb.changeCount
             if checkExistingFiles {
                 self.announceExistingFilesIfAny(skipChangeCount: skipChangeCount)
@@ -71,6 +79,9 @@ final class ClipboardSync {
     }
 
     func stop() {
+        stopLock.lock()
+        stopped = true
+        stopLock.unlock()
         onMain { [weak self] in
             guard let self else { return }
             self.timer?.invalidate()
@@ -96,6 +107,7 @@ final class ClipboardSync {
     }
 
     private func poll() {
+        guard !isStopped else { return }
         let cc = pb.changeCount
         guard cc != lastChange else { return }
         lastChange = cc
