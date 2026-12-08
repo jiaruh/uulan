@@ -226,6 +226,10 @@ private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
     p.chroma444 = bool("chroma_444", false)
     p.displayId = UInt32(clamping: int("display_id", 0))
     p.cursorInVideo = bool("cursor_in_video", false)
+    let sw = int("screen_w", 0), sh = int("screen_h", 0)
+    if sw > 0 && sh > 0 {
+        p.screen = (sw, sh, max(100, int("screen_scale", 100)))
+    }
     return p
 }
 

@@ -694,14 +694,26 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     }
 
     /// Reconnects in place without closing the window; rolls back to lastGoodParams on failure.
+    /// Panel pixels and scale of the display this window is currently on (for virtual displays).
+    private func windowScreen() -> (width: Int, height: Int, scale: Int)? {
+        if let n = window.screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            return ViewerSession.screenInfo(for: CGDirectDisplayID(n.uint32Value))
+        }
+        return nil
+    }
+
     func reconnect(to newParams: ViewerParams) {
         guard !closed else { return }
+        var params = newParams
+        if let sc = windowScreen() {
+            params.screen = sc
+        }
         let px = view.convertToBacking(view.bounds).size
         let vp: (width: Int, height: Int)? = (px.width >= 64 && px.height >= 64)
             ? (width: Int(px.width.rounded()), height: Int(px.height.rounded()))
             : nil
         reconnectCoordinator.reconnect(
-            to: newParams,
+            to: params,
             viewport: vp,
             detachCurrent: { self.detachCurrentSession() },
             attachSession: { [weak self] next in self?.attachNewSession(next) },

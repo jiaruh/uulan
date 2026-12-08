@@ -35,7 +35,7 @@
 @end
 
 void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool hidpi, uint32_t hz,
-                      uint32_t vendor, uint32_t serial, uint32_t *display_id) {
+                      uint32_t vendor, uint32_t serial, uint32_t *display_id, uint32_t *actual_hz) {
     @autoreleasepool {
         Class descClass = NSClassFromString(@"CGVirtualDisplayDescriptor");
         Class modeClass = NSClassFromString(@"CGVirtualDisplayMode");
@@ -70,15 +70,29 @@ void *uulan_vd_create(const char *name, uint32_t pixel_w, uint32_t pixel_h, bool
         // Only the mode wanted (macOS adds its scaled variants), so it's the one the display starts
         // in: a process that has used CoreGraphics before may never see this display's modes, so
         // it can't pick one afterwards. With hiDPI the size is in points, backed by twice that.
-        NSMutableArray *modes = [NSMutableArray array];
+        // Fall back from 144 Hz -> 120 Hz -> 60 Hz if a Mac rejects the higher refresh rate.
         uint32_t w = hidpi ? pixel_w / 2 : pixel_w, h = hidpi ? pixel_h / 2 : pixel_h;
-        [modes addObject:[[modeClass alloc] initWithWidth:w height:h refreshRate:hz]];
-        CGVirtualDisplaySettings *s = [[settingsClass alloc] init];
-        s.modes = modes;
-        s.hiDPI = hidpi ? 1 : 0;
-        if (![display applySettings:s]) return NULL;
+        uint32_t rates[3] = { hz, 120, 60 };
+        BOOL applied = NO;
+        uint32_t applied_hz = hz;
+        for (int i = 0; i < 3 && !applied; i++) {
+            uint32_t r = rates[i];
+            if (r > hz) continue;
+            BOOL dup = NO;
+            for (int j = 0; j < i; j++) {
+                if (rates[j] == r) { dup = YES; break; }
+            }
+            if (dup) continue;
+            CGVirtualDisplaySettings *s = [[settingsClass alloc] init];
+            s.modes = @[ [[modeClass alloc] initWithWidth:w height:h refreshRate:r] ];
+            s.hiDPI = hidpi ? 1 : 0;
+            applied = [display applySettings:s];
+            if (applied) { applied_hz = r; }
+        }
+        if (!applied) return NULL;
 
         *display_id = display.displayID;
+        if (actual_hz) { *actual_hz = applied_hz; }
         return (__bridge_retained void *)display;
     }
 }

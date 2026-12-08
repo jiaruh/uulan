@@ -18,9 +18,10 @@ final class VirtualScreen {
         var logicalWidth: Int { hiDPI ? pixelWidth / 2 : pixelWidth }
         var logicalHeight: Int { hiDPI ? pixelHeight / 2 : pixelHeight }
         /// macOS remembers a display's resolution and arrangement by vendor and serial: one per
-        /// spec, so another spec's never comes back.
+        /// spec (distinguishing 60 / 120 / 144 Hz), so another spec's never comes back.
         var serial: UInt32 {
-            (hiDPI ? 1 << 31 : 0) | (hz > 60 ? 1 << 30 : 0) | UInt32(pixelWidth & 0x3FFF) << 15 | UInt32(pixelHeight & 0x7FFF)
+            let hzBits: UInt32 = hz > 120 ? 2 : (hz > 60 ? 1 : 0)
+            return (hiDPI ? 1 << 31 : 0) | (hzBits << 29) | (UInt32(pixelWidth & 0x7FFF) << 14) | UInt32(pixelHeight & 0x3FFF)
         }
 
         var description: String {
@@ -42,6 +43,7 @@ final class VirtualScreen {
 
     private let handle: UnsafeMutableRawPointer
     let id: CGDirectDisplayID
+    let requestedSpec: Spec
     let spec: Spec
 
     /// UULAN_VIRTUAL_DISPLAY=always: sessions stream the virtual display even with real ones
@@ -69,18 +71,28 @@ final class VirtualScreen {
     }
 
     /// The display for a viewer showing the session on `screen` (pixels, scale in percent);
-    /// without one (older viewers), the requested stream size, else 1920x1080.
+    /// without one (older viewers), the requested stream size, else 1920x1080. When the viewer
+    /// explicitly asked for a smaller fixed stream size (`reqW`/`reqH`), fit to it so the GPU
+    /// doesn't render 4K only to downsample to 2K. Supports 60 / 120 / 144 Hz.
     static func spec(screen: (Int, Int, Int)?, reqW: Int, reqH: Int, fps: Int) -> Spec {
         var (w, h, scale) = screen ?? (reqW >= 640 && reqH >= 480 ? (reqW, reqH, 100) : (1920, 1080, 100))
+        if reqW >= 640, reqH >= 480, (w > reqW || h > reqH) {
+            let k = min(1, Double(reqW) / Double(w), Double(reqH) / Double(h))
+            w = Int((Double(w) * k).rounded())
+            h = Int((Double(h) * k).rounded())
+            scale = max(100, Int((Double(scale) * k).rounded()))
+        }
         // At most 8K; even sizes, so a HiDPI mode is exactly half.
         let fit = min(1, 7680 / Double(w), 4320 / Double(h))
         w = max(640, Int(Double(w) * fit)) & ~1
         h = max(480, Int(Double(h) * fit)) & ~1
-        // Scaled like the viewer's screen (a 4K monitor at 150% or more, a phone or iPad), when
-        // half its size is still a usable desktop; and past 3440x1800, which macOS won't show at 1x
-        // on a virtual display (3840x2160 at 1x comes out as 1920x1080).
-        let hiDPI = (scale >= 150 && w / 2 >= 960 && h / 2 >= 540) || w > 3440 || h > 1800
-        return Spec(pixelWidth: w, pixelHeight: h, hiDPI: hiDPI, hz: fps > 60 ? 120 : 60)
+        // 2x HiDPI for Retina / phone scales (>= 175%, so 2K@150% isn't forced down to 1280x720)
+        // and past 3440x1800 (which macOS won't show at 1x on a virtual display), keeping logical
+        // height usable on ultrawides like 3840x1080.
+        let hiDPI = (scale >= 175 && w / 2 >= 960 && h / 2 >= 540)
+            || ((w > 3440 || h > 1800) && h / 2 >= 600)
+        let hz = fps > 120 ? 144 : (fps > 60 ? 120 : 60)
+        return Spec(pixelWidth: w, pixelHeight: h, hiDPI: hiDPI, hz: hz)
     }
 
     /// The virtual display for a session starting while the Mac has no display of its own: made,
@@ -92,7 +104,7 @@ final class VirtualScreen {
         removal?.cancel()
         removal = nil
         // (Gone if macOS dropped it.)
-        if let cur = current, cur.spec == spec || users > 0, activeDisplays().contains(cur.id) {
+        if let cur = current, cur.requestedSpec == spec || users > 0, activeDisplays().contains(cur.id) {
             users += 1
             return cur.id
         }
@@ -125,16 +137,23 @@ final class VirtualScreen {
 
     private init?(_ spec: Spec) {
         var displayId: CGDirectDisplayID = 0
+        var actualHz: UInt32 = 0
         guard let handle = uulan_vd_create(
             "uulan 虚拟屏幕", UInt32(spec.pixelWidth), UInt32(spec.pixelHeight), spec.hiDPI, UInt32(spec.hz),
-            Self.vendor, spec.serial, &displayId
+            Self.vendor, spec.serial, &displayId, &actualHz
         ) else {
             log("virtual display: could not be made (\(spec))")
             return nil
         }
+        var effectiveSpec = spec
+        if actualHz > 0 && Int(actualHz) != spec.hz {
+            effectiveSpec.hz = Int(actualHz)
+            log("virtual display \(displayId): requested \(spec.hz)Hz, fell back to \(actualHz)Hz")
+        }
         self.handle = handle
         self.id = displayId
-        self.spec = spec
+        self.requestedSpec = spec
+        self.spec = effectiveSpec
         // It comes online asynchronously.
         let deadline = Date().addingTimeInterval(3)
         while !Self.activeDisplays().contains(id) && Date() < deadline {
@@ -144,8 +163,8 @@ final class VirtualScreen {
             log("virtual display \(id) did not come online within 3 s")
             return nil
         }
-        let mode = Self.configure(id, spec)
-        log("virtual display \(id) made: \(spec), mode \(mode)")
+        let mode = Self.configure(id, effectiveSpec)
+        log("virtual display \(id) made: \(effectiveSpec), mode \(mode)")
     }
 
     deinit {

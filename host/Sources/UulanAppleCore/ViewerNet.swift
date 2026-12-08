@@ -57,6 +57,9 @@ public struct ViewerParams: Equatable, Sendable {
     /// The window's video area in physical pixels on an in-place reconnect: sent after the
     /// password, so the host starts the stream at that size (hosts that don't know it ignore it).
     public var viewport: (width: Int, height: Int)?
+    /// The monitor the session window is shown on (physical pixels and scale in percent). Nil
+    /// falls back to `ViewerSession.localScreen` / the main display.
+    public var screen: (width: Int, height: Int, scale: Int)?
 
     public init(
         host: String,
@@ -72,7 +75,8 @@ public struct ViewerParams: Equatable, Sendable {
         chroma444: Bool = false,
         displayId: UInt32 = 0,
         cursorInVideo: Bool = false,
-        viewport: (width: Int, height: Int)? = nil
+        viewport: (width: Int, height: Int)? = nil,
+        screen: (width: Int, height: Int, scale: Int)? = nil
     ) {
         self.host = host
         self.port = port
@@ -88,6 +92,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.displayId = displayId
         self.cursorInVideo = cursorInVideo
         self.viewport = viewport
+        self.screen = screen
     }
 
     public static func == (lhs: ViewerParams, rhs: ViewerParams) -> Bool {
@@ -105,7 +110,10 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.displayId == rhs.displayId &&
             lhs.cursorInVideo == rhs.cursorInVideo &&
             lhs.viewport?.width == rhs.viewport?.width &&
-            lhs.viewport?.height == rhs.viewport?.height
+            lhs.viewport?.height == rhs.viewport?.height &&
+            lhs.screen?.width == rhs.screen?.width &&
+            lhs.screen?.height == rhs.screen?.height &&
+            lhs.screen?.scale == rhs.screen?.scale
     }
 }
 
@@ -429,10 +437,9 @@ public final class ViewerSession {
     /// one this size. iOS sets it at launch from UIScreen; on macOS nil means the main display.
     public static var localScreen: (width: Int, height: Int, scale: Int)?
 
-    private static func screenForHello() -> (width: Int, height: Int, scale: Int)? {
-        if let s = localScreen { return s }
-        #if os(macOS)
-        let id = CGMainDisplayID()
+    #if os(macOS)
+    /// Panel pixels and effective scale in percent for a macOS display (used for Hello's screen trailer).
+    public static func screenInfo(for id: CGDirectDisplayID) -> (width: Int, height: Int, scale: Int)? {
         guard let cur = CGDisplayCopyDisplayMode(id), cur.width > 0 else { return nil }
         // The panel's own pixels: a scaled mode ("looks like 2560x1440" on a 4K panel) renders
         // at another size and resamples.
@@ -441,6 +448,13 @@ public final class ViewerSession {
         let native = modes.first { $0.ioFlags & 0x0200_0000 != 0 }  // kDisplayModeNativeFlag
         let (w, h) = native.map { ($0.pixelWidth, $0.pixelHeight) } ?? (cur.pixelWidth, cur.pixelHeight)
         return (w, h, w * 100 / cur.width)
+    }
+    #endif
+
+    private static func screenForHello() -> (width: Int, height: Int, scale: Int)? {
+        if let s = localScreen { return s }
+        #if os(macOS)
+        return screenInfo(for: CGMainDisplayID())
         #else
         return nil
         #endif
@@ -489,7 +503,7 @@ public final class ViewerSession {
             req["viewport_w"] = v.width
             req["viewport_h"] = v.height
         }
-        if let sc = screenForHello(), sc.width > 0, sc.height > 0 {
+        if let sc = p.screen ?? screenForHello(), sc.width > 0, sc.height > 0 {
             req["screen_w"] = sc.width
             req["screen_h"] = sc.height
             req["screen_scale"] = max(100, sc.scale)

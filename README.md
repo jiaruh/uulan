@@ -270,7 +270,7 @@ Windows 安装包没有代码签名，SmartScreen 提示时点「更多信息 �
 期间重连会继续用这一块。
 
 Windows 被控端也一样：装了系统服务的电脑一块显示器都没有时（显示器深度待机后掉线、拔掉了，或者本来就没接），
-被控端会打开一块「uulan 虚拟显示器」，分辨率和刷新率跟控制端屏幕一致（缩放由 Windows 按推荐值定），会话结束
+被控端会打开一块「uulan 虚拟显示器」，分辨率、刷新率（最高 144 Hz）和缩放尽量跟控制端匹配，会话结束
 15 秒后关掉。它用的是开源的 [Virtual Display Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver)
 （MIT，SignPath Foundation 签名），随安装包一起提供：装系统服务时一起装上，平时是关着的。第一次装时 Windows
 可能会问要不要安装「SignPath Foundation」发布的设备软件，选「安装」；不装的话服务照常，只是没有这个功能。
