@@ -120,9 +120,23 @@ Section "uulan（必需）" SecMain
   File "/oname=uulan.ico" "${ICON}"
 !ifdef VDD
   SetOutPath "$INSTDIR\vdd"
-  File "${VDD}\MttVDD.inf"
-  File "${VDD}\MttVDD.dll"
-  File "${VDD}\MttVDD.cat"
+  SetOverwrite try
+  StrCpy $1 0
+  copy_vdd:
+    ClearErrors
+    File "${VDD}\MttVDD.inf"
+    File "${VDD}\MttVDD.dll"
+    File "${VDD}\MttVDD.cat"
+    ${If} ${Errors}
+      IntOp $1 $1 + 1
+      ${If} $1 < 10
+        DetailPrint "虚拟显示器驱动文件还被占用，1 秒后重试…"
+        Sleep 1000
+        Goto copy_vdd
+      ${EndIf}
+      DetailPrint "虚拟显示器驱动文件仍被占用，保留现有驱动继续安装"
+    ${EndIf}
+  SetOverwrite on
   SetOutPath "$INSTDIR"
 !endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -153,8 +167,10 @@ Section "-setup"
     ${If} $0 != 0
       MessageBox MB_ICONEXCLAMATION "系统服务没有装好（$0），锁屏和 UAC 弹窗暂时不能远程操作。$\r$\n\
 详情见 C:\ProgramData\uulan\service.log；也可以稍后在 uulan 的「本机」页重试。" /SD IDOK
+      WriteRegDWORD HKLM "${REGKEY}" "Service" 0
+    ${Else}
+      WriteRegDWORD HKLM "${REGKEY}" "Service" 1
     ${EndIf}
-    WriteRegDWORD HKLM "${REGKEY}" "Service" 1
   ${Else}
     nsExec::Exec 'sc.exe query uulan'
     Pop $0

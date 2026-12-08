@@ -460,6 +460,18 @@ unsafe fn disable() -> Result<()> {
     }
 }
 
+/// --setup-stop: disables our virtual monitor if a running/crashed host left it enabled so the
+/// installer can safely replace MttVDD.dll, and restores real monitors if none are on.
+pub fn disable_for_setup() {
+    if let Ok((set, found)) = unsafe { find() } {
+        if let Some(d) = found.ours.filter(|d| unsafe { enabled(d) }) {
+            if unsafe { set_state(&set, &d, false) }.is_ok() {
+                super::display_off::recover();
+            }
+        }
+    }
+}
+
 /// The system host starting: no session holds the monitor (a host before it may have left it on).
 pub fn cleanup() {
     let mut st = STATE.lock().unwrap();
@@ -468,7 +480,11 @@ pub fn cleanup() {
     if let Ok((set, found)) = unsafe { find() } {
         if let Some(d) = found.ours.filter(|d| unsafe { enabled(d) }) {
             match unsafe { set_state(&set, &d, false) } {
-                Ok(()) => log("virtual monitor: left on by an earlier host, removed"),
+                Ok(()) => {
+                    log("virtual monitor: left on by an earlier host, removed");
+                    // That host may have died with 熄屏 on (the real monitors' outputs off).
+                    super::display_off::recover();
+                }
                 Err(e) => log(format!("virtual monitor: {e:#}")),
             }
         }

@@ -44,8 +44,9 @@ use windows::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnviron
 use windows::Win32::System::RemoteDesktop::{WTSGetActiveConsoleSessionId, WTSQueryUserToken};
 use windows::Win32::System::Services::*;
 use windows::Win32::System::Threading::{
-    CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken, TerminateProcess,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW,
+    CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, GetProcessId, OpenEventW,
+    OpenProcessToken, SetEvent, TerminateProcess, WaitForSingleObject, CREATE_NO_WINDOW,
+    CREATE_UNICODE_ENVIRONMENT, EVENT_MODIFY_STATE, PROCESS_INFORMATION, STARTUPINFOW,
 };
 
 pub const NAME: PCWSTR = w!("uulan");
@@ -359,7 +360,7 @@ unsafe extern "system" fn handler(ctl: u32, _ty: u32, _data: *mut core::ffi::c_v
     match ctl {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
             STOP.store(true, Relaxed);
-            report(SERVICE_STOP_PENDING, 5000);
+            report(SERVICE_STOP_PENDING, 8000);
             NO_ERROR.0
         }
         SERVICE_CONTROL_INTERROGATE => NO_ERROR.0,
@@ -374,6 +375,25 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut PWSTR) {
     report(SERVICE_RUNNING, 0);
     supervise();
     report(SERVICE_STOPPED, 0);
+}
+
+/// Signals the child `--system-host` to stop gracefully, falling back to `TerminateProcess`
+/// only if it fails to exit within 5 seconds.
+unsafe fn stop_child(p: HANDLE) {
+    let pid = GetProcessId(p);
+    let mut signaled = false;
+    if pid != 0 {
+        let name = wide(&format!("Global\\uulan-system-host-stop-{pid}"));
+        if let Ok(ev) = OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(name.as_ptr())) {
+            signaled = SetEvent(ev).is_ok();
+            let _ = CloseHandle(ev);
+        }
+    }
+    if signaled && WaitForSingleObject(p, 5000) == WAIT_OBJECT_0 {
+        return;
+    }
+    let _ = TerminateProcess(p, 0);
+    WaitForSingleObject(p, 3000);
 }
 
 /// Keeps one system host in the console session.
@@ -401,8 +421,7 @@ fn supervise() {
                         }
                     } else {
                         log(format!("console session {s} -> {sid}: restarting the system host"));
-                        let _ = TerminateProcess(p, 0);
-                        WaitForSingleObject(p, 3000);
+                        stop_child(p);
                     }
                     let _ = CloseHandle(p);
                 }
@@ -425,8 +444,7 @@ fn supervise() {
     }
     if let Some((p, _, _)) = child {
         unsafe {
-            let _ = TerminateProcess(p, 0);
-            WaitForSingleObject(p, 3000);
+            stop_child(p);
             let _ = CloseHandle(p);
         }
     }
@@ -616,12 +634,41 @@ fn app_running() -> bool {
 pub fn run_system_host() -> Result<()> {
     super::SYSTEM_MODE.store(true, Relaxed);
     super::open_log_at(&data_dir().join("system-host.log"));
+    struct StopEvent(Option<HANDLE>);
+    impl StopEvent {
+        fn wait(&self, timeout_ms: u32) -> bool {
+            match self.0 {
+                Some(ev) => unsafe { WaitForSingleObject(ev, timeout_ms) == WAIT_OBJECT_0 },
+                None => {
+                    if timeout_ms > 0 {
+                        std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+                    }
+                    false
+                }
+            }
+        }
+    }
+    impl Drop for StopEvent {
+        fn drop(&mut self) {
+            if let Some(ev) = self.0.take() {
+                unsafe {
+                    let _ = CloseHandle(ev);
+                }
+            }
+        }
+    }
+    let stop_name = wide(&format!("Global\\uulan-system-host-stop-{}", std::process::id()));
+    let stop_ev = StopEvent(unsafe { CreateEventW(None, true, false, PCWSTR(stop_name.as_ptr())).ok() });
     let mut cached = None;
     let mut cfg = host_config(&mut cached);
     log(format!("system host: port {}, enabled {}", cfg.port, effective(&cfg)));
     super::vdisplay::cleanup();
     let mut warned = false;
     let server: Arc<Server> = loop {
+        if stop_ev.wait(0) {
+            log("system host: stop requested before start");
+            return Ok(());
+        }
         match super::start(HostOptions { port: cfg.port, password: cfg.password.clone(), ..Default::default() }) {
             Ok(s) => break s,
             Err(e) => {
@@ -629,7 +676,10 @@ pub fn run_system_host() -> Result<()> {
                     log(format!("system host: {e:#}; retrying (is the app still hosting?)"));
                     warned = true;
                 }
-                std::thread::sleep(Duration::from_secs(2));
+                if stop_ev.wait(2000) {
+                    log("system host: stop requested during startup retry");
+                    return Ok(());
+                }
                 cfg = host_config(&mut cached);
             }
         }
@@ -646,7 +696,11 @@ pub fn run_system_host() -> Result<()> {
     let mut grace_until = signed_in.then(|| Instant::now() + APP_GRACE);
     let mut app_seen = false;
     loop {
-        std::thread::sleep(Duration::from_secs(1));
+        if stop_ev.wait(1000) {
+            log("system host: stop requested, disconnecting");
+            server.disconnect();
+            return Ok(());
+        }
         let c = host_config(&mut cached);
         if c.port != cfg.port {
             log(format!("system host: port {} -> {}: restarting", cfg.port, c.port));
