@@ -100,7 +100,7 @@ struct SettingsView: View {
 
             Section("功能与会话") {
                 Toggle("传输系统声音", isOn: settingsBinding.audio)
-                Toggle("剪贴板同步（文本）", isOn: settingsBinding.clipboard)
+                Toggle("剪贴板同步（文本与文件通知）", isOn: settingsBinding.clipboard)
                 Toggle("光标画进视频", isOn: settingsBinding.cursorInVideo)
                 Toggle("控制 Windows 时 ⌘ 与 Control 互换", isOn: settingsBinding.swapCtrlCmd)
                 Toggle("默认显示性能统计", isOn: Binding(

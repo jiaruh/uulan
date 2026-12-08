@@ -43,6 +43,7 @@ fun SessionScreen(
 
     var showControlSidebar by remember { mutableStateOf(false) }
     var showFilesSheet by remember { mutableStateOf(false) }
+    var browsePath by remember(session.host, session.port) { mutableStateOf("") }
     var showCombosSheet by remember { mutableStateOf(false) }
     var showKeyboardBar by remember { mutableStateOf(false) }
     var softKeyboardOpen by remember { mutableStateOf(false) }
@@ -222,10 +223,15 @@ fun SessionScreen(
             elapsedSeconds = elapsedSeconds,
         )
 
-        if (session.transfers.isNotEmpty() && !showKeyboardBar) {
+        val coveredRightDp = with(density) { effectiveCoveredRightPx.toDp() }
+        val coveredBottomDp = with(density) { coveredBottomPx.toDp() }
+
+        if (session.transfers.isNotEmpty()) {
             TransferBarOverlay(
                 transfers = session.transfers,
-                onCancelAll = { engine.cancelAllTransfers() },
+                coveredRightDp = coveredRightDp,
+                bottomPaddingDp = if (showKeyboardBar) coveredBottomDp else 0.dp,
+                onCancel = { dir -> engine.cancelTransfer(dir) },
             )
         }
 
@@ -235,6 +241,7 @@ fun SessionScreen(
                     hostOs = session.info.hostOs,
                     softKeyboardOpen = softKeyboardOpen,
                     combos = session.combos,
+                    coveredRightDp = coveredRightDp,
                     onToggleSoftKeyboard = {
                         val next = !softKeyboardOpen
                         softKeyboardOpen = next
@@ -304,6 +311,8 @@ fun SessionScreen(
         RemoteFilesSheet(
             session = session,
             engine = engine,
+            initialPath = browsePath,
+            onPathChanged = { browsePath = it },
             onDismiss = { showFilesSheet = false },
         )
     }

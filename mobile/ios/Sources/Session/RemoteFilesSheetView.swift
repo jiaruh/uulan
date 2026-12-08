@@ -30,6 +30,7 @@ struct RemoteFilesSheetView: View {
     @State private var requestSeq = 0
     @State private var sortKey: RemoteFileSortKey = .name
     @State private var sortAscending = true
+    @State private var showHidden = false
 
     private static let topDisplayName = "对方电脑"
     private static let dateFormatter: DateFormatter = {
@@ -55,6 +56,14 @@ struct RemoteFilesSheetView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Menu {
+                        Toggle("显示隐藏文件", isOn: Binding(
+                            get: { showHidden },
+                            set: { next in
+                                showHidden = next
+                                loadDirectory(currentDir)
+                            }
+                        ))
+                        Divider()
                         ForEach(RemoteFileSortKey.allCases, id: \.self) { key in
                             Button {
                                 if sortKey == key {
@@ -311,7 +320,7 @@ struct RemoteFilesSheetView: View {
         let vid = viewModel.viewerId
 
         DispatchQueue.global(qos: .userInitiated).async {
-            let listing = MobileBridge.listDirectory(viewerId: vid, path: path, hidden: false)
+            let listing = MobileBridge.listDirectory(viewerId: vid, path: path, hidden: showHidden)
             DispatchQueue.main.async {
                 guard seq == requestSeq else { return }
                 loading = false

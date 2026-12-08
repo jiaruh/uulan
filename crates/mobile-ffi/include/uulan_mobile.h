@@ -135,6 +135,7 @@ size_t uulan_net_audio_pop(const UulanNet *h, int16_t *out, size_t n, uint32_t p
 char *uulan_clip_decode(const uint8_t *data, size_t len);
 char *uulan_files_fetch(uint64_t viewer, uint32_t clip);
 char *uulan_files_list_clip(uint64_t viewer, uint32_t clip);
+bool uulan_files_cancel_send(uint64_t viewer);
 bool uulan_files_cancel_recv(uint64_t viewer);
 bool uulan_files_cancel_all(uint64_t viewer);
 /// Returns JSON array [{dir: "send"|"recv", title, detail, fraction (float|null), cancelling}].

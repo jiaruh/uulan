@@ -14,6 +14,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -24,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uulan.app.core.ActiveSessionState
@@ -31,6 +36,9 @@ import com.uulan.app.core.SessionEngine
 import com.uulan.app.model.RemoteDirListing
 import com.uulan.app.model.RemoteFileEntry
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Card
@@ -53,21 +61,34 @@ import top.yukonga.miuix.kmp.icon.symbol.Ok
 import top.yukonga.miuix.kmp.icon.symbol.Refresh
 import top.yukonga.miuix.kmp.icon.symbol.Send
 import top.yukonga.miuix.kmp.preference.SwitchPreference
+import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.LocalDismissState
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.window.WindowBottomSheet
 
+private enum class RemoteSortKey(val label: String) {
+    Name("名称"),
+    Modified("修改日期"),
+    Size("大小"),
+}
+
 @Composable
 fun RemoteFilesSheet(
     session: ActiveSessionState,
     engine: SessionEngine,
+    initialPath: String = "",
+    onPathChanged: (String) -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var currentPath by remember { mutableStateOf("") }
+    var currentPath by remember { mutableStateOf(initialPath) }
+    var pathInput by remember { mutableStateOf(if (initialPath.isEmpty()) "对方电脑" else initialPath) }
     var showHidden by remember { mutableStateOf(false) }
+    var sortKey by remember { mutableStateOf(RemoteSortKey.Name) }
+    var sortAscending by remember { mutableStateOf(true) }
     var loading by remember { mutableStateOf(true) }
+    var listedOnce by remember { mutableStateOf(false) }
     var listing by remember { mutableStateOf(RemoteDirListing()) }
     var selectedPaths by remember { mutableStateOf(emptySet<String>()) }
     var clipboardInput by remember { mutableStateOf("") }
@@ -86,14 +107,48 @@ fun RemoteFilesSheet(
         selectedPaths = emptySet()
         scope.launch {
             val res = engine.listRemoteDir(path, hidden)
-            currentPath = res.dir.ifEmpty { path }
-            listing = res
+            if (res.error != null && !listedOnce && path.isNotEmpty()) {
+                val fallback = engine.listRemoteDir("", hidden)
+                val dir = fallback.dir
+                currentPath = dir
+                pathInput = if (dir.isEmpty()) "对方电脑" else dir
+                onPathChanged(dir)
+                listing = fallback
+                listedOnce = true
+            } else {
+                val dir = if (res.error == null) res.dir else path
+                currentPath = dir
+                pathInput = if (dir.isEmpty()) "对方电脑" else dir
+                onPathChanged(dir)
+                listing = res
+                if (res.error == null) listedOnce = true
+            }
             loading = false
         }
     }
 
+    val sortedEntries = remember(listing.entries, currentPath, sortKey, sortAscending) {
+        if (currentPath.isEmpty()) {
+            listing.entries
+        } else {
+            val cmp = Comparator<RemoteFileEntry> { a, b ->
+                val aFolder = a.isNavigable
+                val bFolder = b.isNavigable
+                if (aFolder != bFolder) return@Comparator if (aFolder) -1 else 1
+                val primary = when (sortKey) {
+                    RemoteSortKey.Modified -> a.modifiedMs.compareTo(b.modifiedMs)
+                    RemoteSortKey.Size -> a.size.compareTo(b.size)
+                    RemoteSortKey.Name -> 0
+                }
+                val order = if (primary != 0) primary else a.name.compareTo(b.name, ignoreCase = true)
+                if (sortAscending) order else -order
+            }
+            listing.entries.sortedWith(cmp)
+        }
+    }
+
     LaunchedEffect(Unit) {
-        loadDir("")
+        loadDir(initialPath)
     }
 
     WindowBottomSheet(
@@ -123,6 +178,7 @@ fun RemoteFilesSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -144,7 +200,7 @@ fun RemoteFilesSheet(
                 )
                 BasicComponent(
                     title = "接收对方复制的文件",
-                    summary = "拉取对方最近 Ctrl+C / ⌘C 复制的文件到 Download/uulan",
+                    summary = "拉取对方最近 Ctrl+C / ⌘C 复制的文件到${engine.downloadFolderLabel()}",
                     startAction = {
                         Icon(
                             painter = rememberSymbolPainter(MiuixIcons.Symbol.Copy),
@@ -224,6 +280,38 @@ fun RemoteFilesSheet(
                                 tint = MiuixTheme.colorScheme.onBackground,
                             )
                         }
+                        TextField(
+                            value = pathInput,
+                            onValueChange = { pathInput = it },
+                            label = "远程路径（回车跳转）",
+                            useLabelAsPlaceholder = true,
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                            keyboardActions = KeyboardActions(
+                                onGo = {
+                                    val trimmed = pathInput.trim().trim('"')
+                                    loadDir(if (trimmed == "对方电脑") "" else trimmed)
+                                },
+                            ),
+                            modifier = Modifier.weight(1f),
+                        )
+                        TextButton(
+                            text = "前往",
+                            enabled = !loading,
+                            onClick = {
+                                val trimmed = pathInput.trim().trim('"')
+                                loadDir(if (trimmed == "对方电脑") "" else trimmed)
+                            },
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         Text(
                             text = if (loading) "正在读取…" else "${listing.entries.size} 项 · 已选 ${selectedPaths.size} 项",
                             fontSize = 13.sp,
@@ -241,6 +329,23 @@ fun RemoteFilesSheet(
                             )
                         }
                     }
+
+                    WindowDropdownPreference(
+                        title = "排序方式",
+                        items = RemoteSortKey.entries.map {
+                            if (it == sortKey) "${it.label}（${if (sortAscending) "升序" else "降序"}）" else it.label
+                        },
+                        selectedIndex = RemoteSortKey.entries.indexOf(sortKey).coerceAtLeast(0),
+                        onSelectedIndexChange = { idx ->
+                            val picked = RemoteSortKey.entries[idx]
+                            if (picked == sortKey) {
+                                sortAscending = !sortAscending
+                            } else {
+                                sortKey = picked
+                                sortAscending = picked == RemoteSortKey.Name
+                            }
+                        },
+                    )
 
                     SwitchPreference(
                         title = "显示隐藏文件",
@@ -273,7 +378,7 @@ fun RemoteFilesSheet(
                         )
                     } else {
                         LazyColumn(modifier = Modifier.fillMaxWidth()) {
-                            items(listing.entries, key = { it.path }) { entry ->
+                            items(sortedEntries, key = { it.path }) { entry ->
                                 val selected = entry.path in selectedPaths
                                 RemoteFileRow(
                                     entry = entry,
@@ -322,9 +427,16 @@ private fun RemoteFileRow(
         "place" -> MiuixIcons.Symbol.HomeScreen
         else -> MiuixIcons.Symbol.File
     }
+    val dateStr = remember(entry.modifiedMs) {
+        if (entry.modifiedMs > 0L) {
+            SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.getDefault()).format(Date(entry.modifiedMs))
+        } else {
+            ""
+        }
+    }
     val summary = when (entry.kind) {
-        "file" -> formatBytes(entry.size)
-        "folder" -> "文件夹"
+        "file" -> listOfNotNull(dateStr.takeIf { it.isNotEmpty() }, formatBytes(entry.size)).joinToString(" · ")
+        "folder" -> if (dateStr.isNotEmpty()) "$dateStr · 文件夹" else "文件夹"
         "drive" -> "磁盘 / 卷"
         "place" -> "常用位置"
         else -> ""

@@ -172,6 +172,8 @@ object UulanNative {
 
     @JvmStatic external fun filesListClip(viewer: Long, clip: Int): String
 
+    @JvmStatic external fun filesCancelSend(viewer: Long): Boolean
+
     @JvmStatic external fun filesCancelRecv(viewer: Long): Boolean
 
     @JvmStatic external fun filesCancelAll(viewer: Long): Boolean

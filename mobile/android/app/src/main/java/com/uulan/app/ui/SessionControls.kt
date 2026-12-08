@@ -424,14 +424,23 @@ private fun QuickRailButton(
 @Composable
 fun BoxScope.TransferBarOverlay(
     transfers: List<TransferItem>,
-    onCancelAll: () -> Unit,
+    coveredRightDp: Dp = 0.dp,
+    bottomPaddingDp: Dp = 0.dp,
+    onCancel: (dir: String) -> Unit,
 ) {
     if (transfers.isEmpty()) return
     Column(
         modifier = Modifier
             .align(Alignment.BottomCenter)
-            .windowInsetsPadding(WindowInsets.navigationBars.union(WindowInsets.displayCutout))
-            .padding(horizontal = 16.dp, vertical = 14.dp)
+            .padding(bottom = bottomPaddingDp)
+            .windowInsetsPadding(
+                if (bottomPaddingDp > 0.dp) {
+                    WindowInsets.displayCutout.only(WindowInsetsSides.Left + WindowInsetsSides.Right)
+                } else {
+                    WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+                },
+            )
+            .padding(start = 16.dp, end = 16.dp + coveredRightDp, top = 8.dp, bottom = 10.dp)
             .widthIn(max = 460.dp)
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
@@ -465,7 +474,7 @@ fun BoxScope.TransferBarOverlay(
                         fontWeight = FontWeight.SemiBold,
                         modifier = Modifier
                             .clip(RoundedCornerShape(6.dp))
-                            .clickable(enabled = !item.cancelling) { onCancelAll() }
+                            .clickable(enabled = !item.cancelling) { onCancel(item.dir) }
                             .padding(horizontal = 6.dp, vertical = 2.dp),
                     )
                 }
@@ -776,6 +785,13 @@ fun SessionControlSidebar(
                                     onOpenFiles()
                                 },
                             )
+                            if (session.transfers.isNotEmpty()) {
+                                BasicComponent(
+                                    title = "取消所有传输",
+                                    summary = "中止正在进行的上传与下载",
+                                    onClick = { engine.cancelAllTransfers() },
+                                )
+                            }
                             BasicComponent(
                                 title = "重置画面缩放",
                                 startAction = {

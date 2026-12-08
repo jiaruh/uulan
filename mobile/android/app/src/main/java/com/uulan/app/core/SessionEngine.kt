@@ -159,6 +159,7 @@ class SessionEngine private constructor(context: Context) {
         scope.launch {
             runCatching {
                 UulanNative.init(appContext.filesDir.absolutePath, downloadDir.absolutePath)
+                cleanStagedSendFiles()
                 val loadedRaw = AppConfig.fromJsonString(UulanNative.configLoad())
                 val codecs = DeviceCodecs.inspect()
                 val loaded = sanitizeLoadedConfig(loadedRaw, codecs)
@@ -677,6 +678,14 @@ class SessionEngine private constructor(context: Context) {
                 }
             }
 
+            UulanNative.EV_CLIPBOARD_FILES -> {
+                val json = data?.toString(Charsets.UTF_8) ?: return
+                val label = runCatching { JSONObject(json).optString("label", "") }.getOrNull().orEmpty()
+                if (label.isNotEmpty()) {
+                    showNotice("对方复制了$label，可在「文件 › 接收对方复制的文件」中接收")
+                }
+            }
+
             UulanNative.EV_NOTICE -> {
                 val msg = data?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() } ?: return
                 showNotice(msg)
@@ -685,6 +694,9 @@ class SessionEngine private constructor(context: Context) {
             UulanNative.EV_TRANSFER -> {
                 val json = data?.toString(Charsets.UTF_8) ?: "[]"
                 val items = TransferItem.listFromJson(json)
+                if (items.isEmpty()) {
+                    cleanStagedSendFiles()
+                }
                 _state.update { s ->
                     val sess = s.session ?: return@update s
                     s.copy(session = sess.copy(transfers = items))
@@ -985,6 +997,7 @@ class SessionEngine private constructor(context: Context) {
             runCatching { UulanNative.netClose(h) }
             runCatching { UulanNative.netFree(h) }
         }
+        cleanStagedSendFiles()
     }
 
     // ---- Foreground / visibility / viewport ----
@@ -1288,7 +1301,7 @@ class SessionEngine private constructor(context: Context) {
             val vid = activeViewerId
             val arr = JSONArray().apply { paths.forEach { put(it) } }.toString()
             if (UulanNative.filesDownload(vid, arr)) {
-                showNotice("已开始下载到 Download/uulan")
+                showNotice("已开始下载到 ${downloadFolderLabel()}")
             } else {
                 showNotice("下载请求失败")
             }
@@ -1299,11 +1312,13 @@ class SessionEngine private constructor(context: Context) {
         if (uris.isEmpty()) return
         scope.launch {
             if (!ensureFileConnection()) return@launch
+            showNotice(if (uris.size == 1) "正在准备发送文件…" else "正在准备发送 ${uris.size} 个文件…")
             val stageRoot = File(appContext.cacheDir, "uulan-send/${UUID.randomUUID()}").apply { mkdirs() }
             val stagedPaths = ArrayList<String>()
-            for (uri in uris) {
-                val name = resolveDisplayName(uri) ?: "file_${stagedPaths.size}"
-                val target = File(stageRoot, name)
+            uris.forEachIndexed { idx, uri ->
+                val name = resolveDisplayName(uri)?.takeIf { it.isNotBlank() } ?: "file_$idx"
+                val subDir = File(stageRoot, idx.toString()).apply { mkdirs() }
+                val target = File(subDir, name)
                 val ok = runCatching {
                     appContext.contentResolver.openInputStream(uri)?.use { input ->
                         target.outputStream().use { output -> input.copyTo(output) }
@@ -1314,6 +1329,7 @@ class SessionEngine private constructor(context: Context) {
                 }
             }
             if (stagedPaths.isEmpty()) {
+                stageRoot.deleteRecursively()
                 showNotice("无法读取所选文件")
                 return@launch
             }
@@ -1321,7 +1337,21 @@ class SessionEngine private constructor(context: Context) {
             if (UulanNative.filesSend(activeViewerId, arr)) {
                 showNotice("正在发送 ${stagedPaths.size} 个文件…")
             } else {
+                stageRoot.deleteRecursively()
                 showNotice("发送文件失败")
+            }
+        }
+    }
+
+    fun cancelTransfer(dir: String) {
+        val vid = activeViewerId
+        if (vid != 0L) {
+            scope.launch {
+                if (dir == "recv") {
+                    UulanNative.filesCancelRecv(vid)
+                } else {
+                    UulanNative.filesCancelSend(vid)
+                }
             }
         }
     }
@@ -1336,6 +1366,21 @@ class SessionEngine private constructor(context: Context) {
     }
 
     fun downloadDirPath(): String = downloadDir.absolutePath
+
+    fun downloadFolderLabel(): String {
+        val public = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "uulan")
+        return if (downloadDir.absolutePath == public.absolutePath) {
+            "Download/uulan"
+        } else {
+            "应用下载目录（路径见「关于」页）"
+        }
+    }
+
+    private fun cleanStagedSendFiles() {
+        runCatching {
+            File(appContext.cacheDir, "uulan-send").takeIf { it.exists() }?.deleteRecursively()
+        }
+    }
 
     private fun resolveDisplayName(uri: Uri): String? {
         runCatching {

@@ -18,11 +18,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::{
-    clip_decode_impl, files_cancel_all_impl, files_cancel_recv_impl, files_download_impl, files_fetch_impl,
-    files_list_clip_impl, files_list_dir_impl, files_send_impl, files_transfer_status_impl, mobile_build_params_impl,
-    mobile_config_load_impl, mobile_config_save_impl, mobile_discover_impl, mobile_init_impl,
-    net_clipboard_files_impl, net_close_impl, net_connect_impl, net_info_impl, net_start_impl, net_stats_impl,
-    viewer_bind_net_impl, viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_files_impl, NetSession,
+    clip_decode_impl, files_cancel_all_impl, files_cancel_recv_impl, files_cancel_send_impl, files_download_impl,
+    files_fetch_impl, files_list_clip_impl, files_list_dir_impl, files_send_impl, files_transfer_status_impl,
+    mobile_build_params_impl, mobile_config_load_impl, mobile_config_save_impl, mobile_discover_impl,
+    mobile_init_impl, net_clipboard_files_impl, net_close_impl, net_connect_impl, net_info_impl, net_start_impl,
+    net_stats_impl, viewer_bind_net_impl, viewer_file_close_impl, viewer_file_connect_impl, viewer_offer_files_impl,
+    NetSession,
 };
 use uulan_core::files::ClipFiles;
 use uulan_core::session_ui;
@@ -845,6 +846,15 @@ pub extern "system" fn Java_com_uulan_app_core_UulanNative_filesListClip<'a>(
 ) -> jni::sys::jstring {
     let out = files_list_clip_impl(viewer as u64, clip as u32);
     new_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_uulan_app_core_UulanNative_filesCancelSend(
+    _env: JNIEnv,
+    _class: JClass,
+    viewer: jlong,
+) -> jboolean {
+    files_cancel_send_impl(viewer as u64) as jboolean
 }
 
 #[no_mangle]

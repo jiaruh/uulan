@@ -413,6 +413,10 @@ enum MobileBridge {
         return json.withCString { uulan_files_send(viewerId, $0) }
     }
 
+    static func cancelSend(viewerId: UInt64) -> Bool {
+        uulan_files_cancel_send(viewerId)
+    }
+
     static func cancelRecv(viewerId: UInt64) -> Bool {
         uulan_files_cancel_recv(viewerId)
     }

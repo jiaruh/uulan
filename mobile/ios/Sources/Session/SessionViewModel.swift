@@ -297,6 +297,7 @@ final class SessionViewModel: ObservableObject {
         toastTimer?.invalidate()
         toastTimer = nil
         UIApplication.shared.isIdleTimerDisabled = false
+        cleanupStagedSendURLs()
         detachCurrentSession()
         onClosed(closeReason)
     }
@@ -343,6 +344,26 @@ final class SessionViewModel: ObservableObject {
         case let .transfer(json):
             if let rows = TransferRowModel.parseArray(json: json) {
                 transferRows = rows
+                if rows.isEmpty {
+                    cleanupStagedSendURLs()
+                }
+            }
+        case let .chroma(chroma444):
+            info = session.info
+            statsSnapshot.codecLabel = ViewerCodecLabel.label(hevc: info.hevc, chroma444: info.chroma444)
+            if !statsText.isEmpty {
+                statsText = ViewerStatsFormatter.format(
+                    width: statsSnapshot.width,
+                    height: statsSnapshot.height,
+                    hevc: info.hevc,
+                    chroma444: info.chroma444,
+                    fps: Double(statsSnapshot.fps),
+                    rttUs: UInt64(max(0, statsSnapshot.rttMs)) * 1000,
+                    mbps: statsSnapshot.mbps
+                )
+            }
+            if !chroma444 {
+                showToast("对方已从 4:4:4 降级为 4:2:0", duration: 4.0)
             }
         case let .closed(reason):
             let flags = session.closeFlags
@@ -841,9 +862,14 @@ final class SessionViewModel: ObservableObject {
 
     func sendPickedFileURLs(_ urls: [URL]) {
         guard !urls.isEmpty else { return }
+        let tmpRoot = FileManager.default.temporaryDirectory.standardizedFileURL.path
+        for url in urls where url.standardizedFileURL.path.hasPrefix(tmpRoot) {
+            stagedSendURLs.append(url)
+        }
         ensureFileLinkAsync { [weak self] ok in
             guard let self else { return }
             guard ok else {
+                self.cleanupStagedSendURLs()
                 self.showToast("无法建立文件传输连接")
                 return
             }
@@ -857,10 +883,20 @@ final class SessionViewModel: ObservableObject {
                         let label = urls.count == 1 ? "「\(name)」" : "「\(name)」等 \(urls.count) 项"
                         self.showToast("正在发送\(label)…")
                     } else {
+                        self.cleanupStagedSendURLs()
                         self.showToast("发送失败：文件连接未就绪")
                     }
                 }
             }
+        }
+    }
+
+    private func cleanupStagedSendURLs() {
+        guard !stagedSendURLs.isEmpty else { return }
+        let urls = stagedSendURLs
+        stagedSendURLs.removeAll()
+        for url in urls {
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
@@ -882,7 +918,7 @@ final class SessionViewModel: ObservableObject {
             if dir == "recv" {
                 _ = MobileBridge.cancelRecv(viewerId: vid)
             } else {
-                _ = MobileBridge.cancelAll(viewerId: vid)
+                _ = MobileBridge.cancelSend(viewerId: vid)
             }
         }
     }

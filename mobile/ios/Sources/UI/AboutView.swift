@@ -19,6 +19,7 @@ struct AboutView: View {
 
                 LabeledContent("版本", value: AppVersion.display)
                 LabeledContent("协议版本", value: "v\(P.version)")
+                LabeledContent("文件保存位置", value: "「文件」App › 我的设备 › uulan › Downloads")
             }
 
             Section {

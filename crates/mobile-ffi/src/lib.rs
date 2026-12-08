@@ -930,13 +930,17 @@ pub fn set_viewer_link(viewer: u64, link: Option<FileLink>) {
     let shelf = viewer_shelf(viewer);
     if let Some(ref l) = link {
         l.set_shelf(shelf);
-    } else {
-        shelf.clear();
     }
-    let mut v = VIEWER_LINKS.lock().unwrap();
-    v.retain(|(id, _)| *id != viewer);
-    if let Some(l) = link {
-        v.push((viewer, l));
+    let old = {
+        let mut v = VIEWER_LINKS.lock().unwrap();
+        let old = v.iter().position(|(id, _)| *id == viewer).map(|idx| v.remove(idx).1);
+        if let Some(l) = link {
+            v.push((viewer, l));
+        }
+        old
+    };
+    if let Some(l) = old {
+        l.close();
     }
 }
 
@@ -1215,13 +1219,13 @@ pub unsafe extern "C" fn uulan_files_list_clip(viewer: u64, clip: u32) -> *mut c
     c_string(&files_list_clip_impl(viewer, clip))
 }
 
-pub(crate) fn files_cancel_recv_impl(viewer: u64) -> bool {
-    let ok = viewer_link(viewer).is_some_and(|l| l.cancel(Dir::Recv));
+fn files_cancel_dir(viewer: u64, dir: Dir) -> bool {
+    let ok = viewer_link(viewer).is_some_and(|l| l.cancel(dir));
     if ok {
         let changed_json = {
             let tr = viewer_transfers(viewer);
             let mut guard = tr.lock().unwrap();
-            if guard.set_cancelling(Dir::Recv) {
+            if guard.set_cancelling(dir) {
                 Some(guard.to_json().to_string())
             } else {
                 None
@@ -1232,6 +1236,19 @@ pub(crate) fn files_cancel_recv_impl(viewer: u64) -> bool {
         }
     }
     ok
+}
+
+pub(crate) fn files_cancel_send_impl(viewer: u64) -> bool {
+    files_cancel_dir(viewer, Dir::Send)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn uulan_files_cancel_send(viewer: u64) -> bool {
+    files_cancel_send_impl(viewer)
+}
+
+pub(crate) fn files_cancel_recv_impl(viewer: u64) -> bool {
+    files_cancel_dir(viewer, Dir::Recv)
 }
 
 #[no_mangle]
@@ -1464,7 +1481,18 @@ mod tests {
         .unwrap();
         assert!(status.is_array());
 
+        assert!(!unsafe { uulan_files_cancel_send(viewer_id) });
+        assert!(!unsafe { uulan_files_cancel_recv(viewer_id) });
         assert!(!unsafe { uulan_files_cancel_all(viewer_id) });
+
+        // Replacing the file link closes the previous link without clearing the viewer's shelf.
+        let prev_link = viewer_link(viewer_id).unwrap();
+        set_viewer_link(viewer_id, None);
+        assert!(prev_link.is_closed());
+        assert!(!host_link.list_clip(
+            serde_json::from_str::<Value>(&viewer_offer_files_impl(viewer_id, &json!([local_file.to_string_lossy()]).to_string()).unwrap()).unwrap()["id"].as_u64().unwrap() as u32,
+            Duration::from_millis(50)
+        ).is_ok()); // link closed, shelf itself still holds entries
 
         unsafe { uulan_viewer_file_close(viewer_id) };
         host_link.close();
