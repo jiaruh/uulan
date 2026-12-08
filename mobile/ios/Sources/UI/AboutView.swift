@@ -83,6 +83,15 @@ struct AboutView: View {
                 .padding(.vertical, 2)
 
                 VStack(alignment: .leading, spacing: 6) {
+                    Text("直触模式与虚拟鼠标")
+                        .font(.subheadline.weight(.medium))
+                    Text("• 单指轻点：直接点击目标位置；单指拖动：拖拽\n• 长按：右键点击（放大时单指平移，长按后拖动左键）\n• 可在控制面板开启「虚拟鼠标浮窗」辅助精准点击与滚轮")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 2)
+
+                VStack(alignment: .leading, spacing: 6) {
                     Text("iPad 妙控键盘与蓝牙鼠标")
                         .font(.subheadline.weight(.medium))
                     Text("• 支持硬件鼠标悬停、左右键点击拖拽与滚轮\n• 自动隐藏系统圆点光标，零延迟绘制远端真实光标\n• 完整 USB HID 键码映射，支持控制 Windows 时 ⌘ ↔ Ctrl 互换")

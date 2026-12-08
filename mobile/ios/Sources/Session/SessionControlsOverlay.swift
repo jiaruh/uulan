@@ -10,6 +10,8 @@ struct SessionControlsOverlay: View {
     @State private var ballEdgeIsRight = true
     @State private var ballVerticalFraction: CGFloat = 0.42
     @State private var dragOffset: CGSize = .zero
+    @State private var bottomBarHeight: CGFloat = 0
+    @State private var keyboardHeight: CGFloat = 0
 
     private let railWidth: CGFloat = 68
     /// Landscape: the quick rail is folded into a small tab on the right edge.
@@ -120,8 +122,31 @@ struct SessionControlsOverlay: View {
                             .padding(.horizontal, 10)
                     }
                 }
+                .background(
+                    GeometryReader { barGeo in
+                        Color.clear
+                            .onAppear { bottomBarHeight = barGeo.size.height }
+                            .onChange(of: barGeo.size.height) { next in bottomBarHeight = next }
+                    }
+                )
                 .padding(.trailing, effectiveCoveredRight)
                 .padding(.bottom, max(geo.safeAreaInsets.bottom, 8) + 6)
+
+                if viewModel.showVirtualMouse && viewModel.inputMode == .directTouch && !viewModel.gameMode {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            VirtualMouseOverlay(
+                                onMoveDelta: { delta, dt in viewModel.onVirtualMouseMove?(delta, dt) },
+                                onButton: { btn, down in viewModel.onVirtualMouseButton?(btn, down) },
+                                onWheel: { dy in viewModel.onVirtualMouseWheel?(dy) }
+                            )
+                            Spacer()
+                        }
+                    }
+                    .padding(.leading, max(geo.safeAreaInsets.leading, 12))
+                    .padding(.bottom, max(geo.safeAreaInsets.bottom, 12) + bottomBarHeight + 12)
+                }
 
                 // Landscape: see-through quick rail on the right edge, or its folded tab
                 // Portrait: edge-snapping floating ball (when sidebar collapsed)
@@ -156,7 +181,8 @@ struct SessionControlsOverlay: View {
                         SessionControlSidebar(
                             viewModel: viewModel,
                             width: sidebarWidth,
-                            safeInsets: geo.safeAreaInsets
+                            safeInsets: geo.safeAreaInsets,
+                            keyboardHeight: keyboardHeight
                         )
                     }
                     .ignoresSafeArea()
@@ -165,9 +191,21 @@ struct SessionControlsOverlay: View {
             }
             .onAppear {
                 syncCoveredRight(effectiveCoveredRight)
+                syncCoveredBottom()
             }
             .onChange(of: effectiveCoveredRight) { next in
                 syncCoveredRight(next)
+            }
+            .onChange(of: bottomBarHeight) { _ in syncCoveredBottom() }
+            .onChange(of: keyboardHeight) { _ in syncCoveredBottom() }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+                if let rect = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect {
+                    let screenH = UIScreen.main.bounds.height
+                    keyboardHeight = max(0, screenH - rect.minY)
+                }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+                keyboardHeight = 0
             }
             .animation(.easeInOut(duration: 0.2), value: viewModel.showControlPanel)
             .animation(.easeInOut(duration: 0.18), value: viewModel.toastMessage)
@@ -179,6 +217,16 @@ struct SessionControlsOverlay: View {
         if abs(viewModel.coveredRightPoints - value) > 0.5 {
             DispatchQueue.main.async {
                 viewModel.coveredRightPoints = value
+            }
+        }
+    }
+
+    private func syncCoveredBottom() {
+        let hasBar = viewModel.showKeyboard || viewModel.showModifierBar
+        let total = (hasBar ? bottomBarHeight : 0) + (viewModel.showKeyboard ? keyboardHeight : 0)
+        if abs(viewModel.coveredBottomPoints - total) > 0.5 {
+            DispatchQueue.main.async {
+                viewModel.coveredBottomPoints = total
             }
         }
     }
@@ -522,6 +570,7 @@ struct SessionControlSidebar: View {
     @ObservedObject var viewModel: SessionViewModel
     let width: CGFloat
     let safeInsets: EdgeInsets
+    let keyboardHeight: CGFloat
 
     @State private var combos: [UulanRemoteCombo] = []
     @State private var showCombos = false
@@ -595,7 +644,7 @@ struct SessionControlSidebar: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.top, 10)
-                .padding(.bottom, max(safeInsets.bottom, 12) + 8)
+                .padding(.bottom, max(safeInsets.bottom, keyboardHeight, 12) + 8)
             }
         }
         .padding(.trailing, max(safeInsets.trailing, 0))
@@ -653,6 +702,13 @@ struct SessionControlSidebar: View {
             .font(.system(size: 13))
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
+
+            if viewModel.inputMode == .directTouch {
+                Toggle("虚拟鼠标浮窗", isOn: $viewModel.showVirtualMouse)
+                    .font(.system(size: 13))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+            }
 
             if viewModel.zoomScale > 1.02 {
                 sidebarActionRow(

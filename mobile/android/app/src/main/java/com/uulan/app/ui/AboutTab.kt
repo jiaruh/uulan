@@ -163,6 +163,27 @@ fun AboutTab(
                         },
                     )
                 }
+                Spacer(Modifier.height(8.dp))
+            }
+        }
+
+        item(key = "gestures_guide") {
+            AboutCenteredGroup {
+                SmallTitle(text = "触控与外接键鼠手势")
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    BasicComponent(
+                        title = "触控板模式（默认）",
+                        summary = "• 单指拖动：移动远程鼠标指针\n• 单指轻点：左键点击\n• 长按半秒后拖动（或双击并按住拖动）：左键拖拽\n• 双指轻点：右键点击\n• 双指滑动：滚轮（放大时双指平移）\n• 三指轻点：中键点击\n• 双指捏合：1x–4x 缩放画面",
+                    )
+                    BasicComponent(
+                        title = "直触模式与虚拟鼠标",
+                        summary = "• 单指轻点：直接点击点击位置；单指拖动：拖拽\n• 长按：右键点击（放大时单指平移，长按后拖动左键）\n• 可在控制面板开启「虚拟鼠标浮窗」辅助精准点击与滚轮",
+                    )
+                    BasicComponent(
+                        title = "外接键盘与鼠标",
+                        summary = "• 支持蓝牙/USB 鼠标悬停、左右中键及侧键、滚轮与游戏模式指针捕获\n• 支持外接键盘完整扫描码，控制 macOS 时可互换 Ctrl 与 Command",
+                    )
+                }
             }
         }
     }

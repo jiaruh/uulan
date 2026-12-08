@@ -60,6 +60,7 @@ class SessionSurfaceView(
     private var hapticEnabled = true
     private var gameMode = false
     private var mouseInUse = false
+    private var virtualMouseOpen = false
     private var frameRate = 120
     private var softKeyboard = false
 
@@ -182,6 +183,7 @@ class SessionSurfaceView(
         naturalScroll: Boolean,
         haptic: Boolean,
         gameMode: Boolean,
+        virtualMouseOpen: Boolean = false,
         cursorInVideo: Boolean,
         hostIsMac: Boolean,
         swapCtrlCmd: Boolean,
@@ -204,6 +206,7 @@ class SessionSurfaceView(
         gesture.naturalScroll = naturalScroll
         gesture.relativeMode = gameMode
         this.hapticEnabled = haptic
+        this.virtualMouseOpen = virtualMouseOpen
         this.cursorInVideo = cursorInVideo
         this.hostIsMac = hostIsMac
         this.swapCtrlCmd = swapCtrlCmd
@@ -707,7 +710,7 @@ class SessionSurfaceView(
 
         override fun onDraw(canvas: Canvas) {
             if (cursorInVideo || gameMode) return
-            if (gesture.mode != TouchMode.Trackpad && !mouseInUse) return
+            if (gesture.mode != TouchMode.Trackpad && !mouseInUse && !virtualMouseOpen) return
             val s = layout.shown()
             if (s.width <= 0f || s.height <= 0f) return
             val px = s.left + gesture.pointerX * s.width

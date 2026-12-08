@@ -211,6 +211,7 @@ data class StreamSettings(
         hevcAvailable: Boolean,
         viewportW: Int = 0,
         viewportH: Int = 0,
+        cursorInVideoOverride: Boolean? = null,
     ): String {
         return JSONObject().apply {
             put("host", host)
@@ -225,7 +226,7 @@ data class StreamSettings(
             put("clipboard", clipboard)
             put("chroma_444", chroma444)
             put("display_id", displayId)
-            put("cursor_in_video", cursorInVideo)
+            put("cursor_in_video", cursorInVideoOverride ?: cursorInVideo)
             put("swap_ctrl_cmd", swapCtrlCmd)
             put("viewport_w", viewportW)
             put("viewport_h", viewportH)

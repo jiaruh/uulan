@@ -416,9 +416,11 @@ class SessionEngine private constructor(context: Context) {
         hevcAvailable: Boolean,
         viewportW: Int,
         viewportH: Int,
+        cursorInVideoOverride: Boolean? = null,
     ): Result<Pair<Long, SessionInfo>> = runCatching {
         val hevc444Avail = hevc444Supported()
-        val effectiveSettings = sanitizeSettings(settings, hevc444Avail)
+        val effectiveSettings = sanitizeSettings(settings, hevc444Avail, hevcAvailable)
+        val effectiveCursorInVideo = cursorInVideoOverride ?: effectiveSettings.cursorInVideo
         val baseParamsJson = UulanNative.buildParams(
             effectiveSettings.toJson().toString(),
             password,
@@ -439,6 +441,7 @@ class SessionEngine private constructor(context: Context) {
                     hevcAvailable = hevcAvailable,
                     viewportW = viewportW,
                     viewportH = viewportH,
+                    cursorInVideoOverride = effectiveCursorInVideo,
                 ),
             )
         }.apply {
@@ -446,6 +449,7 @@ class SessionEngine private constructor(context: Context) {
             put("port", port)
             put("password", password)
             put("display_id", displayId)
+            put("cursor_in_video", effectiveCursorInVideo)
             put("viewport_w", viewportW)
             put("viewport_h", viewportH)
             localScreen()?.let { (w, h, scale) ->
@@ -488,6 +492,7 @@ class SessionEngine private constructor(context: Context) {
         nativeHeight: Int,
         settings: StreamSettings,
         combos: List<RemoteCombo>,
+        gameMode: Boolean = false,
     ) {
         teardownMediaAndNet()
         intentionalClose = false
@@ -555,6 +560,7 @@ class SessionEngine private constructor(context: Context) {
                     nativeWidth = nativeWidth,
                     nativeHeight = nativeHeight,
                     settings = settings,
+                    gameMode = gameMode,
                     combos = combos,
                     stats = StatsSnapshot(
                         width = info.width,
@@ -838,6 +844,7 @@ class SessionEngine private constructor(context: Context) {
     fun reconnectWith(
         newSettings: StreamSettings? = null,
         newDisplayId: Int? = null,
+        newGameMode: Boolean? = null,
         pendingNotice: String = "正在应用新设置…",
         doneNotice: String = "已应用新设置",
     ) {
@@ -845,6 +852,7 @@ class SessionEngine private constructor(context: Context) {
         if (current.reconnecting) return
         val prevSettings = current.settings
         val prevDisplayId = current.info.displayId
+        val prevGameMode = current.gameMode
         val targetSettings = sanitizeSettings(newSettings ?: prevSettings)
         val targetDisplayId = newDisplayId ?: prevDisplayId
         val targetGameMode = newGameMode ?: prevGameMode
@@ -876,6 +884,7 @@ class SessionEngine private constructor(context: Context) {
                 hevcAvailable = hevcAvail,
                 viewportW = viewportWidth,
                 viewportH = viewportHeight,
+                cursorInVideoOverride = targetSettings.cursorInVideo || targetGameMode,
             )
             res.fold(
                 onSuccess = { (newHandle, newInfo) ->
@@ -905,6 +914,7 @@ class SessionEngine private constructor(context: Context) {
                         nativeHeight = current.nativeHeight,
                         settings = targetSettings,
                         combos = combos,
+                        gameMode = targetGameMode,
                     )
                     if (privacyMode != UulanNative.PRIVACY_MODE_OFF) {
                         UulanNative.netPrivacyMode(newHandle, privacyMode)
@@ -925,6 +935,7 @@ class SessionEngine private constructor(context: Context) {
                         hevcAvailable = hevcAvail,
                         viewportW = viewportWidth,
                         viewportH = viewportHeight,
+                        cursorInVideoOverride = prevSettings.cursorInVideo || prevGameMode,
                     )
                     rollback.fold(
                         onSuccess = { (rbHandle, rbInfo) ->
@@ -944,6 +955,7 @@ class SessionEngine private constructor(context: Context) {
                                 nativeHeight = current.nativeHeight,
                                 settings = prevSettings,
                                 combos = combos,
+                                gameMode = prevGameMode,
                             )
                             if (privacyMode != UulanNative.PRIVACY_MODE_OFF) UulanNative.netPrivacyMode(rbHandle, privacyMode)
                             showNotice("新设置无法生效，已恢复原设置")
@@ -1193,13 +1205,17 @@ class SessionEngine private constructor(context: Context) {
     fun toggleGameMode() {
         val sess = _state.value.session ?: return
         val next = !sess.gameMode
-        _state.update { s ->
-            val cur = s.session ?: return@update s
-            s.copy(session = cur.copy(gameMode = next))
-        }
-        if (next && !sess.settings.cursorInVideo) {
-            reconnectWith(newSettings = sess.settings.copy(cursorInVideo = true))
+        if (!sess.settings.cursorInVideo) {
+            reconnectWith(
+                newGameMode = next,
+                pendingNotice = if (next) "正在开启游戏模式…" else "正在关闭游戏模式…",
+                doneNotice = if (next) "已开启游戏模式" else "已关闭游戏模式",
+            )
         } else {
+            _state.update { s ->
+                val cur = s.session ?: return@update s
+                s.copy(session = cur.copy(gameMode = next))
+            }
             showNotice(if (next) "已开启游戏模式" else "已关闭游戏模式")
         }
     }

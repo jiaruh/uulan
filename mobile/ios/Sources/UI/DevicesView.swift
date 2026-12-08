@@ -28,7 +28,10 @@ struct DevicesView: View {
         if s.resolution == .r1440 && s.fps == 120 && s.quality == .ultra && s.codec == .auto && !s.chroma444 {
             return .balanced120
         }
-        if s.resolution == .r1440 && s.fps == 90 && s.quality == .original && s.codec == .auto && s.chroma444 {
+        if s.resolution == .native && s.fps == 144 && s.quality == .original && s.codec == .auto && !s.chroma444 {
+            return .gaming144
+        }
+        if s.resolution == .r1440 && s.fps == 90 && s.quality == .original && s.codec == .auto && s.chroma444 == hevc444Supported() {
             return .crispText444
         }
         return nil

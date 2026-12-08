@@ -72,6 +72,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     private var zoomScale: CGFloat = 1.0
     private var panOffset: CGPoint = .zero
     private var coveredRight: CGFloat = 0
+    private var coveredBottom: CGFloat = 0
 
     private enum TwoFingerIntent {
         case undecided
@@ -79,6 +80,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         case pinch
     }
     private var twoFingerIntent: TwoFingerIntent = .undecided
+    private var activeTwoFingerCount = 0
     private var twoFingerInitialSpread: CGFloat = 0
     private var twoFingerInitialCenter: CGPoint = .zero
     private var twoFingerLastCenter: CGPoint = .zero
@@ -88,11 +90,20 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     private var pinchAnchorPan: CGPoint = .zero
     private var lastTrackpadTimestamp: CFTimeInterval = 0
 
-    private var directTouchActive = false
+    private weak var activeDirectTouch: UITouch?
+    private var directDownPoint: CGPoint = .zero
+    private var directLastPoint: CGPoint = .zero
+    private var directMoved = false
+    private var directHeld = false
+    private var directPanMode = false
+    private var directLeftDown = false
+    private var directRightClicked = false
+    private var directLongPressWork: DispatchWorkItem?
     private var dragActive = false
     private var indirectButtonHeld: UInt8?
     private var pressedHardwareKeys: Set<UInt16> = []
     private var scrollAccumulator = CGPoint.zero
+    private var relativeRest = CGPoint.zero
 
     private var lastReportedViewport: (Int, Int) = (0, 0)
     private var isSoftKeyboardPresented = false
@@ -182,6 +193,19 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         viewModel.onResetZoom = { [weak self] in
             self?.resetZoom(animated: true)
         }
+        viewModel.onVirtualMouseMove = { [weak self] delta, dt in
+            self?.moveCursorByTrackpadDelta(delta, dtSeconds: dt)
+        }
+        viewModel.onVirtualMouseButton = { [weak self] btn, down in
+            guard let self else { return }
+            let (x, y) = self.currentCursorPair()
+            self.viewModel.session.mouseButton(btn, down: down, x, y, atCurrent: self.viewModel.gameMode)
+        }
+        viewModel.onVirtualMouseWheel = { [weak self] dy in
+            guard let self else { return }
+            let sign: Int16 = self.viewModel.mobilePrefs.naturalScroll ? 1 : -1
+            self.viewModel.session.scroll(dx: 0, dy: dy * sign)
+        }
     }
 
     func syncState(from vm: SessionViewModel) {
@@ -206,8 +230,20 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
             becomeFirstResponder()
         }
 
+        var layoutDirty = false
         if vm.coveredRightPoints != coveredRight {
             coveredRight = vm.coveredRightPoints
+            layoutDirty = true
+        }
+        if vm.coveredBottomPoints != coveredBottom {
+            let growing = vm.coveredBottomPoints > coveredBottom
+            coveredBottom = vm.coveredBottomPoints
+            if growing {
+                bringCursorIntoSight()
+            }
+            layoutDirty = true
+        }
+        if layoutDirty {
             setNeedsLayout()
         }
 
@@ -254,7 +290,14 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         let w = s.width * k
         let h = s.height * k
         let centeredX = (b.width - w) / 2
-        let left = coveredRight > 0 ? min(centeredX, max(0, b.width - coveredRight - w)) : centeredX
+        let left: CGFloat
+        if coveredRight > 0 {
+            let minSafeLeft = safeAreaInsets.left
+            let ideal = min(centeredX, b.width - coveredRight - w)
+            left = max(0, max(min(minSafeLeft, max(0, b.width - coveredRight - w)), ideal))
+        } else {
+            left = centeredX
+        }
         return CGRect(x: left, y: (b.height - h) / 2, width: w, height: h)
     }
 
@@ -262,8 +305,9 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         // Only when the host actually draws its pointer into the video; hosts that can't keep
         // sending pointer shapes, and hiding ours would leave no pointer at all.
         let showCursor = !viewModel.info.cursorInVideo
+            && !viewModel.gameMode
             && viewModel.mobilePrefs.showTouchCursor
-            && (hasReceivedCursorPos || viewModel.inputMode == .trackpad)
+            && (hasReceivedCursorPos || viewModel.inputMode == .trackpad || viewModel.showVirtualMouse)
         guard showCursor else {
             cursorLayer.isHidden = true
             return
@@ -328,6 +372,19 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     }
 
     private func moveCursorByTrackpadDelta(_ delta: CGPoint, dtSeconds: CFTimeInterval = 0.016) {
+        if viewModel.gameMode {
+            let sens = CGFloat(viewModel.mobilePrefs.pointerSensitivity) * 1.8
+            relativeRest.x += delta.x * sens
+            relativeRest.y += delta.y * sens
+            let ix = Int16(clamping: Int(relativeRest.x))
+            let iy = Int16(clamping: Int(relativeRest.y))
+            if ix != 0 || iy != 0 {
+                relativeRest.x -= CGFloat(ix)
+                relativeRest.y -= CGFloat(iy)
+                viewModel.session.mouseRelative(dx: ix, dy: iy)
+            }
+            return
+        }
         let r = videoRect
         let scale = max(zoomScale, 1.0)
         let dtMs = max(1.0, dtSeconds * 1000.0)
@@ -345,30 +402,53 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     // MARK: - Zoom & Pan
 
+    private func bringCursorIntoSight() {
+        let b = videoContainer.bounds
+        guard b.height > 0, coveredBottom > 0 else { return }
+        let vr = videoRect
+        let sh = vr.height * zoomScale
+        let scaledTop0 = b.height / 2.0 + (vr.minY - b.height / 2.0) * zoomScale
+        let fy = cursorNormalized.y / 65535.0
+        let cursorY = scaledTop0 + panOffset.y + fy * sh
+        let limitBottom = max(48.0, b.height - coveredBottom - 48.0)
+        if cursorY > limitBottom {
+            panOffset.y -= (cursorY - limitBottom)
+            clampPanOffset()
+            applyZoomTransform()
+        }
+    }
+
     private func clampPanOffset() {
-        guard zoomScale > 1.0 else {
+        let b = videoContainer.bounds
+        guard b.width > 0, b.height > 0 else {
             panOffset = .zero
             return
         }
-        let b = videoContainer.bounds
-        if coveredRight <= 0 {
-            let maxX = b.width * (zoomScale - 1.0) / 2.0
-            panOffset.x = max(-maxX, min(maxX, panOffset.x))
+        let vr = videoRect
+        let sw = vr.width * zoomScale
+        let sh = vr.height * zoomScale
+        let openW = max(1.0, b.width - coveredRight)
+        let openH = max(1.0, b.height - coveredBottom)
+        let scaledLeft0 = b.width / 2.0 + (vr.minX - b.width / 2.0) * zoomScale
+        let scaledTop0 = b.height / 2.0 + (vr.minY - b.height / 2.0) * zoomScale
+
+        if sw <= openW {
+            let centered = (b.width - sw) / 2.0
+            let targetLeft = coveredRight > 0 ? min(centered, max(0.0, openW - sw)) : centered
+            panOffset.x = targetLeft - scaledLeft0
         } else {
-            let vr = videoRect
-            let openW = max(1.0, b.width - coveredRight)
-            let sw = vr.width * zoomScale
-            let scaledLeft0 = b.width / 2.0 + (vr.minX - b.width / 2.0) * zoomScale
-            if sw <= openW {
-                panOffset.x = 0
-            } else {
-                let minPan = openW - (scaledLeft0 + sw)
-                let maxPan = -scaledLeft0
-                panOffset.x = min(maxPan, max(minPan, panOffset.x))
-            }
+            let targetLeft = min(0.0, max(openW - sw, scaledLeft0 + panOffset.x))
+            panOffset.x = targetLeft - scaledLeft0
         }
-        let maxY = b.height * (zoomScale - 1.0) / 2.0
-        panOffset.y = max(-maxY, min(maxY, panOffset.y))
+
+        if sh <= openH {
+            let centered = (b.height - sh) / 2.0
+            let targetTop = coveredBottom > 0 ? min(centered, max(0.0, openH - sh)) : centered
+            panOffset.y = targetTop - scaledTop0
+        } else {
+            let targetTop = min(0.0, max(openH - sh, scaledTop0 + panOffset.y))
+            panOffset.y = targetTop - scaledTop0
+        }
     }
 
     private func applyZoomTransform() {
@@ -381,6 +461,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         let apply = {
             self.zoomScale = 1.0
             self.panOffset = .zero
+            self.clampPanOffset()
             self.applyZoomTransform()
             self.viewModel.zoomScale = 1.0
         }
@@ -472,6 +553,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
         // Both modes: pinch -> 1x..4x zoom
         pinchGR = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinchGR.allowedTouchTypes = directTouch
         pinchGR.delegate = self
         addGestureRecognizer(pinchGR)
 
@@ -520,18 +602,18 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     @objc private func handleSingleTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended else { return }
         let (x, y) = currentCursorPair()
-        viewModel.session.mouseButton(0, down: true, x, y)
-        viewModel.session.mouseButton(0, down: false, x, y)
+        viewModel.session.mouseButton(0, down: true, x, y, atCurrent: viewModel.gameMode)
+        viewModel.session.mouseButton(0, down: false, x, y, atCurrent: viewModel.gameMode)
         viewModel.triggerLightHaptic()
     }
 
     @objc private func handleDoubleTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended else { return }
         let (x, y) = currentCursorPair()
-        viewModel.session.mouseButton(0, down: true, x, y)
-        viewModel.session.mouseButton(0, down: false, x, y)
-        viewModel.session.mouseButton(0, down: true, x, y)
-        viewModel.session.mouseButton(0, down: false, x, y)
+        viewModel.session.mouseButton(0, down: true, x, y, atCurrent: viewModel.gameMode)
+        viewModel.session.mouseButton(0, down: false, x, y, atCurrent: viewModel.gameMode)
+        viewModel.session.mouseButton(0, down: true, x, y, atCurrent: viewModel.gameMode)
+        viewModel.session.mouseButton(0, down: false, x, y, atCurrent: viewModel.gameMode)
         viewModel.triggerLightHaptic()
     }
 
@@ -546,7 +628,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
             lastDragLocation = loc
             lastTrackpadTimestamp = CACurrentMediaTime()
             let (x, y) = currentCursorPair()
-            viewModel.session.mouseButton(0, down: true, x, y)
+            viewModel.session.mouseButton(0, down: true, x, y, atCurrent: viewModel.gameMode)
             viewModel.triggerMediumHaptic()
         case .changed:
             let now = CACurrentMediaTime()
@@ -559,7 +641,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
             if dragActive {
                 dragActive = false
                 let (x, y) = currentCursorPair()
-                viewModel.session.mouseButton(0, down: false, x, y)
+                viewModel.session.mouseButton(0, down: false, x, y, atCurrent: viewModel.gameMode)
             }
         default:
             break
@@ -568,19 +650,19 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     @objc private func handleTwoFingerTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended else { return }
-        let (x, y) = viewModel.inputMode == .directTouch
+        let (x, y) = (viewModel.inputMode == .directTouch && !viewModel.gameMode)
             ? normalizedPoint(forViewPoint: gr.location(in: self))
             : currentCursorPair()
-        viewModel.session.mouseButton(1, down: true, x, y)
-        viewModel.session.mouseButton(1, down: false, x, y)
+        viewModel.session.mouseButton(1, down: true, x, y, atCurrent: viewModel.gameMode)
+        viewModel.session.mouseButton(1, down: false, x, y, atCurrent: viewModel.gameMode)
         viewModel.triggerLightHaptic()
     }
 
     @objc private func handleThreeFingerTap(_ gr: UITapGestureRecognizer) {
         guard gr.state == .ended else { return }
         let (x, y) = currentCursorPair()
-        viewModel.session.mouseButton(2, down: true, x, y)
-        viewModel.session.mouseButton(2, down: false, x, y)
+        viewModel.session.mouseButton(2, down: true, x, y, atCurrent: viewModel.gameMode)
+        viewModel.session.mouseButton(2, down: false, x, y, atCurrent: viewModel.gameMode)
         viewModel.triggerLightHaptic()
     }
 
@@ -634,7 +716,12 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         }
     }
 
-    private func endTwoFingerSessionIfDone() {
+    private func endTwoFingerRecognizer() {
+        activeTwoFingerCount = max(0, activeTwoFingerCount - 1)
+        guard activeTwoFingerCount == 0 else { return }
+        if zoomScale < 1.04 && twoFingerIntent == .pinch {
+            resetZoom(animated: true)
+        }
         twoFingerIntent = .undecided
         twoFingerInitialSpread = 0
         scrollAccumulator = .zero
@@ -643,6 +730,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     @objc private func handleTwoFingerPan(_ gr: UIPanGestureRecognizer) {
         switch gr.state {
         case .began:
+            activeTwoFingerCount += 1
             beginTwoFingerIfNeeded(from: gr)
             if let geom = twoFingerGeometry(from: gr) {
                 twoFingerLastCenter = geom.center
@@ -654,8 +742,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
             let spread = geom?.spread ?? twoFingerInitialSpread
             evaluateTwoFingerIntent(center: center, spread: spread)
 
-            switch twoFingerIntent {
-            case .scroll:
+            if twoFingerIntent == .scroll {
                 let rawDx = center.x - twoFingerLastCenter.x
                 let rawDy = center.y - twoFingerLastCenter.y
                 twoFingerLastCenter = center
@@ -664,27 +751,20 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
                 let dx = absDy > absDx * 2.5 ? 0 : rawDx
                 let dy = absDx > absDy * 2.5 ? 0 : rawDy
                 sendScrollDelta(dx: dx, dy: dy, factor: 2.0)
-            case .pinch:
-                if geom != nil {
-                    let ratio = max(spread, 1.0) / max(pinchAnchorSpread, 1.0)
-                    let next = max(1.0, min(4.0, pinchAnchorScale * ratio))
-                    zoomScale = next
-                    panOffset = CGPoint(
-                        x: pinchAnchorPan.x + (center.x - pinchAnchorCenter.x),
-                        y: pinchAnchorPan.y + (center.y - pinchAnchorCenter.y)
-                    )
-                    clampPanOffset()
-                    applyZoomTransform()
-                    viewModel.zoomScale = next
-                }
-            case .undecided:
-                break
+            } else if twoFingerIntent == .pinch, pinchGR.state != .changed, geom != nil {
+                let ratio = max(spread, 1.0) / max(pinchAnchorSpread, 1.0)
+                let next = max(1.0, min(4.0, pinchAnchorScale * ratio))
+                zoomScale = next
+                panOffset = CGPoint(
+                    x: pinchAnchorPan.x + (center.x - pinchAnchorCenter.x),
+                    y: pinchAnchorPan.y + (center.y - pinchAnchorCenter.y)
+                )
+                clampPanOffset()
+                applyZoomTransform()
+                viewModel.zoomScale = next
             }
         case .ended, .cancelled, .failed:
-            if zoomScale < 1.04 && twoFingerIntent == .pinch {
-                resetZoom(animated: true)
-            }
-            endTwoFingerSessionIfDone()
+            endTwoFingerRecognizer()
         default:
             break
         }
@@ -693,6 +773,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     @objc private func handlePinch(_ gr: UIPinchGestureRecognizer) {
         switch gr.state {
         case .began:
+            activeTwoFingerCount += 1
             beginTwoFingerIfNeeded(from: gr)
         case .changed:
             beginTwoFingerIfNeeded(from: gr)
@@ -710,10 +791,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
             applyZoomTransform()
             viewModel.zoomScale = next
         case .ended, .cancelled, .failed:
-            if zoomScale < 1.04 && twoFingerIntent == .pinch {
-                resetZoom(animated: true)
-            }
-            endTwoFingerSessionIfDone()
+            endTwoFingerRecognizer()
         default:
             break
         }
@@ -734,66 +812,158 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     // MARK: - Direct Touch & Indirect Pointer (iPad Mouse / Trackpad)
 
+    private func cancelDirectLongPress() {
+        directLongPressWork?.cancel()
+        directLongPressWork = nil
+    }
+
+    private func resetDirectTouchState() {
+        cancelDirectLongPress()
+        if directLeftDown {
+            directLeftDown = false
+            let (x, y) = currentCursorPair()
+            viewModel.session.mouseButton(0, down: false, x, y, atCurrent: viewModel.gameMode)
+        }
+        activeDirectTouch = nil
+        directMoved = false
+        directHeld = false
+        directPanMode = false
+        directRightClicked = false
+    }
+
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesBegan(touches, with: event)
-        guard let touch = touches.first else { return }
-
-        if touch.type == .indirectPointer {
+        for touch in touches where touch.type == .indirectPointer {
             let (x, y) = normalizedPoint(forViewPoint: touch.location(in: self))
             let btn: UInt8 = (event?.buttonMask.contains(.secondary) == true) ? 1 : 0
             indirectButtonHeld = btn
-            viewModel.session.mouseButton(btn, down: true, x, y)
+            viewModel.session.mouseButton(btn, down: true, x, y, atCurrent: viewModel.gameMode)
             return
         }
 
-        if viewModel.inputMode == .directTouch && touch.type == .direct && (event?.allTouches?.count ?? 1) == 1 {
-            directTouchActive = true
-            let (x, y) = normalizedPoint(forViewPoint: touch.location(in: self))
-            viewModel.session.mouseMove(x, y)
-            viewModel.session.mouseButton(0, down: true, x, y)
-            viewModel.triggerLightHaptic()
+        guard viewModel.inputMode == .directTouch else { return }
+        if (event?.allTouches?.count ?? 1) > 1 {
+            resetDirectTouchState()
+            return
         }
+        guard let touch = touches.first(where: { $0.type == .direct }) else { return }
+        resetDirectTouchState()
+        let pt = touch.location(in: self)
+        activeDirectTouch = touch
+        directDownPoint = pt
+        directLastPoint = pt
+        directPanMode = zoomScale > 1.02 && !viewModel.gameMode
+
+        if !directPanMode && !viewModel.gameMode {
+            let (x, y) = normalizedPoint(forViewPoint: pt)
+            viewModel.session.mouseMove(x, y)
+        }
+
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.activeDirectTouch != nil, !self.directMoved else { return }
+            self.viewModel.triggerMediumHaptic()
+            if self.directPanMode {
+                self.directHeld = true
+            } else {
+                self.directRightClicked = true
+                let (x, y) = self.viewModel.gameMode
+                    ? self.currentCursorPair()
+                    : self.normalizedPoint(forViewPoint: self.directDownPoint)
+                self.viewModel.session.mouseButton(1, down: true, x, y, atCurrent: self.viewModel.gameMode)
+                self.viewModel.session.mouseButton(1, down: false, x, y, atCurrent: self.viewModel.gameMode)
+            }
+        }
+        directLongPressWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesMoved(touches, with: event)
-        guard let touch = touches.first else { return }
-
-        if touch.type == .indirectPointer {
-            let (x, y) = normalizedPoint(forViewPoint: touch.location(in: self))
+        if let touch = touches.first(where: { $0.type == .indirectPointer }) {
+            let loc = touch.location(in: self)
+            let (x, y) = normalizedPoint(forViewPoint: loc)
             viewModel.session.mouseMove(x, y)
             return
         }
 
-        if directTouchActive && touch.type == .direct {
-            if (event?.allTouches?.count ?? 1) > 1 {
-                // Multi-touch started (pinch/scroll): release primary click cleanly.
-                directTouchActive = false
-                let (x, y) = currentCursorPair()
-                viewModel.session.mouseButton(0, down: false, x, y)
+        guard let active = activeDirectTouch, touches.contains(active) else { return }
+        if (event?.allTouches?.count ?? 1) > 1 {
+            resetDirectTouchState()
+            return
+        }
+        let pt = active.location(in: self)
+        if !directMoved && hypot(pt.x - directDownPoint.x, pt.y - directDownPoint.y) > 8.0 {
+            directMoved = true
+            cancelDirectLongPress()
+            if directRightClicked {
+                directLastPoint = pt
                 return
             }
-            let (x, y) = normalizedPoint(forViewPoint: touch.location(in: self))
-            viewModel.session.mouseMove(x, y)
+            if !directPanMode || directHeld {
+                if !viewModel.gameMode {
+                    let (x, y) = normalizedPoint(forViewPoint: directDownPoint)
+                    viewModel.session.mouseMove(x, y)
+                    viewModel.session.mouseButton(0, down: true, x, y, atCurrent: false)
+                } else {
+                    let (x, y) = currentCursorPair()
+                    viewModel.session.mouseButton(0, down: true, x, y, atCurrent: true)
+                }
+                directLeftDown = true
+            }
         }
+        if directMoved && !directRightClicked {
+            let delta = CGPoint(x: pt.x - directLastPoint.x, y: pt.y - directLastPoint.y)
+            if directPanMode && !directHeld {
+                panOffset.x += delta.x
+                panOffset.y += delta.y
+                clampPanOffset()
+                applyZoomTransform()
+            } else if viewModel.gameMode {
+                moveCursorByTrackpadDelta(delta)
+            } else {
+                let (x, y) = normalizedPoint(forViewPoint: pt)
+                viewModel.session.mouseMove(x, y)
+            }
+        }
+        directLastPoint = pt
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
         super.touchesEnded(touches, with: event)
-        guard let touch = touches.first else { return }
-
-        if touch.type == .indirectPointer, let btn = indirectButtonHeld {
+        if let touch = touches.first(where: { $0.type == .indirectPointer }), let btn = indirectButtonHeld {
             indirectButtonHeld = nil
             let (x, y) = normalizedPoint(forViewPoint: touch.location(in: self))
-            viewModel.session.mouseButton(btn, down: false, x, y)
+            viewModel.session.mouseButton(btn, down: false, x, y, atCurrent: viewModel.gameMode)
             return
         }
 
-        if directTouchActive && touch.type == .direct {
-            directTouchActive = false
-            let (x, y) = normalizedPoint(forViewPoint: touch.location(in: self))
-            viewModel.session.mouseButton(0, down: false, x, y)
+        guard let active = activeDirectTouch, touches.contains(active) else { return }
+        cancelDirectLongPress()
+        let pt = active.location(in: self)
+        if directLeftDown {
+            directLeftDown = false
+            let (x, y) = viewModel.gameMode ? currentCursorPair() : normalizedPoint(forViewPoint: pt)
+            viewModel.session.mouseButton(0, down: false, x, y, atCurrent: viewModel.gameMode)
+        } else if !directMoved && !directRightClicked {
+            if directHeld {
+                let (x, y) = normalizedPoint(forViewPoint: pt)
+                viewModel.session.mouseButton(1, down: true, x, y, atCurrent: viewModel.gameMode)
+                viewModel.session.mouseButton(1, down: false, x, y, atCurrent: viewModel.gameMode)
+            } else {
+                let (x, y) = viewModel.gameMode ? currentCursorPair() : normalizedPoint(forViewPoint: pt)
+                if !viewModel.gameMode {
+                    viewModel.session.mouseMove(x, y)
+                }
+                viewModel.session.mouseButton(0, down: true, x, y, atCurrent: viewModel.gameMode)
+                viewModel.session.mouseButton(0, down: false, x, y, atCurrent: viewModel.gameMode)
+                viewModel.triggerLightHaptic()
+            }
         }
+        activeDirectTouch = nil
+        directMoved = false
+        directHeld = false
+        directPanMode = false
+        directRightClicked = false
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -801,17 +971,14 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
         if let btn = indirectButtonHeld {
             indirectButtonHeld = nil
             let (x, y) = currentCursorPair()
-            viewModel.session.mouseButton(btn, down: false, x, y)
+            viewModel.session.mouseButton(btn, down: false, x, y, atCurrent: viewModel.gameMode)
         }
-        if directTouchActive {
-            directTouchActive = false
-            let (x, y) = currentCursorPair()
-            viewModel.session.mouseButton(0, down: false, x, y)
-        }
+        resetDirectTouchState()
     }
 
     @objc private func handleHover(_ gr: UIHoverGestureRecognizer) {
         if gr.state == .began || gr.state == .changed {
+            guard !viewModel.gameMode else { return }
             let (x, y) = normalizedPoint(forViewPoint: gr.location(in: self))
             viewModel.session.mouseMove(x, y)
         }
@@ -831,7 +998,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
         // Hide the iPadOS system dot while drawing the remote host's real hardware cursor.
-        viewModel.info.cursorInVideo ? nil : UIPointerStyle.hidden()
+        (!viewModel.info.cursorInVideo && viewModel.mobilePrefs.showTouchCursor) ? UIPointerStyle.hidden() : nil
     }
 
     // MARK: - iPad Hardware Keyboard (HID Scancode Mapping)

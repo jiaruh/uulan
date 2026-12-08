@@ -40,6 +40,7 @@ final class SessionViewModel: ObservableObject {
     @Published private(set) var elapsedSeconds: Int = 0
     @Published private(set) var isReconnecting = false
     @Published var coveredRightPoints: CGFloat = 0
+    @Published var coveredBottomPoints: CGFloat = 0
     @Published private(set) var privacyState: UInt8 = P.privacyOff
     @Published private(set) var privacySupported = true
     @Published var gameMode = false
@@ -62,6 +63,10 @@ final class SessionViewModel: ObservableObject {
     var onCursorUpdated: ((RemoteCursorShape?, CGSize) -> Void)?
     /// Callback invoked to reset zoom/pan on the video view.
     var onResetZoom: (() -> Void)?
+    /// Virtual mouse callbacks routed to RemoteDisplayUIView.
+    var onVirtualMouseMove: ((CGPoint, CFTimeInterval) -> Void)?
+    var onVirtualMouseButton: ((UInt8, Bool) -> Void)?
+    var onVirtualMouseWheel: ((Int16) -> Void)?
 
     let renderer: VideoRenderer
     private(set) var session: ViewerSession
@@ -496,6 +501,7 @@ final class SessionViewModel: ObservableObject {
     func applySettings(
         _ newSettings: UulanConnectionSettings,
         displayId: UInt32? = nil,
+        gameModeOverride: Bool? = nil,
         pendingToast: String = "正在应用新设置…",
         doneToast: String? = nil
     ) {
@@ -509,18 +515,20 @@ final class SessionViewModel: ObservableObject {
         if !hevc444Supported() || effective.codec == .h264 {
             effective.chroma444 = false
         }
+        let targetGameMode = gameModeOverride ?? gameMode
         settings = effective
-        onSettingsChanged(effective, showStats)
+        gameMode = targetGameMode
         let targetDisplay = displayId ?? info.displayId
         let native = info.displays.first(where: { $0.id == targetDisplay }).map { ($0.width, $0.height) }
             ?? (info.width > 0 && info.height > 0 ? (info.width, info.height) : nil)
-        let newParams = effective.toViewerParams(
+        var newParams = effective.toViewerParams(
             host: session.params.host,
             port: session.params.port,
             password: session.params.password,
             displayId: targetDisplay,
             nativeSize: native
         )
+        newParams.cursorInVideo = effective.cursorInVideo || targetGameMode
         isReconnecting = true
         showToast(pendingToast, duration: 6.0)
         let vp: (width: Int, height: Int)? = currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
@@ -548,6 +556,22 @@ final class SessionViewModel: ObservableObject {
                 self?.disconnect(reason: "新设置无法生效且恢复连接失败：\(errMsg)")
             }
         )
+    }
+
+    func toggleGameMode() {
+        guard !isClosed, !isReconnecting else { return }
+        let next = !gameMode
+        if !settings.cursorInVideo {
+            applySettings(
+                settings,
+                gameModeOverride: next,
+                pendingToast: next ? "正在开启游戏模式…" : "正在关闭游戏模式…",
+                doneToast: next ? "已开启游戏模式" : "已关闭游戏模式"
+            )
+        } else {
+            gameMode = next
+            showToast(next ? "已开启游戏模式" : "已关闭游戏模式")
+        }
     }
 
     func switchDisplay(to displayId: UInt32) {

@@ -86,6 +86,7 @@ struct MobileControlPrefs: Equatable, Codable {
 enum ConnectionPreset: String, CaseIterable, Identifiable {
     case officeSmooth
     case balanced120
+    case gaming144
     case crispText444
 
     var id: String { rawValue }
@@ -94,7 +95,8 @@ enum ConnectionPreset: String, CaseIterable, Identifiable {
         switch self {
         case .officeSmooth: return "流畅省流"
         case .balanced120: return "高帧日常"
-        case .crispText444: return hevc444Supported() ? "4:4:4 清晰文字" : "2K 原画 HEVC"
+        case .gaming144: return "原生高帧率"
+        case .crispText444: return hevc444Supported() ? "4:4:4 清晰文字" : "2K 原画 90fps"
         }
     }
 
@@ -102,7 +104,8 @@ enum ConnectionPreset: String, CaseIterable, Identifiable {
         switch self {
         case .officeSmooth: return "1080p · 60 fps · 高清 · H.264"
         case .balanced120: return "2K · 120 fps · 超清 · 自动编码"
-        case .crispText444: return hevc444Supported() ? "2K · 90 fps · 原画 · HEVC 4:4:4" : "2K · 90 fps · 原画 · HEVC"
+        case .gaming144: return "原生 · 144 fps · 原画 · 自动编码"
+        case .crispText444: return hevc444Supported() ? "2K · 90 fps · 原画 · HEVC 4:4:4" : "2K · 90 fps · 原画 · 自动编码"
         }
     }
 
@@ -118,6 +121,12 @@ enum ConnectionPreset: String, CaseIterable, Identifiable {
             settings.resolution = .r1440
             settings.fps = 120
             settings.quality = .ultra
+            settings.codec = .auto
+            settings.chroma444 = false
+        case .gaming144:
+            settings.resolution = .native
+            settings.fps = 144
+            settings.quality = .original
             settings.codec = .auto
             settings.chroma444 = false
         case .crispText444:
