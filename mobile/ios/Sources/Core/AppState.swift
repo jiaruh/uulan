@@ -156,6 +156,8 @@ final class AppState: ObservableObject {
     let updates = UpdateChecker()
 
     private var connectionEpoch: UInt64 = 0
+    private var saveConfigWork: DispatchWorkItem?
+    private var savePrefsWork: DispatchWorkItem?
 
     init() {
         MobileBridge.initialize()
@@ -192,7 +194,7 @@ final class AppState: ObservableObject {
                 sanitized.chroma444 = false
             }
             config.settings.apply(sanitized)
-            MobileBridge.saveConfig(config)
+            saveConfigDebounced()
         }
     }
 
@@ -213,7 +215,21 @@ final class AppState: ObservableObject {
     }
 
     func saveConfig() {
-        MobileBridge.saveConfig(config)
+        saveConfigWork?.cancel()
+        let snapshot = config
+        DispatchQueue.global(qos: .utility).async {
+            MobileBridge.saveConfig(snapshot)
+        }
+    }
+
+    func saveConfigDebounced() {
+        saveConfigWork?.cancel()
+        let snapshot = config
+        let work = DispatchWorkItem {
+            MobileBridge.saveConfig(snapshot)
+        }
+        saveConfigWork = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     func refreshDiscovery() {
@@ -292,12 +308,21 @@ final class AppState: ObservableObject {
         if !hevc444Supported() || settings.codec == .h264 {
             settings.chroma444 = false
         }
+        let resolvedNative: (width: Int, height: Int)? = nativeSize ?? {
+            guard let host = discoveredHosts.first(where: { $0.addr == parsed.host && $0.port == parsed.port }) else {
+                return nil
+            }
+            let disp = host.displays.first(where: { $0.id == displayId })
+                ?? host.displays.first(where: { $0.main })
+                ?? host.displays.first
+            return disp.map { ($0.width, $0.height) }
+        }()
         let params = settings.toViewerParams(
             host: parsed.host,
             port: parsed.port,
             password: password,
             displayId: displayId,
-            nativeSize: nativeSize
+            nativeSize: resolvedNative
         )
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in

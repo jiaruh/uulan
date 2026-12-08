@@ -35,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.uulan.app.core.UulanNative
@@ -69,6 +70,7 @@ fun KeyboardPanelBar(
     hostOs: Int,
     softKeyboardOpen: Boolean,
     combos: List<RemoteCombo>,
+    coveredRightDp: Dp = 0.dp,
     onToggleSoftKeyboard: () -> Unit,
     onSendKey: (scancode: Int, down: Boolean) -> Unit,
     onSendCombo: (List<Int>) -> Unit,
@@ -97,6 +99,8 @@ fun KeyboardPanelBar(
             add(KeyStripItem("Del", Keys.DELETE))
             add(KeyStripItem("Home", Keys.HOME))
             add(KeyStripItem("End", Keys.END))
+            add(KeyStripItem("PgUp", Keys.PAGE_UP))
+            add(KeyStripItem("PgDn", Keys.PAGE_DOWN))
             Keys.F.forEachIndexed { idx, code ->
                 add(KeyStripItem("F${idx + 1}", code))
             }
@@ -122,15 +126,15 @@ fun KeyboardPanelBar(
     Box(
         modifier = Modifier
             .fillMaxWidth()
+            .onGloballyPositioned { coords ->
+                onCoveredHeightChanged(coords.size.height)
+            }
             .windowInsetsPadding(
                 WindowInsets.ime
                     .union(WindowInsets.navigationBars)
                     .union(WindowInsets.displayCutout),
             )
-            .padding(horizontal = 8.dp, vertical = 6.dp)
-            .onGloballyPositioned { coords ->
-                onCoveredHeightChanged(coords.size.height)
-            },
+            .padding(start = 8.dp, end = 8.dp + coveredRightDp, top = 6.dp, bottom = 6.dp),
     ) {
         Row(
             modifier = Modifier

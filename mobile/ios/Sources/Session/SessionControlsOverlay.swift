@@ -273,8 +273,8 @@ struct SessionControlsOverlay: View {
                         .lineLimit(1)
                 }
             }
-            .frame(width: max(0, marginWidth - 14), alignment: .leading)
-            .padding(.leading, 10)
+            .frame(width: max(0, marginWidth - max(geo.safeAreaInsets.leading, 10) - 4), alignment: .leading)
+            .padding(.leading, max(geo.safeAreaInsets.leading, 10))
             .padding(.trailing, 4)
             .padding(.top, max(geo.safeAreaInsets.top, 16))
 

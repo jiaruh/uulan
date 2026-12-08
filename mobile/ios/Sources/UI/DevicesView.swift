@@ -8,6 +8,7 @@ private struct ConnectTarget: Identifiable {
     let port: UInt16
     let os: UInt8?
     let displays: [DiscoveredDisplay]
+    let initialDisplayId: UInt32
     let savedPassword: String
 }
 
@@ -214,6 +215,7 @@ struct DevicesView: View {
                             port: host.port,
                             os: host.os,
                             displays: host.displays,
+                            initialDisplayId: saved?.displayId ?? 0,
                             savedPassword: saved?.password ?? ""
                         )
                     } label: {
@@ -263,47 +265,75 @@ struct DevicesView: View {
     private var recentHostsSection: some View {
         Section("最近连接") {
             ForEach(appState.config.hosts) { item in
-                Button {
-                    if !item.password.isEmpty {
-                        appState.connect(
-                            rawAddress: "\(item.addr):\(item.port)",
-                            password: item.password,
-                            displayId: item.displayId,
-                            rememberPassword: true
-                        )
-                    } else {
+                let discMatch = appState.discoveredHosts.first { $0.addr == item.addr && $0.port == item.port }
+                let native = discMatch?.displays.first(where: { $0.id == item.displayId })
+                    ?? discMatch?.displays.first(where: { $0.main })
+                    ?? discMatch?.displays.first
+                HStack(spacing: 8) {
+                    Button {
+                        if !item.password.isEmpty {
+                            appState.connect(
+                                rawAddress: "\(item.addr):\(item.port)",
+                                password: item.password,
+                                displayId: item.displayId,
+                                nativeSize: native.map { ($0.width, $0.height) },
+                                rememberPassword: true
+                            )
+                        } else {
+                            selectedTarget = ConnectTarget(
+                                title: item.name.isEmpty ? item.addr : item.name,
+                                address: item.addr,
+                                port: item.port,
+                                os: item.os,
+                                displays: discMatch?.displays ?? [],
+                                initialDisplayId: item.displayId,
+                                savedPassword: ""
+                            )
+                        }
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: item.isWindows ? "pc" : "desktopcomputer")
+                                .foregroundStyle(.secondary)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.name.isEmpty ? item.addr : item.name)
+                                    .foregroundStyle(.primary)
+                                Text(item.port == 47800 ? item.addr : "\(item.addr):\(item.port)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if !item.password.isEmpty {
+                                Text("一键直连")
+                                    .font(.caption)
+                                    .foregroundStyle(Color.accentColor)
+                            } else {
+                                Text("需输密码")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
                         selectedTarget = ConnectTarget(
                             title: item.name.isEmpty ? item.addr : item.name,
                             address: item.addr,
                             port: item.port,
                             os: item.os,
-                            displays: [],
-                            savedPassword: ""
+                            displays: discMatch?.displays ?? [],
+                            initialDisplayId: item.displayId,
+                            savedPassword: item.password
                         )
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        Image(systemName: item.isWindows ? "pc" : "desktopcomputer")
+                    } label: {
+                        Image(systemName: "slider.horizontal.3")
+                            .font(.subheadline)
                             .foregroundStyle(.secondary)
-                            .frame(width: 28)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(item.name.isEmpty ? item.addr : item.name)
-                                .foregroundStyle(.primary)
-                            Text(item.port == 47800 ? item.addr : "\(item.addr):\(item.port)")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        if !item.password.isEmpty {
-                            Text("一键直连")
-                                .font(.caption)
-                                .foregroundStyle(Color.accentColor)
-                        } else {
-                            Text("需输密码")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
+                            .padding(6)
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("调整参数连接")
                 }
                 .swipeActions(edge: .trailing) {
                     Button(role: .destructive) {
@@ -331,7 +361,8 @@ private struct ConnectSheet: View {
         self.appState = appState
         self.target = target
         self._password = State(initialValue: target.savedPassword)
-        let mainId = target.displays.first(where: { $0.main })?.id ?? target.displays.first?.id ?? 0
+        let savedId = target.displays.first(where: { $0.id == target.initialDisplayId })?.id
+        let mainId = savedId ?? target.displays.first(where: { $0.main })?.id ?? target.displays.first?.id ?? 0
         self._selectedDisplayId = State(initialValue: mainId)
         self._settings = State(initialValue: appState.connectionSettings)
     }
@@ -372,9 +403,30 @@ private struct ConnectSheet: View {
                     }
                     Picker("画质", selection: $settings.quality) {
                         ForEach(UulanQuality.allCases) { q in
-                            Text(q.label).tag(q)
+                            Text(q == .custom ? "自定义（\(settings.customMbps) Mbit/s）" : q.label).tag(q)
                         }
                     }
+                    if settings.quality == .custom {
+                        VStack(alignment: .leading) {
+                            HStack {
+                                Text("自定义码率")
+                                Spacer()
+                                Text("\(settings.customMbps) Mbit/s")
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Slider(
+                                value: Binding(
+                                    get: { Double(settings.customMbps) },
+                                    set: { settings.customMbps = Int($0.rounded()) }
+                                ),
+                                in: 2...400,
+                                step: 2
+                            )
+                        }
+                    }
+                    let hevcAvail = hevcDecodeSupported()
+                    let codecChoices = UulanCodecPref.allCases.filter { hevcAvail || $0 != .hevc }
                     Picker("编码", selection: $settings.codec) {
                         ForEach(codecChoices) { c in
                             Text(c.label).tag(c)
@@ -395,6 +447,7 @@ private struct ConnectSheet: View {
                     }
                     Toggle("声音", isOn: $settings.audio)
                     Toggle("剪贴板同步", isOn: $settings.clipboard)
+                    Toggle("光标画进视频", isOn: $settings.cursorInVideo)
                 }
             }
             .navigationTitle("连接到 \(target.title)")

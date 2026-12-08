@@ -145,6 +145,8 @@ class SessionEngine private constructor(context: Context) {
     @Volatile private var viewportWidth: Int = 0
     @Volatile private var viewportHeight: Int = 0
     @Volatile private var closingEpoch: Long = 0L
+    @Volatile private var connectEpoch: Long = 0L
+    @Volatile private var reconnectEpoch: Long = 0L
     @Volatile private var intentionalClose = false
     @Volatile private var appInForeground = true
     @Volatile private var lastAutoReconnectAtMs: Long = 0L
@@ -300,8 +302,19 @@ class SessionEngine private constructor(context: Context) {
     private fun saveConfig(config: AppConfig) {
         _state.update { it.copy(config = config) }
         scope.launch {
-            runCatching { UulanNative.configSave(config.toJsonString()) }
+            synchronized(configSaveLock) {
+                runCatching { UulanNative.configSave(_state.value.config.toJsonString()) }
+            }
         }
+    }
+
+    fun cancelConnecting() {
+        connectEpoch++
+        _state.update { it.copy(connecting = false) }
+    }
+
+    fun clearPrivacyImageMessage() {
+        _state.update { it.copy(privacyImageMessage = null) }
     }
 
     fun savedPasswordFor(addr: String, port: Int): String =
@@ -312,6 +325,7 @@ class SessionEngine private constructor(context: Context) {
         password: String,
         rememberPassword: Boolean,
         hostNameHint: String = "",
+        displayId: Int? = null,
         nativeWidth: Int = 0,
         nativeHeight: Int = 0,
         presetSettings: StreamSettings? = null,
@@ -320,9 +334,24 @@ class SessionEngine private constructor(context: Context) {
             _state.update { it.copy(connectError = "地址格式无效，请使用 IP 或 IP:端口") }
             return
         }
+        if (password.isEmpty()) {
+            _state.update { it.copy(connectError = "请输入连接密码") }
+            return
+        }
         val baseSettings = sanitizeSettings(presetSettings ?: _state.value.config.settings)
-        val savedDisplayId = _state.value.config.hosts
+        val savedDisplayId = displayId ?: _state.value.config.hosts
             .firstOrNull { it.addr == parsed.host && it.port == parsed.port }?.displayId ?: 0
+        val discoveredMatch = _state.value.discovered.firstOrNull { it.addr == parsed.host && it.port == parsed.port }
+        val resolvedNative = if (nativeWidth > 0 && nativeHeight > 0) {
+            nativeWidth to nativeHeight
+        } else {
+            val pickedDisp = discoveredMatch?.displays?.firstOrNull { it.id == savedDisplayId }
+            if (pickedDisp != null && pickedDisp.width > 0 && pickedDisp.height > 0) {
+                pickedDisp.width to pickedDisp.height
+            } else {
+                discoveredMatch?.primaryDisplaySize ?: (0 to 0)
+            }
+        }
         connectInternal(
             host = parsed.host,
             port = parsed.port,
@@ -330,8 +359,8 @@ class SessionEngine private constructor(context: Context) {
             rememberPassword = rememberPassword,
             hostNameHint = hostNameHint,
             displayId = savedDisplayId,
-            nativeWidth = nativeWidth,
-            nativeHeight = nativeHeight,
+            nativeWidth = resolvedNative.first,
+            nativeHeight = resolvedNative.second,
             settings = baseSettings,
         )
     }
@@ -348,6 +377,9 @@ class SessionEngine private constructor(context: Context) {
         settings: StreamSettings,
     ) {
         if (_state.value.connecting) return
+        val epoch = ++connectEpoch
+        lastAutoReconnectAtMs = 0L
+        pendingAutoReconnectReason = null
         _state.update { it.copy(connecting = true, connectError = null) }
 
         scope.launch {
@@ -366,13 +398,18 @@ class SessionEngine private constructor(context: Context) {
             )
             opened.fold(
                 onSuccess = { (handle, info) ->
+                    if (connectEpoch != epoch) {
+                        runCatching { UulanNative.netClose(handle) }
+                        runCatching { UulanNative.netFree(handle) }
+                        return@launch
+                    }
                     val combos = loadCombos(info.hostOs)
                     val updatedHosts = updateSavedHosts(
                         existing = _state.value.config.hosts,
                         host = host,
                         port = port,
                         name = info.hostName.ifBlank { hostNameHint.ifBlank { host } },
-                        password = if (rememberPassword) password else savedPasswordFor(host, port),
+                        password = if (rememberPassword) password else "",
                         displayId = info.displayId,
                         os = info.hostOs,
                     )
@@ -394,6 +431,7 @@ class SessionEngine private constructor(context: Context) {
                     syncLocalClipboardIfChanged()
                 },
                 onFailure = { err ->
+                    if (connectEpoch != epoch) return@launch
                     _state.update {
                         it.copy(
                             connecting = false,
@@ -1068,25 +1106,28 @@ class SessionEngine private constructor(context: Context) {
     fun sendText(text: String) {
         val h = handleRef.get()
         if (h == 0L || text.isEmpty()) return
-        for (ch in text) {
-            val mapped = Keys.forChar(ch)
-            if (mapped != null) {
-                val (code, shift) = mapped
+        if (text.all { Keys.forChar(it) != null }) {
+            for (ch in text) {
+                val (code, shift) = Keys.forChar(ch) ?: continue
                 if (shift) UulanNative.netKey(h, Keys.SHIFT, true)
                 UulanNative.netKey(h, code, true)
                 UulanNative.netKey(h, code, false)
                 if (shift) UulanNative.netKey(h, Keys.SHIFT, false)
-            } else {
-                // Non-ASCII text (e.g. Chinese IME): sync via clipboard and paste.
-                UulanNative.netClipboard(h, text)
-                val pasteMod = if (_state.value.session?.info?.hostOs == UulanNative.OS_MAC) Keys.WIN else Keys.CTRL
-                UulanNative.netKey(h, pasteMod, true)
-                UulanNative.netKey(h, 0x2F, true) // V
-                UulanNative.netKey(h, 0x2F, false)
-                UulanNative.netKey(h, pasteMod, false)
-                return
             }
+            return
         }
+        val sess = _state.value.session ?: return
+        if (!sess.settings.clipboard || !sess.info.clipboard) {
+            showNotice("请先开启剪贴板同步以输入中文/符号")
+            return
+        }
+        lastRemoteClipboardText = text
+        UulanNative.netClipboard(h, text)
+        val pasteMod = if (sess.info.hostOs == UulanNative.OS_MAC) Keys.WIN else Keys.CTRL
+        UulanNative.netKey(h, pasteMod, true)
+        UulanNative.netKey(h, 0x2F, true) // V
+        UulanNative.netKey(h, 0x2F, false)
+        UulanNative.netKey(h, pasteMod, false)
     }
 
     fun sendMouseMove(xU16: Int, yU16: Int) {

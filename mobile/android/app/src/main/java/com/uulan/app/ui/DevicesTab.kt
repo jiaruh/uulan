@@ -43,8 +43,10 @@ import com.uulan.app.BuildConfig
 import com.uulan.app.core.AppUpdate
 import com.uulan.app.core.MainUiState
 import com.uulan.app.core.SessionEngine
+import com.uulan.app.model.AddressParser
 import com.uulan.app.model.ConnectionPreset
 import com.uulan.app.model.DiscoveredHost
+import com.uulan.app.model.DisplayInfo
 import com.uulan.app.model.SavedHost
 import com.uulan.app.model.StreamSettings
 import top.yukonga.miuix.kmp.basic.BasicComponent
@@ -69,6 +71,7 @@ import top.yukonga.miuix.kmp.icon.symbol.Desktop
 import top.yukonga.miuix.kmp.icon.symbol.EyeProtection
 import top.yukonga.miuix.kmp.icon.symbol.SearchDevice
 import top.yukonga.miuix.kmp.preference.CheckboxPreference
+import top.yukonga.miuix.kmp.preference.WindowDropdownPreference
 import top.yukonga.miuix.kmp.symbol.rememberSymbolPainter
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical
@@ -79,6 +82,8 @@ data class ConnectTarget(
     val title: String,
     val osLabel: String,
     val savedPassword: String,
+    val displays: List<DisplayInfo> = emptyList(),
+    val initialDisplayId: Int = 0,
     val nativeWidth: Int = 0,
     val nativeHeight: Int = 0,
 )
@@ -247,11 +252,15 @@ fun DevicesTab(
                                     hasSavedPassword = engine.savedPasswordFor(host.addr, host.port).isNotEmpty(),
                                     onClick = {
                                         val native = host.primaryDisplaySize
+                                        val savedDisp = uiState.config.hosts
+                                            .firstOrNull { it.addr == host.addr && it.port == host.port }?.displayId ?: 0
                                         pendingTarget = ConnectTarget(
                                             endpoint = if (host.port == SavedHost.DEFAULT_PORT) host.addr else "${host.addr}:${host.port}",
                                             title = host.name.ifBlank { host.addr },
                                             osLabel = host.osLabel,
                                             savedPassword = engine.savedPasswordFor(host.addr, host.port),
+                                            displays = host.displays,
+                                            initialDisplayId = savedDisp,
                                             nativeWidth = native?.first ?: 0,
                                             nativeHeight = native?.second ?: 0,
                                         )
@@ -342,11 +351,19 @@ fun DevicesTab(
                                         }
                                     },
                                     onClick = {
+                                        val discMatch = uiState.discovered.firstOrNull {
+                                            it.addr == saved.addr && it.port == saved.port
+                                        }
+                                        val native = discMatch?.primaryDisplaySize
                                         pendingTarget = ConnectTarget(
                                             endpoint = endpoint,
                                             title = saved.name.ifBlank { saved.addr },
                                             osLabel = osText,
                                             savedPassword = saved.password,
+                                            displays = discMatch?.displays.orEmpty(),
+                                            initialDisplayId = saved.displayId,
+                                            nativeWidth = native?.first ?: 0,
+                                            nativeHeight = native?.second ?: 0,
                                         )
                                     },
                                 )
@@ -361,6 +378,7 @@ fun DevicesTab(
     // Manual IP / IP:Port Dialog
     if (showManualDialog) {
         ManualConnectDialog(
+            savedHosts = uiState.config.hosts,
             connecting = uiState.connecting,
             onDismiss = onDismissManualDialog,
             onConnect = { addr, password, rememberPwd ->
@@ -381,16 +399,17 @@ fun DevicesTab(
             target = target,
             connecting = uiState.connecting,
             onDismiss = { pendingTarget = null },
-            onConnect = { password, rememberPwd ->
+            onConnect = { password, rememberPwd, displayId, nativeW, nativeH ->
                 pendingTarget = null
                 engine.connectEndpoint(
                     rawAddr = target.endpoint,
                     password = password,
                     rememberPassword = rememberPwd,
                     hostNameHint = target.title,
-                    nativeWidth = target.nativeWidth,
-                    nativeHeight = target.nativeHeight,
-                    presetSettings = applyPresetToSettings(uiState.config.settings, activePreset),
+                    displayId = displayId,
+                    nativeWidth = nativeW,
+                    nativeHeight = nativeH,
+                    presetSettings = applyPresetToSettings(uiState.config.settings, activePreset, hevc444Available),
                 )
             },
         )
@@ -543,11 +562,17 @@ private fun ConnectPasswordDialog(
     target: ConnectTarget,
     connecting: Boolean,
     onDismiss: () -> Unit,
-    onConnect: (password: String, remember: Boolean) -> Unit,
+    onConnect: (password: String, remember: Boolean, displayId: Int?, nativeWidth: Int, nativeHeight: Int) -> Unit,
 ) {
     var password by remember(target) { mutableStateOf(target.savedPassword) }
     var rememberPwd by remember(target) { mutableStateOf(true) }
     var showPwd by remember { mutableStateOf(false) }
+    val displays = target.displays
+    val defaultIdx = remember(target) {
+        val byId = displays.indexOfFirst { it.id == target.initialDisplayId }
+        if (byId >= 0) byId else displays.indexOfFirst { it.main }.coerceAtLeast(0)
+    }
+    var selectedDisplayIdx by remember(target) { mutableStateOf(defaultIdx) }
 
     WindowDialog(
         title = "连接到 ${target.title}",
@@ -556,6 +581,17 @@ private fun ConnectPasswordDialog(
         onDismissRequest = onDismiss,
     ) {
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            if (displays.size > 1) {
+                WindowDropdownPreference(
+                    title = "目标显示器",
+                    items = displays.mapIndexed { i, d ->
+                        val mainSuffix = if (d.main) "（主）" else ""
+                        "${d.displayLabel(i)} · ${d.width}×${d.height}$mainSuffix"
+                    },
+                    selectedIndex = selectedDisplayIdx.coerceIn(0, displays.lastIndex),
+                    onSelectedIndexChange = { selectedDisplayIdx = it },
+                )
+            }
             TextField(
                 value = password,
                 onValueChange = { password = it },
@@ -591,9 +627,18 @@ private fun ConnectPasswordDialog(
                 )
                 TextButton(
                     text = if (connecting) "连接中…" else "连接",
-                    enabled = !connecting,
+                    enabled = !connecting && password.isNotEmpty(),
                     colors = ButtonDefaults.textButtonColorsPrimary(),
-                    onClick = { onConnect(password, rememberPwd) },
+                    onClick = {
+                        val picked = displays.getOrNull(selectedDisplayIdx)
+                        onConnect(
+                            password,
+                            rememberPwd,
+                            picked?.id,
+                            picked?.width ?: target.nativeWidth,
+                            picked?.height ?: target.nativeHeight,
+                        )
+                    },
                     modifier = Modifier.weight(1f),
                 )
             }
@@ -603,12 +648,18 @@ private fun ConnectPasswordDialog(
 
 @Composable
 private fun ManualConnectDialog(
+    savedHosts: List<SavedHost>,
     connecting: Boolean,
     onDismiss: () -> Unit,
     onConnect: (addr: String, password: String, remember: Boolean) -> Unit,
 ) {
-    var address by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var address by remember {
+        val first = savedHosts.firstOrNull()
+        mutableStateOf(
+            if (first == null) "" else if (first.port == SavedHost.DEFAULT_PORT) first.addr else "${first.addr}:${first.port}",
+        )
+    }
+    var password by remember { mutableStateOf(savedHosts.firstOrNull()?.password.orEmpty()) }
     var rememberPwd by remember { mutableStateOf(true) }
     var showPwd by remember { mutableStateOf(false) }
 
@@ -621,7 +672,16 @@ private fun ManualConnectDialog(
         Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
             TextField(
                 value = address,
-                onValueChange = { address = it },
+                onValueChange = { next ->
+                    address = next
+                    val parsed = AddressParser.parseHostPort(next)
+                    if (parsed != null) {
+                        val matched = savedHosts.firstOrNull { it.addr == parsed.host && it.port == parsed.port }
+                        if (matched != null && matched.password.isNotEmpty()) {
+                            password = matched.password
+                        }
+                    }
+                },
                 label = "例如 192.168.1.20 或 192.168.1.20:47800",
                 useLabelAsPlaceholder = true,
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
@@ -661,7 +721,7 @@ private fun ManualConnectDialog(
                 )
                 TextButton(
                     text = if (connecting) "连接中…" else "连接",
-                    enabled = !connecting && address.isNotBlank(),
+                    enabled = !connecting && address.isNotBlank() && password.isNotEmpty(),
                     colors = ButtonDefaults.textButtonColorsPrimary(),
                     onClick = { onConnect(address, password, rememberPwd) },
                     modifier = Modifier.weight(1f),

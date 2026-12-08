@@ -15,6 +15,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -48,6 +49,7 @@ fun SessionScreen(
     var showKeyboardBar by remember { mutableStateOf(false) }
     var softKeyboardOpen by remember { mutableStateOf(false) }
     var showVirtualMouse by remember { mutableStateOf(false) }
+    var ballSnapRight by rememberSaveable { mutableStateOf(true) }
     var coveredBottomPx by remember { mutableIntStateOf(0) }
     var sidebarWidthPx by remember { mutableIntStateOf(0) }
     var railWidthPx by remember { mutableIntStateOf(0) }
@@ -285,6 +287,8 @@ fun SessionScreen(
             } else {
                 FloatingControlBall(
                     edgePos = session.settings.edgePos,
+                    snapRight = ballSnapRight,
+                    onSnapSideChanged = { ballSnapRight = it },
                     onEdgePosCommit = { engine.updateEdgePos(it) },
                     onClick = { showControlSidebar = true },
                 )

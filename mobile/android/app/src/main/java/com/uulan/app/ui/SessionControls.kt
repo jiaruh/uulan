@@ -147,6 +147,9 @@ fun BoxScope.SessionStatsAndNotices(
         Column(
             modifier = Modifier
                 .align(Alignment.TopStart)
+                .windowInsetsPadding(
+                    WindowInsets.displayCutout.only(WindowInsetsSides.Left + WindowInsetsSides.Top),
+                )
                 .width(leftMarginDp)
                 .padding(start = 10.dp, end = 4.dp, top = 16.dp, bottom = 12.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -238,7 +241,7 @@ fun BoxScope.RightQuickRail(
             .align(Alignment.CenterEnd)
             .windowInsetsPadding(
                 WindowInsets.safeDrawing.only(
-                    WindowInsetsSides.Top + WindowInsetsSides.Bottom,
+                    WindowInsetsSides.Top + WindowInsetsSides.Bottom + WindowInsetsSides.Right,
                 ),
             )
             .padding(vertical = 8.dp)
@@ -375,6 +378,7 @@ fun BoxScope.QuickRailHandle(onExpand: () -> Unit) {
     Box(
         modifier = Modifier
             .align(Alignment.CenterEnd)
+            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Right))
             .width(24.dp)
             .height(76.dp)
             .clip(shape)
@@ -508,6 +512,8 @@ fun BoxScope.TransferBarOverlay(
 @Composable
 fun FloatingControlBall(
     edgePos: Float,
+    snapRight: Boolean,
+    onSnapSideChanged: (Boolean) -> Unit,
     onEdgePosCommit: (Float) -> Unit,
     onClick: () -> Unit,
 ) {
@@ -522,7 +528,6 @@ fun FloatingControlBall(
         val maxW = (with(density) { maxWidth.toPx() } - ballSizePx).coerceAtLeast(1f)
         val maxH = (with(density) { maxHeight.toPx() } - ballSizePx).coerceAtLeast(1f)
 
-        var snapRight by remember { mutableStateOf(true) }
         var verticalFrac by remember(edgePos) { mutableFloatStateOf(edgePos.coerceIn(0.08f, 0.85f)) }
         var dragOffsetX by remember { mutableFloatStateOf(if (snapRight) maxW else 0f) }
         var dragOffsetY by remember { mutableFloatStateOf(maxH * verticalFrac) }
@@ -538,7 +543,7 @@ fun FloatingControlBall(
                 .clip(CircleShape)
                 .background(HudDark)
                 .border(1.2.dp, HudBorder, CircleShape)
-                .pointerInput(maxW, maxH) {
+                .pointerInput(maxW, maxH, snapRight) {
                     detectDragGestures(
                         onDragStart = {
                             dragging = true
@@ -552,7 +557,7 @@ fun FloatingControlBall(
                         },
                         onDragEnd = {
                             dragging = false
-                            snapRight = dragOffsetX >= maxW / 2f
+                            onSnapSideChanged(dragOffsetX >= maxW / 2f)
                             verticalFrac = (dragOffsetY / maxH).coerceIn(0.05f, 0.9f)
                             onEdgePosCommit(verticalFrac)
                         },
