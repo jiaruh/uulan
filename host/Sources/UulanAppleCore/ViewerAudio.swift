@@ -12,12 +12,59 @@ public final class AudioPlayer {
     private static let prebufferMs: UInt32 = 30
     /// Interleaved s16 as the host sends it (render thread only).
     private var scratch = [Int16](repeating: 0, count: 8192)
+    private let stateLock = NSLock()
+    private var active = false
+    private var observers: [NSObjectProtocol] = []
 
     public init(session: ViewerSession) {
         self.session = session
     }
 
+    deinit {
+        stop()
+    }
+
+    @discardableResult
     public func start() -> Bool {
+        stateLock.lock()
+        if active {
+            stateLock.unlock()
+            return true
+        }
+        stateLock.unlock()
+
+        installObservers()
+        let ok = startEngine()
+        stateLock.lock()
+        active = ok
+        stateLock.unlock()
+        if !ok {
+            removeObservers()
+        }
+        return ok
+    }
+
+    public func stop() {
+        stateLock.lock()
+        let wasActive = active
+        active = false
+        stateLock.unlock()
+
+        removeObservers()
+        if wasActive || node != nil || engine.isRunning {
+            engine.stop()
+            engine.reset()
+            if let n = node {
+                engine.detach(n)
+                node = nil
+            }
+            #if os(iOS)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            #endif
+        }
+    }
+
+    private func startEngine() -> Bool {
         #if os(iOS)
         let audioSession = AVAudioSession.sharedInstance()
         do {
@@ -30,8 +77,18 @@ public final class AudioPlayer {
         }
         #endif
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 2) else { return false }
-        let n = AVAudioSourceNode(format: fmt) { [unowned self] _, _, frameCount, abl -> OSStatus in
-            render(Int(frameCount), UnsafeMutableAudioBufferListPointer(abl))
+        if let old = node {
+            engine.stop()
+            engine.detach(old)
+            node = nil
+        }
+        let n = AVAudioSourceNode(format: fmt) { [weak self] _, _, frameCount, abl -> OSStatus in
+            let list = UnsafeMutableAudioBufferListPointer(abl)
+            guard let self else {
+                Self.zeroBuffers(Int(frameCount), list)
+                return noErr
+            }
+            self.render(Int(frameCount), list)
             return noErr
         }
         node = n
@@ -42,26 +99,69 @@ public final class AudioPlayer {
             return true
         } catch {
             log("viewer: audio output failed: \(error)")
+            engine.detach(n)
+            node = nil
             return false
         }
     }
 
-    public func stop() {
-        engine.stop()
-        engine.reset()
-        if let n = node {
-            engine.detach(n)
-            node = nil
-        }
+    private func restartEngineIfActive() {
+        stateLock.lock()
+        let shouldRun = active
+        stateLock.unlock()
+        guard shouldRun else { return }
+        _ = startEngine()
+    }
+
+    private func installObservers() {
+        guard observers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            self?.restartEngineIfActive()
+        })
         #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        let audioSession = AVAudioSession.sharedInstance()
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: audioSession, queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .ended {
+                self.restartEngineIfActive()
+            }
+        })
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification, object: audioSession, queue: .main
+        ) { [weak self] _ in
+            self?.restartEngineIfActive()
+        })
         #endif
+    }
+
+    private func removeObservers() {
+        let nc = NotificationCenter.default
+        for o in observers { nc.removeObserver(o) }
+        observers.removeAll()
+    }
+
+    private static func zeroBuffers(_ frames: Int, _ abl: UnsafeMutableAudioBufferListPointer) {
+        for i in 0..<abl.count {
+            if let p = abl[i].mData?.assumingMemoryBound(to: Float.self) {
+                for j in 0..<frames { p[j] = 0 }
+            }
+        }
     }
 
     private func render(_ frames: Int, _ abl: UnsafeMutableAudioBufferListPointer) {
         guard abl.count >= 2,
               let l = abl[0].mData?.assumingMemoryBound(to: Float.self),
-              let r = abl[1].mData?.assumingMemoryBound(to: Float.self) else { return }
+              let r = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+            Self.zeroBuffers(frames, abl)
+            return
+        }
         guard let (sr, ch) = session.audioFormat(), sr == rate, ch > 0, ch <= scratch.count else {
             for i in 0..<frames { l[i] = 0; r[i] = 0 }
             return

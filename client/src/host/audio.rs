@@ -4,7 +4,7 @@
 use crate::net::now_us;
 use anyhow::{bail, Context, Result};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Media::Audio::*;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 
@@ -12,17 +12,40 @@ const RATE: u32 = 48_000;
 /// Frames per packet (5 ms).
 const PACKET: usize = 240;
 
+unsafe fn default_endpoint_id(en: &IMMDeviceEnumerator) -> Option<String> {
+    let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).ok()?;
+    let id = dev.GetId().ok()?;
+    let s = id.to_string().ok();
+    CoTaskMemFree(Some(id.0 as *const _));
+    s
+}
+
 /// `sink(interleaved stereo pcm, capture_us)`.
 pub fn run(stop: &AtomicBool, sink: impl Fn(&[i16], u64)) {
     let _com = crate::win::ComGuard::init();
+    let mut last_err: Option<(String, Instant)> = None;
+    let mut backoff_ms = 1000u64;
     while !stop.load(Relaxed) {
-        if let Err(e) = capture(stop, &sink) {
-            super::log(format!("audio capture: {e:#}"));
-            for _ in 0..10 {
-                if stop.load(Relaxed) {
-                    return;
+        match capture(stop, &sink, &mut last_err, &mut backoff_ms) {
+            Ok(()) => {}
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let log_now = match &last_err {
+                    Some((prev, at)) => prev != &msg || at.elapsed() >= Duration::from_secs(60),
+                    None => true,
+                };
+                if log_now {
+                    super::log(format!("audio capture: {msg}"));
+                    last_err = Some((msg, Instant::now()));
                 }
-                std::thread::sleep(Duration::from_millis(100));
+                let steps = (backoff_ms / 100).max(1);
+                for _ in 0..steps {
+                    if stop.load(Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                backoff_ms = (backoff_ms * 2).min(5000);
             }
         }
     }
@@ -35,10 +58,20 @@ enum Sample {
     I32,
 }
 
-fn capture(stop: &AtomicBool, sink: &impl Fn(&[i16], u64)) -> Result<()> {
+fn capture(
+    stop: &AtomicBool,
+    sink: &impl Fn(&[i16], u64),
+    last_err: &mut Option<(String, Instant)>,
+    backoff_ms: &mut u64,
+) -> Result<()> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
         let dev = en.GetDefaultAudioEndpoint(eRender, eConsole).context("no audio output device")?;
+        let dev_id = dev.GetId().ok().and_then(|id| {
+            let s = id.to_string().ok();
+            CoTaskMemFree(Some(id.0 as *const _));
+            s
+        });
         let client: IAudioClient = dev.Activate(CLSCTX_ALL, None)?;
         let pf = client.GetMixFormat()?;
         let f = *pf;
@@ -61,14 +94,24 @@ fn capture(stop: &AtomicBool, sink: &impl Fn(&[i16], u64)) -> Result<()> {
         r.context("loopback Initialize")?;
         let cap: IAudioCaptureClient = client.GetService()?;
         client.Start()?;
+        *last_err = None;
+        *backoff_ms = 1000;
         super::log(format!("audio: loopback {rate} Hz, {channels} ch"));
         let step = rate as f64 / RATE as f64;
         let mut pos = 0f64; // resampler position within `hist`
         let mut hist: Vec<[f32; 2]> = Vec::new();
         let mut out: Vec<i16> = Vec::with_capacity(PACKET * 4);
+        let mut last_dev_check = Instant::now();
         let result = (|| -> Result<()> {
             while !stop.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(3));
+                if last_dev_check.elapsed() >= Duration::from_millis(500) {
+                    last_dev_check = Instant::now();
+                    if dev_id.is_some() && default_endpoint_id(&en).as_ref() != dev_id.as_ref() {
+                        super::log("audio: default output device changed, reopening loopback");
+                        break;
+                    }
+                }
                 loop {
                     if cap.GetNextPacketSize()? == 0 {
                         break;
