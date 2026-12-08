@@ -385,6 +385,7 @@ pub(crate) fn net_info_impl(s: &NetSession) -> String {
         "file_clip": i.file_clip,
         "file_clip_bidir": i.file_clip_bidir,
         "file_browse": i.file_browse,
+        "cursor_in_video": i.cursor_in_video,
         "telemetry": i.telemetry,
         "display_id": i.display_id,
         "displays": displays,

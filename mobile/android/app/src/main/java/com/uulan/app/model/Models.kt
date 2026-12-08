@@ -410,6 +410,8 @@ data class SessionInfo(
     val fileClip: Boolean,
     val fileClipBidir: Boolean,
     val fileBrowse: Boolean,
+    /** The host draws its pointer into the video (granted F_CURSOR_IN_VIDEO): don't draw ours. */
+    val cursorInVideo: Boolean,
     val telemetry: Boolean,
     val displayId: Int,
     val displays: List<DisplayInfo>,
@@ -441,6 +443,7 @@ data class SessionInfo(
                 fileClip = obj.optBoolean("file_clip", false),
                 fileClipBidir = obj.optBoolean("file_clip_bidir", false),
                 fileBrowse = obj.optBoolean("file_browse", false),
+                cursorInVideo = obj.optBoolean("cursor_in_video", false),
                 telemetry = obj.optBoolean("telemetry", false),
                 displayId = obj.optInt("display_id", 0),
                 displays = DisplayInfo.listFromJson(obj.optJSONArray("displays")),

@@ -14,6 +14,8 @@ mod host;
 mod host_backend;
 #[cfg(target_os = "macos")]
 mod mac;
+#[cfg(any(windows, test))]
+mod pixels;
 #[cfg(windows)]
 mod setup;
 #[cfg(windows)]

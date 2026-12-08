@@ -197,7 +197,8 @@ fun SessionScreen(
                     naturalScroll = mobilePrefs.naturalScroll,
                     haptic = mobilePrefs.hapticFeedback,
                     gameMode = session.gameMode,
-                    cursorInVideo = session.settings.cursorInVideo,
+                    // Only what the host granted: hosts that can't draw it keep sending pointer shapes.
+                    cursorInVideo = session.info.cursorInVideo,
                     hostIsMac = session.info.hostOs == UulanNative.OS_MAC,
                     swapCtrlCmd = session.settings.swapCtrlCmd,
                     coveredBottomPx = coveredBottomPx,

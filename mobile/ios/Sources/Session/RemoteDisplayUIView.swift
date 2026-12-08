@@ -259,7 +259,9 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
     }
 
     private func layoutCursorLayer() {
-        let showCursor = !viewModel.settings.cursorInVideo
+        // Only when the host actually draws its pointer into the video; hosts that can't keep
+        // sending pointer shapes, and hiding ours would leave no pointer at all.
+        let showCursor = !viewModel.info.cursorInVideo
             && viewModel.mobilePrefs.showTouchCursor
             && (hasReceivedCursorPos || viewModel.inputMode == .trackpad)
         guard showCursor else {
@@ -829,7 +831,7 @@ final class RemoteDisplayUIView: UIView, UIGestureRecognizerDelegate, UIPointerI
 
     func pointerInteraction(_ interaction: UIPointerInteraction, styleFor region: UIPointerRegion) -> UIPointerStyle? {
         // Hide the iPadOS system dot while drawing the remote host's real hardware cursor.
-        viewModel.settings.cursorInVideo ? nil : UIPointerStyle.hidden()
+        viewModel.info.cursorInVideo ? nil : UIPointerStyle.hidden()
     }
 
     // MARK: - iPad Hardware Keyboard (HID Scancode Mapping)

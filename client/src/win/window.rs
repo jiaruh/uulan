@@ -1272,8 +1272,11 @@ impl Ui {
     }
 
     fn current_cursor(&self) -> HCURSOR {
-        if self.game.get() || self.req.borrow().settings.cursor_in_video {
-            return HCURSOR::default(); // hidden: the cursor is in the video
+        // Hidden only when the host draws it into the video: hosts that can't keep sending pointer
+        // shapes, and hiding ours then would leave no pointer at all. Game mode locks the mouse.
+        let in_video = self.conn.borrow().as_ref().is_some_and(|c| c.info.cursor_in_video);
+        if self.game.get() || in_video {
+            return HCURSOR::default();
         }
         let id = self.cursor_id.get();
         if id == 0 {

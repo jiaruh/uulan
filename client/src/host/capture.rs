@@ -4,10 +4,13 @@
 //! The D3D11 device is created on the adapter that drives the monitor: on hybrid laptops
 //! duplicating an output of the other GPU fails with DXGI_ERROR_UNSUPPORTED.
 
+use super::cursor::Shape;
 use super::displays::{self, Display};
 use crate::net::now_us;
 use anyhow::{anyhow, Context, Result};
+use std::collections::HashMap;
 use std::mem::ManuallyDrop;
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Foundation::{E_ACCESSDENIED, RECT};
@@ -21,6 +24,7 @@ use windows::Win32::Graphics::Gdi::{
     SRCCOPY,
 };
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::UI::WindowsAndMessaging::{GetCursorInfo, CURSORINFO, CURSOR_SHOWING};
 
 /// NV12 surfaces handed to the encoder in turn (an async encoder may still read the previous ones).
 const RING: usize = 6;
@@ -70,6 +74,31 @@ unsafe fn device_for(adapter: &IDXGIAdapter1, luid: i64) -> Result<(ID3D11Device
     Ok((device, ctx, false))
 }
 
+/// Where the pointer is drawn into the picture: its cursor handle and top-left corner in `src`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct PointerAt {
+    cursor: usize,
+    x: i32,
+    y: i32,
+}
+
+struct DrawnPointer {
+    at: PointerAt,
+    rect: D3D11_BOX,
+    /// The desktop pixels under it, put back before it is drawn anywhere else.
+    clean: Vec<u8>,
+}
+
+/// The mouse pointer drawn into the picture (the viewer asked for the cursor in the video).
+#[derive(Default)]
+struct Pointer {
+    /// Rendered pointer images by cursor handle (None: the cursor couldn't be rendered).
+    shapes: HashMap<usize, Option<Rc<Shape>>>,
+    drawn: Option<DrawnPointer>,
+    /// 128×128 readback texture for the pixels under the pointer (render() caps shapes at 128).
+    staging: Option<(ID3D11Texture2D, DXGI_FORMAT)>,
+}
+
 struct Vp {
     _en: ID3D11VideoProcessorEnumerator,
     vp: ID3D11VideoProcessor,
@@ -106,6 +135,12 @@ pub struct Capture {
     rotation: DXGI_MODE_ROTATION,
     /// Our copy of the newest desktop image (the duplication surface must be released quickly).
     src: Option<(ID3D11Texture2D, u32, u32)>,
+    src_format: DXGI_FORMAT,
+    /// Desktop coordinates of the monitor's top-left corner (where `src` starts).
+    origin: (i32, i32),
+    /// Draw the mouse pointer into the picture (the viewer asked for F_CURSOR_IN_VIDEO).
+    pub cursor_in_video: bool,
+    pointer: Pointer,
     /// True when `src` came from GDI snapshot (already rotated to desktop orientation).
     src_rotated: bool,
     vp: Option<Vp>,
@@ -150,6 +185,10 @@ impl Capture {
                 retry_at: None,
                 rotation: DXGI_MODE_ROTATION_IDENTITY,
                 src: None,
+                src_format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                origin: (r.left, r.top),
+                cursor_in_video: false,
+                pointer: Pointer::default(),
                 src_rotated: false,
                 vp: None,
                 vendor: desc.VendorId,
@@ -194,6 +233,7 @@ impl Capture {
         if let Ok(od) = self.output.GetDesc() {
             let r = od.DesktopCoordinates;
             self.native = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+            self.origin = (r.left, r.top);
         }
         self.dup = Some(dup);
         Ok(())
@@ -281,9 +321,11 @@ impl Capture {
             let mut t = None;
             self.device.CreateTexture2D(&desc, None, Some(&mut t)).context("capture copy texture")?;
             self.src = Some((t.unwrap(), d.Width, d.Height));
+            self.src_format = d.Format;
         }
         self.ctx.CopyResource(&self.src.as_ref().unwrap().0, &tex);
         self.src_rotated = false;
+        self.pointer.drawn = None; // a fresh picture: the pointer isn't in it
         let mut now = 0i64;
         let _ = QueryPerformanceCounter(&mut now);
         let age_us = ((now - info.LastPresentTime).max(0) as i128 * 1_000_000 / self.qpc_freq as i128) as u64;
@@ -292,6 +334,117 @@ impl Capture {
 
     pub fn has_image(&self) -> bool {
         self.src.is_some()
+    }
+
+    /// The pointer as it should be drawn now: None when it is hidden, on another monitor, or
+    /// can't be drawn (a rotated monitor's scan-out image, a non-BGRA picture).
+    unsafe fn pointer_now(&mut self) -> Option<(PointerAt, Rc<Shape>)> {
+        let (sw, sh) = self.src.as_ref().map(|s| (s.1 as i32, s.2 as i32))?;
+        let upright = self.src_rotated
+            || self.rotation == DXGI_MODE_ROTATION_IDENTITY
+            || self.rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
+        let bgra = self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM || self.src_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        if !upright || !bgra {
+            return None;
+        }
+        let mut ci = CURSORINFO { cbSize: std::mem::size_of::<CURSORINFO>() as u32, ..Default::default() };
+        GetCursorInfo(&mut ci).ok()?;
+        if ci.flags.0 & CURSOR_SHOWING.0 == 0 || ci.hCursor.is_invalid() {
+            return None;
+        }
+        let key = ci.hCursor.0 as usize;
+        if self.pointer.shapes.len() > 64 {
+            self.pointer.shapes.clear();
+        }
+        let shape = self
+            .pointer
+            .shapes
+            .entry(key)
+            .or_insert_with(|| super::cursor::render(ci.hCursor, 1.0).map(Rc::new))
+            .clone()?;
+        let x = ci.ptScreenPos.x - self.origin.0 - shape.hot.0 as i32;
+        let y = ci.ptScreenPos.y - self.origin.1 - shape.hot.1 as i32;
+        if x >= sw || y >= sh || x + shape.w as i32 <= 0 || y + shape.h as i32 <= 0 {
+            return None;
+        }
+        Some((PointerAt { cursor: key, x, y }, shape))
+    }
+
+    /// The pointer moved or changed since it was last drawn into the picture: time for a new
+    /// frame even though the desktop image didn't change (Desktop Duplication pointer updates).
+    pub fn pointer_moved(&mut self) -> bool {
+        if !self.cursor_in_video || self.src.is_none() {
+            return false;
+        }
+        let now = unsafe { self.pointer_now() }.map(|p| p.0);
+        now != self.pointer.drawn.as_ref().map(|d| d.at)
+    }
+
+    /// Puts the pointer into `src` where it is now (and the desktop back where it was).
+    fn update_pointer(&mut self) {
+        if !self.cursor_in_video {
+            return;
+        }
+        if let Err(e) = unsafe { self.draw_pointer() } {
+            // Else every loop would ask for a new frame to draw it again.
+            super::log(format!("cursor in video: drawing the pointer failed, giving up: {e:#}"));
+            self.cursor_in_video = false;
+        }
+    }
+
+    unsafe fn draw_pointer(&mut self) -> Result<()> {
+        let want = self.pointer_now();
+        if want.as_ref().map(|w| w.0) == self.pointer.drawn.as_ref().map(|d| d.at) {
+            return Ok(());
+        }
+        let Some((src, sw, sh)) = self.src.clone() else { return Ok(()) };
+        if let Some(d) = self.pointer.drawn.take() {
+            let pitch = (d.rect.right - d.rect.left) * 4;
+            self.ctx.UpdateSubresource(&src, 0, Some(&d.rect), d.clean.as_ptr() as *const _, pitch, 0);
+        }
+        let Some((at, shape)) = want else { return Ok(()) };
+        let (x0, y0) = (at.x.max(0) as u32, at.y.max(0) as u32);
+        let x1 = ((at.x + shape.w as i32).max(0) as u32).min(sw);
+        let y1 = ((at.y + shape.h as i32).max(0) as u32).min(sh);
+        if x1 <= x0 || y1 <= y0 {
+            return Ok(());
+        }
+        let (rw, rh) = (x1 - x0, y1 - y0);
+        if self.pointer.staging.as_ref().map(|s| s.1) != Some(self.src_format) {
+            let desc = D3D11_TEXTURE2D_DESC {
+                Width: 128,
+                Height: 128,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: self.src_format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                MiscFlags: 0,
+            };
+            let mut t = None;
+            self.device.CreateTexture2D(&desc, None, Some(&mut t)).context("pointer readback texture")?;
+            self.pointer.staging = Some((t.unwrap(), self.src_format));
+        }
+        let staging = self.pointer.staging.as_ref().unwrap().0.clone();
+        let rect = D3D11_BOX { left: x0, top: y0, front: 0, right: x1, bottom: y1, back: 1 };
+        self.ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &src, 0, Some(&rect));
+        let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut m)).context("map pointer readback")?;
+        let row = (rw * 4) as usize;
+        let mut clean = vec![0u8; row * rh as usize];
+        for y in 0..rh as usize {
+            let line = std::slice::from_raw_parts((m.pData as *const u8).add(y * m.RowPitch as usize), row);
+            clean[y * row..(y + 1) * row].copy_from_slice(line);
+        }
+        self.ctx.Unmap(&staging, 0);
+        let mut patch = clean.clone();
+        let offset = ((x0 as i32 - at.x) as u32, (y0 as i32 - at.y) as u32);
+        crate::pixels::blend_pointer(&mut patch, (rw, rh), &shape.bgra, shape.w, offset);
+        self.ctx.UpdateSubresource(&src, 0, Some(&rect), patch.as_ptr() as *const _, rw * 4, 0);
+        self.pointer.drawn = Some(DrawnPointer { at, rect, clean });
+        Ok(())
     }
 
     /// Cold-start GDI screen snapshot when Desktop Duplication has no initial dirty frame yet.
@@ -381,10 +534,12 @@ impl Capture {
                 let mut t = None;
                 self.device.CreateTexture2D(&desc, None, Some(&mut t)).context("snapshot texture")?;
                 self.src = Some((t.unwrap(), w, h));
+                self.src_format = DXGI_FORMAT_B8G8R8A8_UNORM;
             }
             self.ctx
                 .UpdateSubresource(&self.src.as_ref().unwrap().0, 0, None, bits, w * 4, 0);
             self.src_rotated = true;
+            self.pointer.drawn = None;
             Ok(Some(now_us()))
         }
     }
@@ -393,6 +548,7 @@ impl Capture {
     pub fn convert(&mut self, w: u32, h: u32, chroma_444: bool) -> Result<ID3D11Texture2D> {
         unsafe {
             let (sw, sh) = self.src.as_ref().map(|s| (s.1, s.2)).ok_or_else(|| anyhow!("no desktop image yet"))?;
+            self.update_pointer();
             let format = if chroma_444 { DXGI_FORMAT_AYUV } else { DXGI_FORMAT_NV12 };
             let rotated = self.src_rotated;
             if self.vp.as_ref().map(|v| (v.in_size, v.out_size, v.format, v.rotated))

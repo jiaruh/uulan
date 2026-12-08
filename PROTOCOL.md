@@ -35,7 +35,7 @@ u8  type
 | 0x23 InputBlocked | H→C | u8 1 + UTF-8 程序名：被控端前台窗口以管理员身份运行，而被控端没有（不是系统服务、也没以管理员身份运行），Windows 把注入的鼠标键盘全部丢掉；控制端提示「在对方电脑上安装 uulan 系统服务（或以管理员身份运行 uulan）」。控制端还在操作时每 15 秒重发一次；u8 0=又能操作了。旧控制端忽略 |
 | 0x24 HostError | H→C | u8 flags（bit0=重连可能有用）+ UTF-8 原因：被控端因为自己这边出了问题（抓屏 / 编码中途失败、Mac 上停止了屏幕共享、很久收不到控制端数据）要结束会话，关闭连接前先发这条；控制端显示原因，bit0 为 1 时先自动重连一次。旧控制端忽略，只看到连接关闭 |
 
-Hello flags / granted_flags：bit0 光标画进视频，bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
+Hello flags / granted_flags：bit0 光标画进视频（被控端授予时把鼠标指针画进画面、不再发 CursorShape，控制端隐藏自己的指针；没授予的旧版被控端照常发 CursorShape，控制端照常画），bit1 声音，bit2 剪贴板，bit3 (`0x08`, `F_TELEMETRY`) 分阶段延迟遥测与自适应流控，bit4 (`0x10`, `F_FILE_CLIP`) 复制粘贴文件（要同时开了 bit2，且被控端能接文件连接），bit5 (`0x20`, `F_FILE_BROWSE`) 浏览被控端的文件并下载（被控端能接文件连接时给），bit6 (`0x40`, `F_FILE_CLIP_BIDIR`) 双向按需虚拟文件剪贴板（要同时开了 bit2 和 bit4，控制端不再拦截粘贴键，双方对称通告与按需拉取），bit7 (`0x80`, `F_CHROMA_444`) 可选 4:4:4 清晰文字模式（需要双方硬件编解码支持；被控端不支持时不在 granted_flags 授予，自动回退 4:2:0）。granted_flags 是被控端实际开启的功能（向后兼容旧端：旧端忽略未知 bit）。
 
 显示器列表：`u8 count`，每项 `u32 id, u16 width, u16 height（像素）, u8 is_main, str8 name`。
 

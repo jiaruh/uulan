@@ -61,6 +61,9 @@ pub struct SessionInfo {
     pub file_clip_bidir: bool,
     /// The host's files can be browsed and downloaded (F_FILE_BROWSE).
     pub file_browse: bool,
+    /// The host draws its mouse pointer into the video (F_CURSOR_IN_VIDEO granted), so the viewer
+    /// hides its own. Hosts that can't (older Windows hosts) keep sending pointer shapes instead.
+    pub cursor_in_video: bool,
     pub telemetry: bool,
     pub display_id: u32,
     pub displays: Vec<DisplayInfo>,
@@ -878,6 +881,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             file_clip: false,
             file_clip_bidir: false,
             file_browse: false,
+            cursor_in_video: false,
             telemetry: false,
             display_id: 0,
             displays: Vec::new(),
@@ -891,6 +895,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
             info.file_clip = granted & F_FILE_CLIP != 0 && info.clipboard;
             info.file_clip_bidir = granted & F_FILE_CLIP_BIDIR != 0 && info.file_clip;
             info.file_browse = granted & F_FILE_BROWSE != 0;
+            info.cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
             info.telemetry = granted & F_TELEMETRY != 0;
             info.chroma_444 = granted & F_CHROMA_444 != 0;
             info.display_id = r.u32()?;
@@ -2086,6 +2091,8 @@ mod tests {
         assert_eq!(client.info.host_name, "MacBook Pro");
         assert_eq!(client.info.width, 2228);
         assert_eq!(client.info.height, 1440);
+        // Asked for nothing it didn't grant: the viewer keeps drawing the pointer itself.
+        assert!(client.info.audio && client.info.telemetry && !client.info.cursor_in_video);
         match client.events.recv_timeout(Duration::from_secs(2)).unwrap() {
             Event::CursorShape { id, hot_x, hot_y, w, h, bgra } => {
                 assert_eq!((id, hot_x, hot_y, w, h, bgra.len()), (0x12345678, 1, 2, 2, 2, 16));

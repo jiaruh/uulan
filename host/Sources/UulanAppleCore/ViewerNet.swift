@@ -125,6 +125,9 @@ public struct ViewerInfo: Equatable, Sendable {
     public var fileClipBidir = false
     /// The host's files can be browsed and downloaded (从对方下载…).
     public var fileBrowse = false
+    /// The host draws its pointer into the video (P.flagCursorInVideo granted): hide our own.
+    /// Hosts that can't keep sending pointer shapes, so the viewer draws the pointer instead.
+    public var cursorInVideo = false
     /// The host takes loss / RTT reports (U_TELEMETRY) and adapts the bitrate to them.
     public var telemetry = false
     public var displayId: UInt32 = 0
@@ -495,6 +498,7 @@ public final class ViewerSession {
         info.fileClip = bool("file_clip")
         info.fileClipBidir = bool("file_clip_bidir")
         info.fileBrowse = bool("file_browse")
+        info.cursorInVideo = bool("cursor_in_video")
         info.telemetry = bool("telemetry")
         info.displayId = UInt32(truncatingIfNeeded: int("display_id"))
         info.displays = (o["displays"] as? [[String: Any]] ?? []).map { d in

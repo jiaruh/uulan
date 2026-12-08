@@ -277,8 +277,10 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
 
     let fps = (req_fps as u32).clamp(10, server.opts.max_fps);
     let kbps = req_kbps.clamp(2_000, server.opts.max_kbps);
-    // The cursor is always drawn by the viewer (Desktop Duplication frames have none).
-    let mut granted = flags & (F_AUDIO | F_CLIPBOARD | F_TELEMETRY);
+    // Desktop Duplication frames have no cursor: the viewer draws it from the shapes we send,
+    // unless it asked for the cursor in the video, which capture.rs then draws into the picture.
+    let mut granted = flags & (F_CURSOR_IN_VIDEO | F_AUDIO | F_CLIPBOARD | F_TELEMETRY);
+    let cursor_in_video = granted & F_CURSOR_IN_VIDEO != 0;
     if granted & F_CLIPBOARD != 0 {
         granted |= flags & F_FILE_CLIP;
         if granted & F_FILE_CLIP != 0 {
@@ -370,7 +372,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         let req = (req_w as u32, req_h as u32);
         let _ = std::thread::Builder::new()
             .name("host-video".into())
-            .spawn(move || video_main(ctl, udp, display, req, codec == 1, want_444, token, tx));
+            .spawn(move || video_main(ctl, udp, display, req, codec == 1, want_444, cursor_in_video, token, tx));
     }
     let init = rx.recv().unwrap_or_else(|_| Err(super::reason::err(super::reason::VIDEO_THREAD_DIED)));
     let init = match init {
@@ -414,7 +416,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     ctl.hello_sent.store(true, Relaxed);
     session.started.store(true, Relaxed);
     log(format!(
-        "session started for {ip}: {} {}x{}@{fps} {kbps} kbps {} c444={} via {} on {} audio={} clipboard={} file_clip={} bidir={}",
+        "session started for {ip}: {} {}x{}@{fps} {kbps} kbps {} c444={} via {} on {} audio={} clipboard={} file_clip={} bidir={} cursor_in_video={cursor_in_video}",
         display.name,
         init.size.0,
         init.size.1,
@@ -429,7 +431,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     ));
     server.status(Some(format!("{ip} · {}×{} · {}", init.size.0, init.size.1, display.name)));
 
-    {
+    if !cursor_in_video {
         let c = ctl.clone();
         let _ = std::thread::Builder::new().name("host-cursor".into()).spawn(move || {
             super::cursor::run(&c.stop, &c.cursor_scale, |t, p| {
@@ -646,6 +648,7 @@ fn video_main(
     req: (u32, u32),
     hevc: bool,
     want_444: bool,
+    cursor_in_video: bool,
     token: u32,
     init_tx: SyncSender<Result<VideoInit>>,
 ) {
@@ -671,7 +674,8 @@ fn video_main(
     };
     let setup = || -> Result<(Capture, Encoder, (u32, u32), (u32, u32), [u128; 2])> {
         let t0 = Instant::now();
-        let cap = Capture::new(&display)?;
+        let mut cap = Capture::new(&display)?;
+        cap.cursor_in_video = cursor_in_video;
         let t1 = Instant::now();
         let base = fit(cap.native, req);
         // The viewer's window if it told us in Hello, else the full session size.
@@ -852,6 +856,10 @@ fn video_loop(
                 Ok(None) => {}
                 Err(e) => log(format!("capture: cold-start GDI snapshot skipped: {e:#}")),
             }
+        }
+        // The pointer moved over a still desktop: a new picture with it in its new place.
+        if pending.is_none() && cap.pointer_moved() {
+            pending = Some(now_us());
         }
         if ctl.keyframe.swap(false, Relaxed) {
             enc.request_keyframe();

@@ -78,7 +78,7 @@ char *uulan_mobile_build_params(const char *settings_json, const char *password,
 UulanNet *uulan_net_connect(const char *params, char **err);
 
 /// HelloAck as JSON: {token, udp_port, width, height, fps, kbps, hevc, chroma_444, audio, clipboard,
-/// file_clip, file_clip_bidir, file_browse, telemetry, display_id,
+/// file_clip, file_clip_bidir, file_browse, cursor_in_video, telemetry, display_id,
 /// displays: [{id, width, height, main, name}], host_name, host_os, peer_ip, tcp_fd}.
 char *uulan_net_info(const UulanNet *h);
 

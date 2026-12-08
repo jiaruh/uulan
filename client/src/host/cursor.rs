@@ -1,5 +1,6 @@
 //! Watches the Windows cursor and sends its shape to the viewer, which draws it locally
-//! at hardware-cursor latency (Desktop Duplication frames don't contain the cursor).
+//! at hardware-cursor latency (Desktop Duplication frames don't contain the cursor). When the
+//! viewer asks for the cursor in the video instead, capture.rs draws `render`'s image itself.
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
@@ -7,12 +8,12 @@ use std::time::Duration;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-struct Shape {
-    w: u32,
-    h: u32,
-    hot: (u32, u32),
+pub(super) struct Shape {
+    pub w: u32,
+    pub h: u32,
+    pub hot: (u32, u32),
     /// Straight-alpha BGRA, top-down.
-    bgra: Vec<u8>,
+    pub bgra: Vec<u8>,
 }
 
 /// `scale` holds the f32 bits of stream pixels per desktop pixel. `send(type, payload)`.
@@ -72,7 +73,7 @@ unsafe fn bitmap_size(b: HBITMAP) -> Option<(i32, i32)> {
 
 /// Draws the cursor on black and on white; the difference gives the alpha, which also
 /// handles monochrome and inverting cursors.
-unsafe fn render(h: HCURSOR, scale: f32) -> Option<Shape> {
+pub(super) unsafe fn render(h: HCURSOR, scale: f32) -> Option<Shape> {
     let mut ii = ICONINFO::default();
     GetIconInfo(HICON(h.0), &mut ii).ok()?;
     let size = bitmap_size(ii.hbmColor).or_else(|| bitmap_size(ii.hbmMask).map(|(w, h)| (w, h / 2)));
