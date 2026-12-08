@@ -118,6 +118,8 @@ pub struct Session {
     input: Mutex<Option<Arc<Injector>>>,
     clipboard: Mutex<Option<Arc<Clipboard>>>,
     privacy: Mutex<Option<super::privacy::Overlay>>,
+    /// The virtual monitor this session streams (vdisplay.rs), let go when it stops.
+    virtual_display: Mutex<Option<super::vdisplay::Hold>>,
     started: AtomicBool,
     stopped: AtomicBool,
 }
@@ -165,6 +167,7 @@ impl Session {
         if let Some(c) = self.clipboard.lock().unwrap().take() {
             c.stop();
         }
+        drop(self.virtual_display.lock().unwrap().take());
         let started = self.started.load(Relaxed);
         if bye != 0 && started {
             self.ctl.send(T_BYE, &[bye]);
@@ -280,6 +283,11 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         (Some(w), Some(h)) if w > 0 && h > 0 => Some((w as u32, h as u32)),
         _ => None,
     };
+    // Then the screen the viewer shows the session on (pixels, scale in percent).
+    let hello_screen = match (r.u16(), r.u16(), r.u16()) {
+        (Some(w), Some(h), Some(s)) if w > 0 && h > 0 => Some((w, h, s)),
+        _ => None,
+    };
     if !server.password_matches(pw) {
         log(format!("wrong password from {ip}"));
         return ack_error(&mut rd, 1, "");
@@ -301,8 +309,26 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let want_444 = (flags & F_CHROMA_444 != 0) && codec == 1;
     let file_clip_bidir = granted & F_FILE_CLIP_BIDIR != 0;
     let telemetry = granted & F_TELEMETRY != 0;
-    let all = displays::all();
-    let Some(display) = displays::choose(&all, display_id) else {
+    let mut all = displays::all();
+    // No monitor of its own (off and dropped off, or unplugged): a virtual one the size of the
+    // viewer's screen (vdisplay.rs).
+    let mut virtual_display = None;
+    if all.iter().all(|d| d.virt) || super::vdisplay::forced() {
+        let spec = super::vdisplay::Spec::new(hello_screen, (req_w as u32, req_h as u32), fps);
+        match super::vdisplay::acquire(spec) {
+            Ok(h) => {
+                virtual_display = Some(h);
+                all = displays::all();
+            }
+            Err(e) => log(format!("no monitor, and no virtual one: {e:#}")),
+        }
+    }
+    let chosen = match &virtual_display {
+        Some(_) => all.iter().find(|d| d.virt).cloned(),
+        None => None,
+    }
+    .or_else(|| displays::choose(&all, display_id));
+    let Some(display) = chosen else {
         log("no display to capture");
         return ack_error(&mut rd, 3, super::reason::NO_DISPLAY);
     };
@@ -345,6 +371,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         input: Mutex::new(None),
         clipboard: Mutex::new(None),
         privacy: Mutex::new(None),
+        virtual_display: Mutex::new(virtual_display),
         started: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });

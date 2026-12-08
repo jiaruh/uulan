@@ -17,6 +17,8 @@ pub struct Display {
     pub main: bool,
     pub vendor: u32,
     pub adapter: String,
+    /// A Virtual Display Driver monitor (vdisplay.rs): no screen anyone looks at here.
+    pub virt: bool,
 }
 
 impl Display {
@@ -57,7 +59,12 @@ pub fn all() -> Vec<Display> {
                 let rect = d.DesktopCoordinates;
                 out.push(Display {
                     id,
-                    name: names.get(&device).cloned().filter(|n| !n.is_empty()).unwrap_or_else(|| format!("显示器 {id}")),
+                    name: match names.get(&device) {
+                        Some((_, true)) => "uulan 虚拟显示器".into(),
+                        Some((n, false)) if !n.is_empty() => n.clone(),
+                        _ => format!("显示器 {id}"),
+                    },
+                    virt: names.get(&device).is_some_and(|n| n.1),
                     device,
                     rect,
                     main: rect.left == 0 && rect.top == 0,
@@ -106,8 +113,9 @@ pub fn open(d: &Display) -> Option<(IDXGIAdapter1, IDXGIOutput1)> {
     }
 }
 
-/// `\\.\DISPLAYN` -> monitor model name (e.g. "DELL U2723QE").
-unsafe fn friendly_names() -> HashMap<String, String> {
+/// `\\.\DISPLAYN` -> monitor model name (e.g. "DELL U2723QE"), and whether it's the Virtual
+/// Display Driver's (EDID MTT 1337: \\?\DISPLAY#MTT1337#...).
+unsafe fn friendly_names() -> HashMap<String, (String, bool)> {
     use windows::Win32::Devices::Display::*;
     let mut map = HashMap::new();
     let (mut np, mut nm) = (0u32, 0u32);
@@ -136,7 +144,8 @@ unsafe fn friendly_names() -> HashMap<String, String> {
         if DisplayConfigGetDeviceInfo(&mut tgt.header) != 0 {
             continue;
         }
-        map.insert(wide(&src.viewGdiDeviceName), wide(&tgt.monitorFriendlyDeviceName));
+        let virt = wide(&tgt.monitorDevicePath).to_ascii_uppercase().contains("#MTT1337#");
+        map.insert(wide(&src.viewGdiDeviceName), (wide(&tgt.monitorFriendlyDeviceName), virt));
     }
     map
 }

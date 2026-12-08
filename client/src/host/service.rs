@@ -257,6 +257,11 @@ pub fn install() -> Result<()> {
         let _ = ChangeServiceConfig2W(svc.0, SERVICE_CONFIG_FAILURE_ACTIONS, Some(&fa as *const _ as *const _));
         protect(&data_dir());
         firewall(true);
+        // The virtual monitor for when this PC has none (vdisplay.rs): not having it is no reason
+        // to fail the service.
+        if let Err(e) = super::vdisplay::install(&me.parent().unwrap().join("vdd")) {
+            eprintln!("虚拟显示器没有装上（没有显示器时就连不上）：{e:#}");
+        }
         StartServiceW(svc.0, None).context("无法启动服务")?;
         if !wait_for(&svc, SERVICE_RUNNING, Duration::from_secs(10)) {
             bail!("服务没有在 10 秒内启动，见 {}", data_dir().join("service.log").display());
@@ -271,7 +276,9 @@ pub fn uninstall() -> Result<()> {
     stop_service(&svc);
     unsafe { DeleteService(svc.0)? };
     firewall(false);
+    super::vdisplay::uninstall();
     if !setup_installed() {
+        let _ = std::fs::remove_dir_all(super::vdisplay::dir());
         let _ = std::fs::remove_file(installed_exe());
         let _ = std::fs::remove_dir(installed_exe().parent().unwrap());
     }
@@ -576,6 +583,7 @@ pub fn run_system_host() -> Result<()> {
     let mut cached = None;
     let mut cfg = host_config(&mut cached);
     log(format!("system host: port {}, enabled {}", cfg.port, effective(&cfg)));
+    super::vdisplay::cleanup();
     let mut warned = false;
     let server: Arc<Server> = loop {
         match super::start(HostOptions { port: cfg.port, password: cfg.password.clone(), ..Default::default() }) {

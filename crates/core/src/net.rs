@@ -39,8 +39,8 @@ pub struct Params {
     /// The window's video area in physical pixels, when the window already exists (an in-place
     /// reconnect): sent after the password so the host starts the stream at that size.
     pub viewport: Option<(u16, u16)>,
-    /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A Mac
-    /// host with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
+    /// The screen the session is shown on: physical pixels and scale in percent (100 = 1x). A host
+    /// with no display of its own (its monitor is off or unplugged) makes a virtual one this size.
     pub screen: Option<(u16, u16, u16)>,
 }
 

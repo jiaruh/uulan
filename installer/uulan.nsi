@@ -1,6 +1,9 @@
 ; uulan setup for Windows (NSIS 3). Built by tools/package-windows.ps1:
 ;
-;   makensis /INPUTCHARSET UTF8 /DVERSION=0.3.0 /DEXE=C:\abs\uulan.exe /DOUTFILE=C:\abs\uulan-setup.exe installer\uulan.nsi
+;   makensis /INPUTCHARSET UTF8 /DVERSION=0.3.0 /DEXE=C:\abs\uulan.exe /DVDD=C:\abs\vdd /DOUTFILE=C:\abs\uulan-setup.exe installer\uulan.nsi
+;
+; VDD: the Virtual Display Driver package (installer/vdd.env), into $INSTDIR\vdd; --install-service
+; installs it (the virtual monitor for a PC without one, client/src/host/vdisplay.rs).
 ;
 ; Installs to %ProgramFiles%\uulan (fixed: the service code expects the exe there, see
 ; client/src/host/service.rs). Running a newer setup over an installed copy is the update: it
@@ -115,6 +118,13 @@ Section "uulan（必需）" SecMain
     ${EndIf}
   SetOverwrite on
   File "/oname=uulan.ico" "${ICON}"
+!ifdef VDD
+  SetOutPath "$INSTDIR\vdd"
+  File "${VDD}\MttVDD.inf"
+  File "${VDD}\MttVDD.dll"
+  File "${VDD}\MttVDD.cat"
+  SetOutPath "$INSTDIR"
+!endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
 SectionEnd
 
@@ -266,6 +276,7 @@ Section "Uninstall"
 
   Delete /REBOOTOK "$INSTDIR\uulan.exe"
   Delete "$INSTDIR\uulan.ico"
+  RMDir /r "$INSTDIR\vdd"
   Delete "$INSTDIR\uninstall.exe"
   RMDir /REBOOTOK "$INSTDIR"
 

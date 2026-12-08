@@ -20,6 +20,7 @@ mod reason;
 pub mod service;
 mod session;
 mod udp;
+pub mod vdisplay;
 
 use crate::proto::*;
 use anyhow::{Context, Result};

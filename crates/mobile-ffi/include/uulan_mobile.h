@@ -81,7 +81,7 @@ char *uulan_mobile_build_params(const char *settings_json, const char *password,
 /// Blocking connect. `params`: JSON {host, port, password, width, height, fps, kbps, hevc, audio,
 /// clipboard, chroma_444, display_id, cursor_in_video, swap_ctrl_cmd, viewport_w, viewport_h,
 /// screen_w, screen_h, screen_scale} (screen_*: this device's screen in pixels and its scale in
-/// percent; a Mac host with no display of its own makes a virtual one that size).
+/// percent; a host with no display of its own makes a virtual one that size).
 /// NULL on failure, reason in *err (free with uulan_free_string).
 UulanNet *uulan_net_connect(const char *params, char **err);
 
