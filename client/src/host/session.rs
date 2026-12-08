@@ -189,11 +189,12 @@ fn ack_error(tcp: &mut TcpStream, status: u8, why: &str) {
     let _ = write_msg(tcp, T_HELLO_ACK, &b);
 }
 
-/// A connection while 允许被控 is off: read the viewer's Hello, then say so.
-pub fn refuse_off(mut stream: TcpStream) {
+/// A connection while the host takes none (允许被控 is off, or the app isn't running): read the
+/// viewer's Hello, then say why.
+pub fn refuse_off(mut stream: TcpStream, why: &str) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     if let Ok((T_HELLO, _)) = read_msg(&mut stream) {
-        ack_error(&mut stream, 3, super::reason::HOST_OFF);
+        ack_error(&mut stream, 3, why);
     }
 }
 

@@ -97,6 +97,8 @@ pub struct Server {
     /// Off: new connections are refused and discovery stays silent (sockets stay bound, so
     /// switching back on is instant).
     enabled: Arc<AtomicBool>,
+    /// What a refused viewer is told (reason.rs).
+    off_reason: Mutex<&'static str>,
     current: Mutex<Option<Arc<Session>>>,
     on_status: Mutex<Option<Box<dyn Fn(Option<String>) + Send>>>,
 }
@@ -139,11 +141,21 @@ impl Server {
     }
 
     pub fn set_enabled(&self, on: bool) {
+        *self.off_reason.lock().unwrap() = reason::HOST_OFF;
         self.enabled.store(on, Relaxed);
         if !on {
             self.disconnect();
         }
         log(format!("host {}", if on { "enabled" } else { "disabled" }));
+    }
+
+    /// Takes new connections or not (refused ones are told `why_off`); the current session, if
+    /// any, goes on.
+    pub fn set_accepting(&self, on: bool, why_off: &'static str) {
+        *self.off_reason.lock().unwrap() = why_off;
+        if self.enabled.swap(on, Relaxed) != on {
+            log(format!("host {}", if on { "takes connections" } else { "refuses new connections" }));
+        }
     }
 
     /// Disconnects the current viewer (from the host's UI).
@@ -360,6 +372,7 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
         name: name.clone(),
         udp,
         enabled: enabled.clone(),
+        off_reason: Mutex::new(reason::HOST_OFF),
         current: Mutex::new(None),
         on_status: Mutex::new(None),
         opts,
@@ -374,7 +387,10 @@ pub fn start(opts: HostOptions) -> Result<Arc<Server>> {
             let Ok(stream) = stream else { continue };
             if !s.enabled.load(Relaxed) {
                 // The viewer is told why instead of seeing the connection close.
-                let _ = std::thread::Builder::new().name("host-refuse".into()).spawn(move || session::refuse_off(stream));
+                let why = *s.off_reason.lock().unwrap();
+                let _ = std::thread::Builder::new()
+                    .name("host-refuse".into())
+                    .spawn(move || session::refuse_off(stream, why));
                 continue;
             }
             let s = s.clone();

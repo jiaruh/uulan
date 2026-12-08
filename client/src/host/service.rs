@@ -21,6 +21,11 @@
 //! SYSTEM and administrators only). It reports to the app through service-status.json next to
 //! that config, and takes "disconnect" from a service-cmd file there. The app doesn't open its
 //! own host while the service runs.
+//!
+//! Once someone is signed in, the system host takes connections only while the app runs, as on
+//! a Mac: quitting uulan (or ending it in Task Manager) ends the session and the PC can't be
+//! controlled until uulan is opened again. Nobody signed in (the sign-in screen after a restart)
+//! or within APP_GRACE of signing in (the app is starting with Windows), it does without.
 
 use super::{log, HostOptions, Server};
 use crate::config::{Config, HostConfig};
@@ -575,6 +580,27 @@ fn effective(h: &HostConfig) -> bool {
     h.enabled && !h.password.is_empty()
 }
 
+/// After someone signs in, how long connections are taken without the app: it starts with
+/// Windows a little later, and a viewer who just signed in from the sign-in screen goes on.
+const APP_GRACE: Duration = Duration::from_secs(120);
+
+/// The app runs in this session: it holds Local\uulan-app (win/instance.rs), and this process
+/// is in the same session, so Local\ is the same namespace.
+fn app_running() -> bool {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe {
+        match OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, w!("Local\\uulan-app")) {
+            Ok(h) => {
+                let _ = CloseHandle(h);
+                true
+            }
+            // It exists.
+            Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
+        }
+    }
+}
+
 /// --system-host: started by the service. Runs until the port setting changes (the service
 /// starts it again) or it is terminated.
 pub fn run_system_host() -> Result<()> {
@@ -604,6 +630,11 @@ pub fn run_system_host() -> Result<()> {
         server.set_on_status(Box::new(move |p| *peer.lock().unwrap() = p));
     }
     server.set_enabled(effective(&cfg));
+    let mut signed_in = user_data_dir().is_some();
+    // Someone already signed in when this host starts (the service restarted, an update): as if
+    // they had just signed in.
+    let mut grace_until = signed_in.then(|| Instant::now() + APP_GRACE);
+    let mut app_seen = false;
     loop {
         std::thread::sleep(Duration::from_secs(1));
         let c = host_config(&mut cached);
@@ -618,7 +649,29 @@ pub fn run_system_host() -> Result<()> {
             server.set_enabled(effective(&c));
         }
         cfg = c;
-        if let Some(dir) = user_data_dir() {
+
+        let dir = user_data_dir();
+        if dir.is_some() != signed_in {
+            signed_in = dir.is_some();
+            grace_until = signed_in.then(|| Instant::now() + APP_GRACE);
+            app_seen = false;
+        }
+        let app = signed_in && app_running();
+        if app && !app_seen {
+            log("system host: the uulan app is running");
+            app_seen = true;
+            grace_until = None;
+        } else if !app && app_seen {
+            log("system host: the uulan app quit or was ended: disconnecting, no connections until it runs again");
+            app_seen = false;
+            server.disconnect();
+        }
+        if effective(&cfg) {
+            let follows = !signed_in || app || grace_until.is_some_and(|t| Instant::now() < t);
+            server.set_accepting(follows, super::reason::APP_NOT_RUNNING);
+        }
+
+        if let Some(dir) = dir {
             let cmd = dir.join("service-cmd");
             if let Ok(s) = std::fs::read_to_string(&cmd) {
                 let _ = std::fs::remove_file(&cmd);

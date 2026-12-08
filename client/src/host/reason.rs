@@ -98,6 +98,9 @@ pub const BAD_HELLO: &str = "对方电脑没看懂这边发的连接请求：两
 
 pub const HOST_OFF: &str = "对方电脑上的 uulan 关掉了「允许被控」：在那台电脑的「本机」页打开它";
 
+/// The system service takes connections only while the app runs (service.rs).
+pub const APP_NOT_RUNNING: &str = "对方电脑上的 uulan 没有在运行（退出了或被结束了）：在那台电脑上打开 uulan 后再连";
+
 pub fn version_mismatch(viewer: u16) -> String {
     format!(
         "两边的 uulan 版本不一致，连不上（对方电脑是协议 v{}，这边是 v{viewer}）：请把两台设备上的 uulan 都更新到最新版",
