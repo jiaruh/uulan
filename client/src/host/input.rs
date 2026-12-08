@@ -63,7 +63,8 @@ fn foreground_pid() -> u32 {
     pid
 }
 
-fn self_elevated() -> bool {
+/// This process runs as administrator (or SYSTEM).
+pub(crate) fn self_elevated() -> bool {
     static ELEVATED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ELEVATED.get_or_init(|| token_elevated(unsafe { windows::Win32::System::Threading::GetCurrentProcess() }) == Some(true))
 }

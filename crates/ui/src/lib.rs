@@ -59,6 +59,19 @@ pub struct Permission {
     pub action: &'static str,
     /// Shown once granted ("已允许").
     pub done: &'static str,
+    /// Hosting works without it but breaks in everyday use, so while it is missing with 允许被控
+    /// on the user is told at once: on top of 本机, in the sidebar, the status bar and the tray
+    /// menu (Windows: neither the system service nor run as administrator).
+    pub warning: Option<PermissionWarning>,
+}
+
+/// What a missing [`Permission`] breaks, in words for the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PermissionWarning {
+    /// One line for the status bar and the tray menu.
+    pub short: &'static str,
+    /// What goes wrong and how to fix it, on top of 本机.
+    pub detail: &'static str,
 }
 
 /// The platform's host ("允许被控").

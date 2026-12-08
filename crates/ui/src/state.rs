@@ -1,7 +1,7 @@
 //! Application state shared by the main window and the tray: settings, discovered devices,
 //! the running viewer session and this computer's host.
 
-use crate::{HostBackend, Launch, Platform};
+use crate::{HostBackend, Launch, Permission, PermissionWarning, Platform};
 use futures::{channel::mpsc, StreamExt};
 use gpui_kit::*;
 use uulan_core::config::{new_password, unix_now, Config, SavedHost};
@@ -37,6 +37,8 @@ pub enum Msg {
 #[derive(Clone, Copy, Debug)]
 pub enum TrayCmd {
     ShowWindow,
+    /// Opens the window on 本机, where the host's warning is (AppState::host_warning).
+    ShowHost,
     ToggleHost,
     CopyHostInfo,
     Disconnect,
@@ -124,11 +126,18 @@ pub struct AppState {
     pub host_on: bool,
     /// Current viewer of this computer.
     pub host_peer: Option<String>,
+    /// The host backend's Permission::warning, while that permission is missing (watched).
+    perm_warning: Option<PermissionWarning>,
     pub host_error: Option<String>,
     /// Bumped when a session connects or ends, so windows can minimize / come back.
     pub session_epoch: u64,
     tx: mpsc::UnboundedSender<Msg>,
     _rx: Task<()>,
+}
+
+/// The warning of a missing permission that has one.
+fn perm_warning(perms: &[Permission]) -> Option<PermissionWarning> {
+    perms.iter().filter(|p| !p.granted).find_map(|p| p.warning)
 }
 
 /// "addr" or "addr:port" -> (addr, port).
@@ -188,6 +197,7 @@ impl AppState {
             remember: true,
             host_on: false,
             host_peer: None,
+            perm_warning: None,
             host_error: None,
             session_epoch: 0,
             tx,
@@ -213,6 +223,7 @@ impl AppState {
             remember: true,
             host_on: false,
             host_peer: None,
+            perm_warning: None,
             host_error: None,
             session_epoch: 0,
             tx,
@@ -264,6 +275,11 @@ impl AppState {
         match c {
             // Not inside this update: building the window reads AppState.
             TrayCmd::ShowWindow => {
+                let state = cx.entity();
+                cx.defer(move |cx| crate::view::open_main_window(&state, cx));
+            }
+            TrayCmd::ShowHost => {
+                self.page = Page::Host;
                 let state = cx.entity();
                 cx.defer(move |cx| crate::view::open_main_window(&state, cx));
             }
@@ -434,22 +450,41 @@ impl AppState {
         self.cfg.host.enabled && self.host().is_some_and(|h| h.permissions().iter().any(|p| p.required && !p.granted))
     }
 
-    /// Redraws when a permission is granted or taken away in System Settings, so 本机 updates
-    /// without being reopened.
-    fn watch_permissions(&self, cx: &mut Context<Self>) {
+    /// 允许被控 is on but the host lacks something that breaks everyday use (Permission::warning).
+    pub fn host_warning(&self) -> Option<PermissionWarning> {
+        self.perm_warning.filter(|_| self.host_on)
+    }
+
+    /// Reads the permissions' warning again (the UI preview, after changing its fake host).
+    pub fn refresh_permissions(&mut self) {
+        self.perm_warning = self.host().and_then(|h| perm_warning(&h.permissions()));
+    }
+
+    /// Redraws when a permission is granted or taken away (System Settings, the Windows service
+    /// installed or stopped), so 本机, the sidebar and the status bar update without reopening.
+    fn watch_permissions(&mut self, cx: &mut Context<Self>) {
         let Some(h) = self.host() else { return };
-        if !h.permissions().iter().any(|p| p.required) {
+        let perms = h.permissions();
+        if perms.is_empty() {
             return;
         }
-        let granted = move || h.permissions().iter().map(|p| p.granted).collect::<Vec<_>>();
-        let mut last = granted();
+        let snapshot = move |p: &[Permission]| (p.iter().map(|p| p.granted).collect::<Vec<_>>(), perm_warning(p));
+        let mut last = snapshot(&perms);
+        self.perm_warning = last.1;
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let now = granted();
+                let now = snapshot(&h.permissions());
                 if now != last {
                     last = now;
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    let warning = last.1;
+                    if this
+                        .update(cx, |s, cx| {
+                            s.perm_warning = warning;
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
                         break;
                     }
                 }

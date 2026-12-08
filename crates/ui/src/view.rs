@@ -347,6 +347,7 @@ impl MainView {
 
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let page = self.state.read(cx).page;
+        let host_warning = self.state.read(cx).host_warning().is_some();
         let theme = cx.theme().clone();
         let nav = |id: &'static str, icon: IconName, p: Page, cx: &mut Context<Self>| {
             let selected = page == p;
@@ -362,6 +363,9 @@ impl MainView {
                 .when(!selected, |d| d.hover(|d| d.bg(theme.accent).text_color(theme.foreground)))
                 .child(Icon::new(icon).small())
                 .child(page_name(p))
+                .when(p == Page::Host && host_warning, |d| {
+                    d.child(div().flex_1()).child(Icon::new(IconName::TriangleAlert).small().text_color(theme.warning))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.state.update(cx, |s, cx| {
                         s.page = p;
@@ -396,6 +400,22 @@ impl MainView {
         } else {
             Some((theme.muted_foreground.opacity(0.6), "未开启被控".to_string()))
         };
+        // Clickable: it leads to 本机, where the warning says what to do.
+        let warning = s.host_warning().map(|w| {
+            h_flex()
+                .id("status-warning")
+                .gap_1p5()
+                .cursor_pointer()
+                .text_color(theme.warning)
+                .child(Icon::new(IconName::TriangleAlert).xsmall())
+                .child(w.short)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.update(cx, |s, cx| {
+                        s.page = Page::Host;
+                        cx.notify();
+                    })
+                }))
+        });
         let session = s.running.as_ref().map(|r| {
             if r.connected() {
                 (theme.success, format!("正在控制 {}", target_string(&r.addr, r.port)))
@@ -414,6 +434,7 @@ impl MainView {
             .text_size(px(12.))
             .text_color(theme.muted_foreground)
             .children(host.map(|(c, t)| status_item(c, t)))
+            .children(warning)
             .children(session.map(|(c, t)| status_item(c, t)))
             .child(div().flex_1())
             .child(format!("v{}", env!("CARGO_PKG_VERSION")))
@@ -805,8 +826,14 @@ impl MainView {
         // 允许被控 is on but the system hasn't given uulan what hosting needs (macOS: Screen
         // Recording, Accessibility): the permissions come first on the page, as the thing to do.
         let needs_perm = on && perms.iter().any(|p| p.required && !p.granted);
+        // Or one whose absence breaks everyday use (Windows: no system service and not run as
+        // administrator): also first, in warning colours, so it can't be missed.
+        let warning = (on && !needs_perm).then(|| perms.iter().filter(|p| !p.granted).find_map(|p| p.warning)).flatten();
         let perm_block = (!perms.is_empty()).then(|| {
             let mut g = group(&theme);
+            if let Some(w) = warning {
+                g = g.border_color(theme.warning).child(warning_banner(w.short, w.detail, &theme));
+            }
             if needs_perm {
                 g = g.border_color(theme.warning).child(
                     v_flex()
@@ -826,7 +853,8 @@ impl MainView {
                     div().text_sm().text_color(theme.success).child(format!("✓ {}", p.done)).into_any_element()
                 } else {
                     Button::new(("perm-open", i))
-                        .outline()
+                        .when(warning.is_some() && p.warning.is_some(), |b| b.primary())
+                        .when(warning.is_none() || p.warning.is_none(), |b| b.outline())
                         .small()
                         .label(p.action)
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -837,7 +865,7 @@ impl MainView {
                         .into_any_element()
                 };
                 let desc = (!p.granted).then(|| SharedString::from(p.hint));
-                g = g.child(setting_row(p.name, desc, state, i == 0 && !needs_perm, &theme));
+                g = g.child(setting_row(p.name, desc, state, i == 0 && !needs_perm && warning.is_none(), &theme));
             }
             #[cfg(target_os = "macos")]
             if needs_perm {
@@ -875,7 +903,8 @@ impl MainView {
                 })
                 .into_any_element()
         });
-        let (perm_top, perm_bottom) = if needs_perm { (perm_block, None) } else { (None, perm_block) };
+        let (perm_top, perm_bottom) =
+            if needs_perm || warning.is_some() { (perm_block, None) } else { (None, perm_block) };
         v_flex()
             .gap_5()
             .child(page_header("本机", "让其他设备控制这台电脑", None, &theme))
@@ -1332,6 +1361,26 @@ fn form_row(label: &'static str, field: impl IntoElement, theme: &Theme) -> impl
 
 fn dot(c: Hsla) -> impl IntoElement {
     div().size(px(7.)).flex_none().rounded_full().bg(c)
+}
+
+/// The head of a group whose setting is missing and matters (Permission::warning).
+fn warning_banner(title: &'static str, detail: &'static str, theme: &Theme) -> impl IntoElement {
+    h_flex()
+        .items_start()
+        .gap_3()
+        .px_4()
+        .py_3()
+        .rounded_t(px(7.))
+        .bg(theme.warning.opacity(0.12))
+        .child(div().pt(px(2.)).child(Icon::new(IconName::TriangleAlert).text_color(theme.warning)))
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w(px(0.))
+                .gap_1()
+                .child(div().font_weight(FontWeight::SEMIBOLD).text_color(theme.warning).child(title))
+                .child(div().text_sm().text_color(theme.foreground).child(detail)),
+        )
 }
 
 fn status_item(c: Hsla, text: String) -> impl IntoElement {

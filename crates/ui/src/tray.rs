@@ -25,6 +25,9 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
     let copy = MenuItem::new("复制本机地址和密码", host_supported, None);
     let disconnect = MenuItem::new("断开当前会话", false, None);
     let quit = MenuItem::new("退出 uulan", true, None);
+    // On top of the menu while the host lacks something that breaks everyday use (Windows: no
+    // system service, not run as administrator); opens 本机, which says what to do.
+    let warning = MenuItem::new("", true, None);
     let menu = Menu::new();
     let sep1 = PredefinedMenuItem::separator();
     let sep2 = PredefinedMenuItem::separator();
@@ -32,7 +35,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
         return;
     }
     let builder = TrayIconBuilder::new()
-        .with_menu(Box::new(menu))
+        .with_menu(Box::new(menu.clone()))
         // macOS: a menu bar item opens its menu on click; Windows: left click opens the window.
         .with_menu_on_left_click(cfg!(target_os = "macos"))
         .with_tooltip("uulan");
@@ -50,6 +53,7 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
 
     let ids = [
         (show.id().clone(), TrayCmd::ShowWindow),
+        (warning.id().clone(), TrayCmd::ShowHost),
         (host.id().clone(), TrayCmd::ToggleHost),
         (copy.id().clone(), TrayCmd::CopyHostInfo),
         (disconnect.id().clone(), TrayCmd::Disconnect),
@@ -71,8 +75,20 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
 
     // Keep the menu in step with the state; the tray lives as long as this observer.
     let mut badge = false;
+    let mut warned: Option<&'static str> = None;
     cx.observe(state, move |state, cx| {
         let s = state.read(cx);
+        let warn = s.host_warning().map(|w| w.short);
+        if warn != warned {
+            if warned.is_some() {
+                let _ = menu.remove(&warning);
+            }
+            if let Some(t) = warn {
+                warning.set_text(format!("⚠ {t}…"));
+                let _ = menu.insert(&warning, 0);
+            }
+            warned = warn;
+        }
         host.set_checked(s.host_on);
         disconnect.set_enabled(s.running.is_some() || s.host_peer.is_some());
         let controlled = s.host_peer.is_some();
@@ -81,6 +97,10 @@ pub fn install(state: &Entity<AppState>, cx: &mut App) {
             (None, Some(p)) => format!("uulan · 被控中 {p}"),
             (None, None) if s.host_on => "uulan · 允许被控".to_string(),
             _ => "uulan".to_string(),
+        };
+        let tip = match warn {
+            Some(w) => format!("{tip}\n⚠ {w}"),
+            None => tip,
         };
         let _ = tray.set_tooltip(Some(tip));
         if controlled != badge {

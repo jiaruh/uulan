@@ -350,6 +350,7 @@ impl HostBackend for MacHost {
                 hint: "未允许：对方看不到这台 Mac 的画面",
                 action: "打开系统设置",
                 done: "已允许",
+                warning: None,
             },
             Permission {
                 name: "辅助功能",
@@ -358,6 +359,7 @@ impl HostBackend for MacHost {
                 hint: "未允许：对方的键盘和鼠标操作无效",
                 action: "打开系统设置",
                 done: "已允许",
+                warning: None,
             },
         ]
     }

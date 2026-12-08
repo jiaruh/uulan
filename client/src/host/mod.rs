@@ -13,6 +13,7 @@ mod desktop;
 mod displays;
 mod encoder;
 mod input;
+pub(crate) use input::self_elevated;
 mod nvenc;
 mod privacy;
 pub mod service;
