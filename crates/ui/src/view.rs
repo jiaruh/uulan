@@ -73,6 +73,10 @@ pub struct MainView {
     /// Display ids behind the `display` choices.
     display_ids: Vec<u32>,
     show_host_password: bool,
+    /// 自定义密码: the input, whether it is open, and why the last try was refused.
+    host_pw: Entity<InputState>,
+    editing_host_pw: bool,
+    host_pw_error: Option<&'static str>,
     /// We minimized this window for a session and should bring it back when it ends.
     minimized_for_session: bool,
     seen_epoch: u64,
@@ -115,6 +119,7 @@ impl MainView {
         let addr = cx.new(|cx| InputState::new(window, cx).placeholder("被控端 IP，例如 192.168.1.20"));
         let password = cx.new(|cx| InputState::new(window, cx).placeholder("被控端显示的密码").masked(true));
         let custom_mbps = cx.new(|cx| InputState::new(window, cx).default_value(custom));
+        let host_pw = cx.new(|cx| InputState::new(window, cx).placeholder("4 到 32 个字符"));
         let resolution = cx.new(|cx| SelectState::new(res_choices(), Some(IndexPath::new(res_ix)), window, cx));
         let codec_items: Choices = CodecPref::ALL.iter().map(|c| codec_label(*c, hevc).into()).collect();
         let codec = cx.new(|cx| SelectState::new(codec_items, Some(IndexPath::new(codec_ix)), window, cx));
@@ -148,6 +153,14 @@ impl MainView {
             if let InputEvent::PressEnter { .. } = ev {
                 this.connect(cx);
             }
+        }));
+        subs.push(cx.subscribe_in(&host_pw, window, |this, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::PressEnter { .. } => this.save_host_password(cx),
+            InputEvent::Change if this.host_pw_error.is_some() => {
+                this.host_pw_error = None;
+                cx.notify();
+            }
+            _ => {}
         }));
         subs.push(cx.subscribe_in(&custom_mbps, window, |this, input, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
@@ -204,6 +217,9 @@ impl MainView {
             display,
             display_ids: Vec::new(),
             show_host_password: false,
+            host_pw,
+            editing_host_pw: false,
+            host_pw_error: None,
             minimized_for_session: false,
             seen_epoch: 0,
             _subs: subs,
@@ -213,6 +229,34 @@ impl MainView {
             v.pick(&h.addr, h.port, window, cx);
         }
         v
+    }
+
+    /// 自定义密码: the input opens with the current password in it.
+    pub fn edit_host_password(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pw = self.state.read(cx).cfg.host.password.clone();
+        self.host_pw.update(cx, |i, cx| i.set_value(pw, window, cx));
+        let focus = self.host_pw.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+        self.editing_host_pw = true;
+        self.host_pw_error = None;
+        cx.notify();
+    }
+
+    fn save_host_password(&mut self, cx: &mut Context<Self>) {
+        let typed = self.host_pw.read(cx).value().to_string();
+        match uulan_core::config::check_password(&typed) {
+            Ok(pw) => {
+                let pw = pw.to_string();
+                self.editing_host_pw = false;
+                self.host_pw_error = None;
+                self.show_host_password = true;
+                self.state.update(cx, |s, cx| s.host_set_password(&pw, cx));
+            }
+            Err(why) => {
+                self.host_pw_error = Some(why);
+                cx.notify();
+            }
+        }
     }
 
     fn target(&self, cx: &App) -> Option<(String, u16)> {
@@ -787,6 +831,32 @@ impl MainView {
                 })
                 .collect()
         };
+        let pw_edit = v_flex()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Input::new(&self.host_pw).w(px(210.)))
+                    .child(
+                        Button::new("pw-save")
+                            .primary()
+                            .small()
+                            .label("保存")
+                            .on_click(cx.listener(|this, _, _, cx| this.save_host_password(cx))),
+                    )
+                    .child(Button::new("pw-cancel").ghost().small().label("取消").on_click(cx.listener(|this, _, _, cx| {
+                        this.editing_host_pw = false;
+                        this.host_pw_error = None;
+                        cx.notify();
+                    }))),
+            )
+            .child(match self.host_pw_error {
+                Some(why) => div().text_sm().text_color(theme.danger).child(why),
+                None => div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("对方连接时输入这个密码。保存后，正在进行的连接不受影响。"),
+            });
         let pw_row = h_flex()
             .gap_1()
             .child(div().font_family(theme.mono_font_family.clone()).text_lg().min_w(px(90.)).child(shown_pw))
@@ -822,7 +892,15 @@ impl MainView {
                         this.show_host_password = true;
                         this.state.update(cx, |s, cx| s.host_new_password(cx));
                     })),
+            )
+            .child(
+                Button::new("pw-custom")
+                    .label("自定义")
+                    .ghost()
+                    .small()
+                    .on_click(cx.listener(|this, _, window, cx| this.edit_host_password(window, cx))),
             );
+        let pw_row = if self.editing_host_pw { pw_edit.into_any_element() } else { pw_row.into_any_element() };
         // 允许被控 is on but the system hasn't given uulan what hosting needs (macOS: Screen
         // Recording, Accessibility): the permissions come first on the page, as the thing to do.
         let needs_perm = on && perms.iter().any(|p| p.required && !p.granted);

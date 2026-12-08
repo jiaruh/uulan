@@ -621,9 +621,15 @@ impl AppState {
     }
 
     pub fn host_new_password(&mut self, cx: &mut Context<Self>) {
-        self.cfg.host.password = new_password();
+        self.host_set_password(&new_password(), cx);
+    }
+
+    /// A password the person chose (checked with `config::check_password`). The Windows system
+    /// host takes it from the saved config.
+    pub fn host_set_password(&mut self, pw: &str, cx: &mut Context<Self>) {
+        self.cfg.host.password = pw.to_string();
         if let Some(h) = self.host() {
-            h.set_password(&self.cfg.host.password);
+            h.set_password(pw);
         }
         self.cfg.save();
         cx.notify();

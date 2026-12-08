@@ -107,6 +107,45 @@ fn main() {
     }
     }
 
+    // 本机 › 密码 › 自定义: the password being edited (in a taller window: the row is below the
+    // fold of the usual one).
+    cx.update(|cx| uulan_ui::theme_apply(Appearance::Dark, cx));
+    cx.update(|cx| {
+        state.update(cx, |s, cx| {
+            s.cfg.ui.appearance = Appearance::Dark;
+            s.page = Page::Host;
+            s.host_on = true;
+            s.host_peer = None;
+            cx.notify();
+        })
+    });
+    let (tall, tall_view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds {
+                        origin: Default::default(),
+                        size: size(px(1000.), px(1250.)),
+                    })),
+                    focus: false,
+                    show: false,
+                    ..Default::default()
+                },
+                cx,
+                |window, cx| cx.new(|cx| MainView::new(state.clone(), window, cx)),
+            )
+        })
+        .expect("open window");
+    cx.update_window(tall, |_, window, cx| tall_view.update(cx, |v, cx| v.edit_host_password(window, cx))).unwrap();
+    cx.run_until_parked();
+    cx.update_window(tall, |_, window, cx| window.render_frame(cx)).unwrap();
+    let img = cx.capture_screenshot(tall).expect("offscreen rendering");
+    let path = format!("{out}/ui-host-custom-password-dark.png");
+    img.save(&path).expect("save png");
+    println!("{path}");
+    cx.update_window(tall, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+
     // 关于 after 导出日志: where the zip went, and a failure.
     for (export, name) in [
         (
