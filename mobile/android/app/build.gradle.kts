@@ -54,7 +54,11 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = appVersion.first * 10000 + appVersion.second * 100 + appVersion.third
-        versionName = "${appVersion.first}.${appVersion.second}.${appVersion.third}"
+        val nightlySha = System.getenv("UULAN_NIGHTLY_SHA")?.trim()?.takeIf { it.isNotEmpty() }
+        versionName = buildString {
+            append("${appVersion.first}.${appVersion.second}.${appVersion.third}")
+            if (nightlySha != null) append("-nightly ($nightlySha)")
+        }
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

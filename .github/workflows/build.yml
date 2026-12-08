@@ -57,6 +57,10 @@ jobs:
       - name: Metal toolchain
         run: xcrun -f metal >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain
 
+      - name: Nightly build version
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: echo "UULAN_NIGHTLY_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
       - name: Test
         run: cargo test --workspace --release
 
@@ -121,6 +125,10 @@ jobs:
         with:
           key: windows
 
+      - name: Nightly build version
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: Add-Content -Path $env:GITHUB_ENV -Value "UULAN_NIGHTLY_SHA=$($env:GITHUB_SHA.Substring(0, 7))"
+
       - name: Test
         run: cargo test --workspace --release
 
@@ -181,3 +189,32 @@ jobs:
           sha256sum $files > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" \
             --latest --notes-file ../notes.md $files SHA256SUMS
+
+  nightly:
+    name: Nightly pre-release (desktop)
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Publish nightly desktop assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mv assets/uulan-macos-arm64.pkg assets/uulan-macos-arm64-nightly.pkg
+          mv assets/uulan-macos-arm64.zip assets/uulan-macos-arm64-nightly.zip
+          mv assets/uulan-windows-x64-setup.exe assets/uulan-windows-x64-nightly-setup.exe
+          mv assets/uulan-windows-x64.exe assets/uulan-windows-x64-nightly.exe
+          bash tools/publish-nightly.sh desktop \
+            assets/uulan-macos-arm64-nightly.pkg \
+            assets/uulan-macos-arm64-nightly.zip \
+            assets/uulan-windows-x64-nightly-setup.exe \
+            assets/uulan-windows-x64-nightly.exe

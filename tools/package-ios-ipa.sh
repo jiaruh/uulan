@@ -43,6 +43,11 @@ app=$(find "$work/uulan.xcarchive/Products/Applications" -maxdepth 1 -name '*.ap
 [[ -n $app ]] || { echo "no .app in the archive" >&2; exit 1; }
 mkdir -p "$work/Payload"
 cp -R "$app" "$work/Payload/"
+if [[ -n ${UULAN_NIGHTLY_SHA:-} ]]; then
+  plist="$work/Payload/$(basename "$app")/Info.plist"
+  /usr/libexec/PlistBuddy -c "Delete :UulanNightlySHA" "$plist" 2>/dev/null || true
+  /usr/libexec/PlistBuddy -c "Add :UulanNightlySHA string $UULAN_NIGHTLY_SHA" "$plist"
+fi
 (cd "$work" && zip -qry uulan.ipa Payload)
 
 mkdir -p "$ROOT/dist"

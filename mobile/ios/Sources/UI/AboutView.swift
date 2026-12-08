@@ -5,6 +5,9 @@ struct AboutView: View {
     private var appVersion: String {
         let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.4.0"
         let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        if let sha = Bundle.main.infoDictionary?["UulanNightlySHA"] as? String, !sha.isEmpty {
+            return "\(ver)-nightly (\(sha))"
+        }
         return "\(ver) (\(build))"
     }
 

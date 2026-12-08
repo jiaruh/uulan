@@ -437,7 +437,7 @@ impl MainView {
             .children(warning)
             .children(session.map(|(c, t)| status_item(c, t)))
             .child(div().flex_1())
-            .child(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .child(format!("v{}", app_version()))
     }
 
     fn devices_page(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1142,7 +1142,7 @@ impl MainView {
                         .px_4()
                         .py_3()
                         .gap_0p5()
-                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("uulan {}", env!("CARGO_PKG_VERSION"))))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).child(format!("uulan {}", app_version())))
                         .child(
                             div()
                                 .text_sm()
@@ -1433,4 +1433,29 @@ fn card_text(title: String, sub: String, os: &'static str, online: bool, theme: 
                 .when(!os.is_empty(), |d| d.child(tag(os, theme))),
         )
         .child(div().text_sm().text_color(theme.muted_foreground).child(sub))
+}
+
+fn format_app_version(pkg: &str, nightly_sha: Option<&str>) -> String {
+    match nightly_sha.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sha) => format!("{pkg}-nightly ({sha})"),
+        None => pkg.to_string(),
+    }
+}
+
+/// This build's version: "0.4.0", or "0.4.0-nightly (abc1234)" from CI's nightly builds.
+pub(crate) fn app_version() -> String {
+    format_app_version(env!("CARGO_PKG_VERSION"), option_env!("UULAN_NIGHTLY_SHA"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_app_version;
+
+    #[test]
+    fn app_version_formats_release_and_nightly() {
+        assert_eq!(format_app_version("0.4.0", None), "0.4.0");
+        assert_eq!(format_app_version("0.4.0", Some("")), "0.4.0");
+        assert_eq!(format_app_version("0.4.0", Some("  ")), "0.4.0");
+        assert_eq!(format_app_version("0.4.0", Some("c103bfa")), "0.4.0-nightly (c103bfa)");
+    }
 }

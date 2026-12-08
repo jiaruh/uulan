@@ -68,16 +68,21 @@ jobs:
         with:
           key: android
 
+      - name: Nightly build version
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        run: echo "UULAN_NIGHTLY_SHA=${GITHUB_SHA::7}" >> "$GITHUB_ENV"
+
       # The Rust library (tools/build-android-ffi.sh, with the runner's NDK), unit tests, debug APK.
       - name: Tests and debug APK
         run: tools/build-android.sh
 
       # Signed with uulan's Android release key (the ANDROID_KEYSTORE* secrets; the original is
       # ~/uulan-android-release.jks on the maintainer's Mac). Android installs an update only over
-      # an app signed with the same key, so a release without it fails instead of shipping an APK
-      # nobody can update to.
+      # an app signed with the same key, so a tagged release without it fails instead of shipping
+      # an APK nobody can update to; on main (nightly) a fork without the secret skips cleanly.
       - name: Signed release APK
-        if: startsWith(github.ref, 'refs/tags/android-v')
+        id: signed_apk
+        if: startsWith(github.ref, 'refs/tags/android-v') || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main')
         env:
           KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
           UULAN_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -85,13 +90,18 @@ jobs:
           UULAN_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           if [ -z "$KEYSTORE" ]; then
-            echo "::error::no ANDROID_KEYSTORE secret: a release must be signed with the uulan release key"
-            exit 1
+            if [ "$GITHUB_REF_TYPE" = tag ]; then
+              echo "::error::no ANDROID_KEYSTORE secret: a release must be signed with the uulan release key"
+              exit 1
+            fi
+            echo "::warning::no ANDROID_KEYSTORE secret: skipping signed release APK and nightly publish"
+            exit 0
           fi
           export UULAN_ANDROID_KEYSTORE="$RUNNER_TEMP/uulan-release.jks"
           printf '%s' "$KEYSTORE" | base64 --decode > "$UULAN_ANDROID_KEYSTORE"
           tools/package-android.sh --skip-ffi
           rm -f "$UULAN_ANDROID_KEYSTORE"
+          echo "built=true" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -113,3 +123,12 @@ jobs:
           sha256sum "uulan-android-$version.apk" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --title "uulan Android $version" \
             --latest=false --notes-file ../notes.md "uulan-android-$version.apk" SHA256SUMS
+
+      - name: Publish nightly Android APK
+        if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && steps.signed_apk.outputs.built == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^versionName=//p' mobile/android/version.properties | tr -d '[:space:]')
+          cp "dist/uulan-android-$version.apk" dist/uulan-android-nightly.apk
+          bash tools/publish-nightly.sh android dist/uulan-android-nightly.apk
