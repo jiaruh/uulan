@@ -120,6 +120,8 @@ pub struct Session {
     privacy: Mutex<Option<super::privacy::Overlay>>,
     /// The virtual monitor this session streams (vdisplay.rs), let go when it stops.
     virtual_display: Mutex<Option<super::vdisplay::Hold>>,
+    /// Keeps the monitors and the PC on (power.rs), let go when it stops.
+    awake: Mutex<Option<super::power::Awake>>,
     started: AtomicBool,
     stopped: AtomicBool,
 }
@@ -168,6 +170,7 @@ impl Session {
             c.stop();
         }
         drop(self.virtual_display.lock().unwrap().take());
+        drop(self.awake.lock().unwrap().take());
         let started = self.started.load(Relaxed);
         if bye != 0 && started {
             self.ctl.send(T_BYE, &[bye]);
@@ -309,7 +312,20 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
     let want_444 = (flags & F_CHROMA_444 != 0) && codec == 1;
     let file_clip_bidir = granted & F_FILE_CLIP_BIDIR != 0;
     let telemetry = granted & F_TELEMETRY != 0;
+    // Monitors that idle turned off come back on, and stay on while the session runs (power.rs):
+    // one in deep standby may have dropped off the desktop, leaving nothing to capture.
+    let awake = super::power::Awake::hold();
+    super::power::wake_monitors();
     let mut all = displays::all();
+    if all.iter().all(|d| d.virt) {
+        match super::power::wait_for_monitor(|| displays::all().iter().any(|d| !d.virt)) {
+            Some(t) => {
+                log(format!("a monitor came on {} ms after waking", t.as_millis()));
+                all = displays::all();
+            }
+            None => log("no monitor came on after waking"),
+        }
+    }
     // No monitor of its own (off and dropped off, or unplugged): a virtual one the size of the
     // viewer's screen (vdisplay.rs).
     let mut virtual_display = None;
@@ -372,6 +388,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         clipboard: Mutex::new(None),
         privacy: Mutex::new(None),
         virtual_display: Mutex::new(virtual_display),
+        awake: Mutex::new(awake),
         started: AtomicBool::new(false),
         stopped: AtomicBool::new(false),
     });
