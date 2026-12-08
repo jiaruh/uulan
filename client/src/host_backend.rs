@@ -133,6 +133,7 @@ impl uulan_ui::HostBackend for WinHost {
     fn open_permission_settings(&self, _index: usize) {
         let _ = std::thread::Builder::new().name("install-service".into()).spawn(|| {
             if service::install_elevated() {
+                crate::win::instance::release();
                 if let Ok(me) = std::env::current_exe() {
                     let _ = std::process::Command::new(me).spawn();
                 }

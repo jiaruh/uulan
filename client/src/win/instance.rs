@@ -9,17 +9,19 @@
 //! window of class `uulan-app-instance`; later ones find that window and send it their arguments
 //! in a WM_COPYDATA (NUL-separated UTF-8).
 
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DispatchMessageW,
-    FindWindowExW, GetMessageW, GetWindowThreadProcessId, RegisterClassW, SendMessageTimeoutW, HWND_MESSAGE, MSG,
-    MSGFLT_ALLOW, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_COPYDATA, WNDCLASSW,
+    AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    FindWindowExW, GetMessageW, GetWindowThreadProcessId, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW,
+    HWND_MESSAGE, MSG, MSGFLT_ALLOW, SMTO_ABORTIFHUNG, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+    WNDCLASSW,
 };
 
 const CLASS: PCWSTR = w!("uulan-app-instance");
@@ -35,21 +37,48 @@ enum Sink {
 }
 
 static SINK: Mutex<Sink> = Mutex::new(Sink::Waiting(Vec::new()));
+static MUTEX: AtomicIsize = AtomicIsize::new(0);
+static LISTENER_HWND: AtomicIsize = AtomicIsize::new(0);
+static RELEASED: AtomicBool = AtomicBool::new(false);
 
 /// True: this is the app (it now takes later launches' command lines: see `on_launch`).
 /// False: an app already runs in this session and has been handed `args`; exit.
 pub fn claim(args: &[String]) -> bool {
     unsafe {
-        let Ok(_mutex) = CreateMutexW(None, false, w!("Local\\uulan-app")) else {
-            return true; // can't tell: run
-        };
-        // The handle stays open for the life of the process: that is the claim.
-        if GetLastError() != ERROR_ALREADY_EXISTS {
-            listen();
-            return true;
+        match CreateMutexW(None, false, w!("Local\\uulan-app")) {
+            Ok(mutex) => {
+                if GetLastError() != ERROR_ALREADY_EXISTS {
+                    RELEASED.store(false, SeqCst);
+                    MUTEX.store(mutex.0 as isize, SeqCst);
+                    listen();
+                    return true;
+                }
+                let _ = CloseHandle(mutex);
+            }
+            // An elevated instance holds Local\uulan-app: forward our args to it via WM_COPYDATA.
+            Err(e) if e.code() == ERROR_ACCESS_DENIED.to_hresult() => {}
+            Err(_) => return true, // can't tell: run
         }
     }
     !forward(args)
+}
+
+/// Releases the single-instance claim before restarting this app (for example after installing
+/// the system service) so the newly spawned process does not forward to us and exit.
+pub fn release() {
+    RELEASED.store(true, SeqCst);
+    let h = MUTEX.swap(0, SeqCst);
+    if h != 0 {
+        unsafe {
+            let _ = CloseHandle(HANDLE(h as *mut _));
+        }
+    }
+    let hwnd = LISTENER_HWND.swap(0, SeqCst);
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(hwnd as *mut _), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// `handler` gets each later launch's command line (on the listener thread, so it should only
@@ -125,6 +154,12 @@ fn listen() {
         };
         // An app started as administrator still takes the command line of one that isn't.
         let _ = ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, None);
+        LISTENER_HWND.store(hwnd.0 as isize, SeqCst);
+        if RELEASED.load(SeqCst) {
+            LISTENER_HWND.store(0, SeqCst);
+            let _ = DestroyWindow(hwnd);
+            return;
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
             DispatchMessageW(&msg);
@@ -133,7 +168,18 @@ fn listen() {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_CLOSE {
+        let _ = DestroyWindow(hwnd);
+        return LRESULT(0);
+    }
+    if msg == WM_DESTROY {
+        PostQuitMessage(0);
+        return LRESULT(0);
+    }
     if msg == WM_COPYDATA {
+        if RELEASED.load(SeqCst) {
+            return LRESULT(0);
+        }
         let cds = &*(lp.0 as *const COPYDATASTRUCT);
         if cds.dwData != ARGS_TAG {
             return LRESULT(0);
