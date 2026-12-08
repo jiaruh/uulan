@@ -418,8 +418,15 @@ public func ls_viewer_open(_ json: UnsafePointer<CChar>, _ cb: LSEventCallback, 
             c.onReconnected = { newInfo in
                 slot.emitEvent(infoEventPayload("reconnected", newInfo))
             }
-            c.onReconnectFailed = { err, restored in
-                slot.emitEvent(["event": "reconnect_failed", "error": err, "restored": restored])
+            c.onReconnectFailed = { err, restored, restoredInfo in
+                var payload: [String: Any] = ["event": "reconnect_failed", "error": err, "restored": restored]
+                if let restoredInfo {
+                    payload["info"] = infoEventPayload("reconnected", restoredInfo)
+                }
+                slot.emitEvent(payload)
+            }
+            c.onChromaChanged = { enabled in
+                slot.emitEvent(["event": "chroma", "chroma_444": enabled])
             }
             c.onPrivacy = { state in
                 slot.emitEvent(["event": "privacy", "state": Int(state)])

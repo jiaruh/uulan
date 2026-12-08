@@ -17,7 +17,8 @@ enum {
     UULAN_EV_CLIPBOARD = 3,     // data = UTF-8 text
     UULAN_EV_PRIVACY = 4,       // a=state (P.privacyOff / On / Unsupported)
     UULAN_EV_STREAM_SIZE = 5,   // a=w b=h c=first frame id; sent right before that frame
-    UULAN_EV_CLOSED = 6,        // data = reason (UTF-8); once, never after uulan_net_close
+    UULAN_EV_CLOSED = 6,        // a=flags (bit0: retry_recommended, bit1: by_host_bye),
+                                // data = reason (UTF-8); once, never after uulan_net_close
     UULAN_EV_CLIPBOARD_FILES = 7, // a=clip id, data = JSON {id, label, files, total, tops: [[name, is_dir]]}
     UULAN_EV_NOTICE = 8,        // data = UTF-8 text for the user (shown as a toast)
     UULAN_EV_TRANSFER = 9,      // data = UTF-8 JSON array [{dir, title, detail, fraction, cancelling}]

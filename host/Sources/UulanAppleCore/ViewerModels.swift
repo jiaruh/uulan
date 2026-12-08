@@ -472,21 +472,36 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
 
 /// Coordinates in-place reconnects with automatic rollback to the last known good `ViewerParams`.
 public final class ViewerReconnectCoordinator {
-    public private(set) var lastGoodParams: ViewerParams
+    private let lock = NSLock()
+    private var _lastGoodParams: ViewerParams
     private var generation: UInt64 = 0
     private var isCancelled = false
 
+    public var lastGoodParams: ViewerParams {
+        lock.lock(); defer { lock.unlock() }
+        return _lastGoodParams
+    }
+
     public init(initialParams: ViewerParams) {
-        self.lastGoodParams = initialParams
+        self._lastGoodParams = initialParams
     }
 
     public func updateBaseline(_ params: ViewerParams) {
-        lastGoodParams = params
+        lock.lock()
+        _lastGoodParams = params
+        lock.unlock()
     }
 
     public func cancel() {
+        lock.lock()
         isCancelled = true
         generation &+= 1
+        lock.unlock()
+    }
+
+    private func isCurrent(_ gen: UInt64) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return !isCancelled && generation == gen
     }
 
     public func reconnect(
@@ -499,10 +514,16 @@ public final class ViewerReconnectCoordinator {
         onRollbackSucceeded: @escaping (_ errorMessage: String) -> Void,
         onFatalFailure: @escaping (_ errorMessage: String) -> Void
     ) {
-        guard !isCancelled else { return }
+        lock.lock()
+        guard !isCancelled else {
+            lock.unlock()
+            return
+        }
         generation &+= 1
         let gen = generation
-        var fallback = lastGoodParams
+        var fallback = _lastGoodParams
+        lock.unlock()
+
         var attempt = newParams
         if let vp = viewport, vp.width >= 64, vp.height >= 64 {
             attempt.viewport = vp
@@ -514,11 +535,13 @@ public final class ViewerReconnectCoordinator {
             do {
                 let next = try ViewerSession.connect(attempt, ffi: ffi)
                 DispatchQueue.main.async {
-                    guard let self, !self.isCancelled, self.generation == gen else {
+                    guard let self, self.isCurrent(gen) else {
                         next.close()
                         return
                     }
-                    self.lastGoodParams = newParams
+                    self.lock.lock()
+                    self._lastGoodParams = newParams
+                    self.lock.unlock()
                     attachSession(next)
                     onReconnected(next.info)
                 }
@@ -526,12 +549,12 @@ public final class ViewerReconnectCoordinator {
                 let errMsg = "\(error)"
                 log("viewer: reconnect failed: \(errMsg), rolling back")
                 DispatchQueue.main.async {
-                    guard let self, !self.isCancelled, self.generation == gen else { return }
+                    guard let self, self.isCurrent(gen) else { return }
                     DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                         do {
                             let restored = try ViewerSession.connect(fallback, ffi: ffi)
                             DispatchQueue.main.async {
-                                guard let self, !self.isCancelled, self.generation == gen else {
+                                guard let self, self.isCurrent(gen) else {
                                     restored.close()
                                     return
                                 }
@@ -542,12 +565,78 @@ public final class ViewerReconnectCoordinator {
                             let err2 = "\(error)"
                             log("viewer: rollback reconnect also failed: \(err2)")
                             DispatchQueue.main.async {
-                                guard let self, !self.isCancelled, self.generation == gen else { return }
+                                guard let self, self.isCurrent(gen) else { return }
                                 onFatalFailure(errMsg)
                             }
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// Automatic reconnect after a transient disconnect (`tries` attempts, 1 s apart).
+    /// Shares `generation` with manual `reconnect` so closing or switching settings cancels it cleanly.
+    public func reconnectAuto(
+        tries: Int = 3,
+        screen: (width: Int, height: Int, scale: Int)?,
+        viewport: (width: Int, height: Int)?,
+        ffi: UulanViewerFFI = UulanViewerFFI.shared,
+        detachCurrent: () -> Void,
+        attachSession: @escaping (ViewerSession) -> Void,
+        onReconnected: @escaping (ViewerInfo) -> Void,
+        onFatalFailure: @escaping (_ errorMessage: String) -> Void
+    ) {
+        lock.lock()
+        guard !isCancelled else {
+            lock.unlock()
+            return
+        }
+        generation &+= 1
+        let gen = generation
+        var attempt = _lastGoodParams
+        lock.unlock()
+
+        if let sc = screen, sc.width > 0, sc.height > 0 {
+            attempt.screen = sc
+        }
+        if let vp = viewport, vp.width >= 64, vp.height >= 64 {
+            attempt.viewport = vp
+        }
+        detachCurrent()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var lastErr = "连接失败"
+            let maxTries = max(1, tries)
+            for i in 0..<maxTries {
+                if i > 0 {
+                    Thread.sleep(forTimeInterval: 1.0)
+                }
+                guard let strongSelf = self, strongSelf.isCurrent(gen) else { return }
+                do {
+                    let next = try ViewerSession.connect(attempt, ffi: ffi)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, self.isCurrent(gen) else {
+                            next.close()
+                            return
+                        }
+                        self.lock.lock()
+                        self._lastGoodParams = attempt
+                        self.lock.unlock()
+                        attachSession(next)
+                        onReconnected(next.info)
+                    }
+                    return
+                } catch {
+                    lastErr = "\(error)"
+                    if lastErr.contains("密码") || lastErr.contains("版本") {
+                        break
+                    }
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrent(gen) else { return }
+                onFatalFailure(lastErr)
             }
         }
     }

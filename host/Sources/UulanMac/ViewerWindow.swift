@@ -262,6 +262,7 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
     private var browsePath = ""
 
     private var closeReason: String?
+    private var lastAutoReconnectUs: UInt64 = 0
     private let startFullscreen: Bool
     private let targetDisplayID: CGDirectDisplayID?
     private let restoredFrame: NSRect?
@@ -759,10 +760,37 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             detachCurrent: { self.detachCurrentSession() },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] info in self?.onReconnected?(info) },
-            onRollbackSucceeded: { [weak self] errMsg in self?.onReconnectFailed?(errMsg, true) },
+            onRollbackSucceeded: { [weak self] errMsg in
+                guard let self else { return }
+                self.onReconnectFailed?(errMsg, true, self.session.info)
+            },
             onFatalFailure: { [weak self] errMsg in
-                self?.onReconnectFailed?(errMsg, false)
+                self?.onReconnectFailed?(errMsg, false, nil)
                 self?.disconnected("新设置无法生效且恢复连接失败：\(errMsg)")
+            }
+        )
+    }
+
+    private func autoReconnect(reason: String) {
+        guard !closed else { return }
+        let sc = windowScreen()
+        let px = view.convertToBacking(view.bounds).size
+        let vp: (width: Int, height: Int)? = (px.width >= 64 && px.height >= 64)
+            ? (width: Int(px.width.rounded()), height: Int(px.height.rounded()))
+            : nil
+        view.toastView.show("连接中断，正在重连…（\(reason)）", duration: 6.0)
+        reconnectCoordinator.reconnectAuto(
+            tries: 3,
+            screen: sc,
+            viewport: vp,
+            detachCurrent: { self.detachCurrentSession() },
+            attachSession: { [weak self] next in self?.attachNewSession(next) },
+            onReconnected: { [weak self] info in
+                self?.onReconnected?(info)
+                self?.showToast("已重新连接")
+            },
+            onFatalFailure: { [weak self] errMsg in
+                self?.disconnected("连接已断开：\(reason)\n重连失败：\(errMsg)")
             }
         )
     }
@@ -815,6 +843,17 @@ final class ViewerController: NSObject, NSWindowDelegate, NSMenuDelegate {
             updateStats()
             onChromaChanged?(enabled)
         case let .closed(reason):
+            let flags = session.closeFlags
+            if flags.retryRecommended && !flags.byHostBye {
+                let now = Clock.nowUs()
+                if lastAutoReconnectUs == 0 || now &- lastAutoReconnectUs >= 10_000_000 {
+                    lastAutoReconnectUs = now
+                    autoReconnect(reason: reason)
+                    return
+                }
+                disconnected("连接已断开：\(reason)")
+                return
+            }
             disconnected(reason)
         }
     }

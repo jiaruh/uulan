@@ -474,32 +474,57 @@ public final class ViewerSession {
     }
 
     public let params: ViewerParams
-    public let info: ViewerInfo
+    public var info: ViewerInfo {
+        lock.lock(); defer { lock.unlock() }
+        return _info
+    }
+    public var closeFlags: ViewerCloseFlags {
+        lock.lock(); defer { lock.unlock() }
+        return _closeFlags
+    }
     public var rawHandle: OpaquePointer { h }
 
     /// Video access units in decode order, starting at a keyframe. Called on the connection's
     /// receive thread: queue the frame and return, never wait (NACK timing runs on that thread).
-    public var onFrame: ((VideoFrame) -> Void)?
+    public var onFrame: ((VideoFrame) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onFrame }
+        set { lock.lock(); _onFrame = newValue; lock.unlock() }
+    }
     /// Control events (event thread).
-    public var onEvent: ((ViewerEvent) -> Void)?
+    public var onEvent: ((ViewerEvent) -> Void)? {
+        get { lock.lock(); defer { lock.unlock() }; return _onEvent }
+        set { lock.lock(); _onEvent = newValue; lock.unlock() }
+    }
 
     private let h: OpaquePointer
     private let tcpFd: Int32
     private let ffi: UulanViewerFFI
     private let lock = NSLock()
+    private var _info: ViewerInfo
+    private var _closeFlags = ViewerCloseFlags()
+    private var _onFrame: ((VideoFrame) -> Void)?
+    private var _onEvent: ((ViewerEvent) -> Void)?
     private var started = false
     private var stopped = false
     private var sessionHold: (() -> Void)?
 
     private init(params: ViewerParams, info: ViewerInfo, handle: OpaquePointer, tcpFd: Int32, ffi: UulanViewerFFI) {
         self.params = params
-        self.info = info
+        self._info = info
         self.h = handle
         self.tcpFd = tcpFd
         self.ffi = ffi
     }
 
     deinit {
+        lock.lock()
+        let hold = sessionHold
+        sessionHold = nil
+        stopped = true
+        _onFrame = nil
+        _onEvent = nil
+        lock.unlock()
+        hold?()
         ffi.close(h)
         ffi.freeHandle(h)
     }
@@ -576,7 +601,18 @@ public final class ViewerSession {
         }
         started = true
         lock.unlock()
-        sessionHold = Self.onSessionStarted?(tcpFd, params.host)
+
+        let hold = Self.onSessionStarted?(tcpFd, params.host)
+
+        lock.lock()
+        if stopped {
+            lock.unlock()
+            hold?()
+            return
+        }
+        sessionHold = hold
+        lock.unlock()
+
         // The two callback threads keep this object alive until both have ended.
         let ctx = Unmanaged.passRetained(self).toOpaque()
         ffi.start(h, ctx, viewerFrameCallback, viewerEventCallback, viewerReleaseCallback)
@@ -595,13 +631,17 @@ public final class ViewerSession {
         ffi.close(h)
     }
 
-    fileprivate func deliver(_ ev: ViewerEvent) {
-        if case .closed = ev {
+    fileprivate func deliver(_ ev: ViewerEvent, closeRawFlags: UInt32 = 0) {
+        let cb: ((ViewerEvent) -> Void)?
+        switch ev {
+        case .closed:
             lock.lock()
             let was = stopped
             stopped = true
+            _closeFlags = ViewerCloseFlags(rawFlags: closeRawFlags)
             let hold = sessionHold
             sessionHold = nil
+            cb = was ? nil : _onEvent
             lock.unlock()
             hold?()
             if was { return }
@@ -615,7 +655,7 @@ public final class ViewerSession {
             cb = stopped ? nil : _onEvent
             lock.unlock()
         }
-        onEvent?(ev)
+        cb?(ev)
     }
 
     public func stats() -> ViewerStats {
@@ -780,7 +820,7 @@ private func viewerEventCallback(_ ctx: UnsafeMutableRawPointer?, _ kind: UInt32
     case UulanEventKind.chroma:
         s.deliver(.chroma(a != 0))
     case UulanEventKind.closed:
-        s.deliver(.closed(String(decoding: bytes, as: UTF8.self)))
+        s.deliver(.closed(String(decoding: bytes, as: UTF8.self)), closeRawFlags: a)
     default:
         break
     }

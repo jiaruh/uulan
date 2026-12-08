@@ -141,6 +141,10 @@ class SessionEngine private constructor(context: Context) {
     @Volatile private var viewportHeight: Int = 0
     @Volatile private var closingEpoch: Long = 0L
     @Volatile private var intentionalClose = false
+    @Volatile private var appInForeground = true
+    @Volatile private var lastAutoReconnectAtMs: Long = 0L
+    @Volatile private var pendingAutoReconnectReason: String? = null
+    private val configSaveLock = Any()
 
     private var lastStatFrames = 0L
     private var lastStatBytes = 0L
@@ -708,7 +712,95 @@ class SessionEngine private constructor(context: Context) {
             UulanNative.EV_CLOSED -> {
                 if (intentionalClose || closingEpoch != epoch) return
                 val reason = data?.toString(Charsets.UTF_8)?.takeIf { it.isNotBlank() } ?: "连接已断开"
+                val retryRecommended = (a and UulanNative.CLOSE_RETRY_RECOMMENDED) != 0
+                val byHostBye = (a and UulanNative.CLOSE_BY_HOST_BYE) != 0
+                if (retryRecommended && !byHostBye) {
+                    if (!appInForeground) {
+                        pendingAutoReconnectReason = reason
+                        return
+                    }
+                    tryAutoReconnect(reason)
+                    return
+                }
                 disconnect(reason)
+            }
+        }
+    }
+
+    private fun tryAutoReconnect(reason: String) {
+        val current = _state.value.session ?: return
+        if (current.reconnecting) return
+        val now = SystemClock.elapsedRealtime()
+        if (lastAutoReconnectAtMs != 0L && now - lastAutoReconnectAtMs < 10_000L) {
+            disconnect("连接已断开：$reason")
+            return
+        }
+        lastAutoReconnectAtMs = now
+        val privacyMode = when {
+            current.privacyOn -> UulanNative.PRIVACY_MODE_COVER
+            current.displaysOff -> UulanNative.PRIVACY_MODE_DISPLAYS_OFF
+            else -> UulanNative.PRIVACY_MODE_OFF
+        }
+        val rcEpoch = ++reconnectEpoch
+        _state.update { s ->
+            val sess = s.session ?: return@update s
+            s.copy(session = sess.copy(reconnecting = true, notice = "连接中断，正在重连…（$reason）"))
+        }
+
+        scope.launch {
+            intentionalClose = true
+            teardownMediaAndNet()
+            if (reconnectEpoch != rcEpoch) return@launch
+            val hevcAvail = _state.value.codecSummary?.hevcAvailable ?: DeviceCodecs.hasHardwareHevc()
+            var lastErr = "连接失败"
+            for (attempt in 0 until 3) {
+                if (attempt > 0) delay(1000L)
+                if (reconnectEpoch != rcEpoch) return@launch
+                val res = openConnection(
+                    host = current.host,
+                    port = current.port,
+                    password = current.password,
+                    displayId = current.info.displayId,
+                    nativeWidth = current.nativeWidth,
+                    nativeHeight = current.nativeHeight,
+                    settings = current.settings,
+                    hevcAvailable = hevcAvail,
+                    viewportW = viewportWidth,
+                    viewportH = viewportHeight,
+                    cursorInVideoOverride = current.settings.cursorInVideo || current.gameMode,
+                )
+                val pair = res.getOrNull()
+                if (pair != null) {
+                    val (newHandle, newInfo) = pair
+                    if (reconnectEpoch != rcEpoch) {
+                        runCatching { UulanNative.netClose(newHandle) }
+                        runCatching { UulanNative.netFree(newHandle) }
+                        return@launch
+                    }
+                    val combos = loadCombos(newInfo.hostOs)
+                    installSession(
+                        handle = newHandle,
+                        info = newInfo,
+                        host = current.host,
+                        port = current.port,
+                        password = current.password,
+                        nativeWidth = current.nativeWidth,
+                        nativeHeight = current.nativeHeight,
+                        settings = current.settings,
+                        combos = combos,
+                        gameMode = current.gameMode,
+                    )
+                    if (privacyMode != UulanNative.PRIVACY_MODE_OFF) {
+                        UulanNative.netPrivacyMode(newHandle, privacyMode)
+                    }
+                    showNotice("已重新连接")
+                    return@launch
+                }
+                lastErr = res.exceptionOrNull()?.message ?: "重连失败"
+                if (lastErr.contains("密码") || lastErr.contains("版本")) break
+            }
+            if (reconnectEpoch == rcEpoch) {
+                disconnect("连接已断开：$reason\n重连失败：$lastErr")
             }
         }
     }
@@ -750,6 +842,7 @@ class SessionEngine private constructor(context: Context) {
         scope.launch {
             intentionalClose = true
             teardownMediaAndNet()
+            if (reconnectEpoch != rcEpoch) return@launch
             val hevcAvail = _state.value.codecSummary?.hevcAvailable ?: DeviceCodecs.hasHardwareHevc()
             val res = openConnection(
                 host = current.host,
@@ -765,6 +858,11 @@ class SessionEngine private constructor(context: Context) {
             )
             res.fold(
                 onSuccess = { (newHandle, newInfo) ->
+                    if (reconnectEpoch != rcEpoch) {
+                        runCatching { UulanNative.netClose(newHandle) }
+                        runCatching { UulanNative.netFree(newHandle) }
+                        return@launch
+                    }
                     val combos = loadCombos(newInfo.hostOs)
                     val updatedHosts = updateSavedHosts(
                         existing = _state.value.config.hosts,
@@ -793,6 +891,7 @@ class SessionEngine private constructor(context: Context) {
                     showNotice(doneNotice)
                 },
                 onFailure = {
+                    if (reconnectEpoch != rcEpoch) return@launch
                     // Automatic rollback to last working parameters.
                     val rollback = openConnection(
                         host = current.host,
@@ -808,6 +907,11 @@ class SessionEngine private constructor(context: Context) {
                     )
                     rollback.fold(
                         onSuccess = { (rbHandle, rbInfo) ->
+                            if (reconnectEpoch != rcEpoch) {
+                                runCatching { UulanNative.netClose(rbHandle) }
+                                runCatching { UulanNative.netFree(rbHandle) }
+                                return@launch
+                            }
                             val combos = loadCombos(rbInfo.hostOs)
                             installSession(
                                 handle = rbHandle,
@@ -824,7 +928,9 @@ class SessionEngine private constructor(context: Context) {
                             showNotice("新设置无法生效，已恢复原设置")
                         },
                         onFailure = { err ->
-                            disconnect(err.message ?: "重连失败")
+                            if (reconnectEpoch == rcEpoch) {
+                                disconnect(err.message ?: "重连失败")
+                            }
                         },
                     )
                 },
@@ -833,6 +939,9 @@ class SessionEngine private constructor(context: Context) {
     }
 
     fun disconnect(errorReason: String? = null) {
+        reconnectEpoch++
+        pendingAutoReconnectReason = null
+        lastAutoReconnectAtMs = 0L
         intentionalClose = true
         teardownMediaAndNet()
         _state.update {
@@ -872,6 +981,19 @@ class SessionEngine private constructor(context: Context) {
     // ---- Foreground / visibility / viewport ----
 
     fun onAppForeground(foreground: Boolean) {
+        appInForeground = foreground
+        if (foreground) {
+            val pendingReason = pendingAutoReconnectReason
+            if (pendingReason != null) {
+                pendingAutoReconnectReason = null
+                if (_state.value.session != null) {
+                    tryAutoReconnect(pendingReason)
+                    wifiLatency.hold(true)
+                    checkUpdates()
+                    return
+                }
+            }
+        }
         val h = handleRef.get()
         if (h != 0L) {
             UulanNative.netVisible(h, foreground)

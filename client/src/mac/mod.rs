@@ -679,6 +679,17 @@ impl MacSession {
     }
 
     fn on_connected(&mut self, v: &Value, ctl: &SessionCtl, end: &mut SessionEnd, reconnected: bool) {
+        self.install_connected(v, ctl, end, reconnected, true);
+    }
+
+    fn install_connected(
+        &mut self,
+        v: &Value,
+        ctl: &SessionCtl,
+        end: &mut SessionEnd,
+        reconnected: bool,
+        show_switch_toast: bool,
+    ) {
         let host_name = v["host_name"].as_str().unwrap_or("").to_string();
         let host_os = v["host_os"].as_u64().unwrap_or(proto::OS_MAC as u64) as u8;
         let display_id = v["display_id"].as_u64().unwrap_or(0) as u32;
@@ -780,28 +791,31 @@ impl MacSession {
             ACTIVE_VIEWER.store(self.id, Relaxed);
             ctl.connected.store(true, Relaxed);
             ctl.notify();
-        } else if was_reconnecting {
-            if std::mem::replace(&mut self.again, false) {
-                self.start_reconnect(false);
-            } else if was_game {
-                self.toast(if self.game {
-                    "游戏模式：鼠标已锁定，⌃⌥⇧G 退出"
-                } else {
-                    "已退出游戏模式"
-                });
-            } else {
-                self.toast(&format!(
-                    "已切换：{}×{} @ {} fps · {}",
-                    width,
-                    height,
-                    fps,
-                    codec_name
-                ));
+        } else {
+            ctl.notify();
+            if was_reconnecting {
+                if std::mem::replace(&mut self.again, false) {
+                    self.start_reconnect(false);
+                } else if was_game {
+                    self.toast(if self.game {
+                        "游戏模式：鼠标已锁定，⌃⌥⇧G 退出"
+                    } else {
+                        "已退出游戏模式"
+                    });
+                } else if show_switch_toast {
+                    self.toast(&format!(
+                        "已切换：{}×{} @ {} fps · {}",
+                        width,
+                        height,
+                        fps,
+                        codec_name
+                    ));
+                }
             }
         }
     }
 
-    fn on_reconnect_failed(&mut self, v: &Value) {
+    fn on_reconnect_failed(&mut self, v: &Value, ctl: &SessionCtl, end: &mut SessionEnd) {
         self.reconnecting = false;
         self.again = false;
         self.game_reconnect = false;
@@ -811,6 +825,11 @@ impl MacSession {
         if self.game != self.good_game {
             self.game = self.good_game;
             self.viewer_cmd(if self.game { "game_on" } else { "game_off" });
+        }
+        if restored && v["info"].is_object() {
+            self.install_connected(&v["info"], ctl, end, true, false);
+            self.toast("新设置无法生效，已恢复原设置");
+            return;
         }
         save_settings(&self.req.settings);
         self.push_ui();
@@ -1159,7 +1178,17 @@ fn run_session(mut req: SessionRequest, ctl: SessionCtl) -> SessionEnd {
                 sess.on_connected(&v, &ctl, &mut end, true);
             }
             Ok(v) if v["event"] == "reconnect_failed" => {
-                sess.on_reconnect_failed(&v);
+                sess.on_reconnect_failed(&v, &ctl, &mut end);
+            }
+            Ok(v) if v["event"] == "chroma" => {
+                let c444 = v["chroma_444"].as_bool().unwrap_or(false);
+                if let Some(s) = sess.stream.as_mut() {
+                    if s.chroma_444 != c444 {
+                        s.chroma_444 = c444;
+                        sess.push_ui();
+                    }
+                }
+                sess.toast(if c444 { "画面色彩已切换为 4:4:4" } else { "对方编码不支持当前尺寸 4:4:4，已回退为 4:2:0" });
             }
             Ok(v) if v["event"] == "cmd" => {
                 if let Some(cmd) = v["id"].as_u64().and_then(|n| Cmd::from_id(n as u32)) {

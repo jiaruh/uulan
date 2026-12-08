@@ -1,3 +1,4 @@
+import AVFoundation
 import Combine
 import CoreGraphics
 import Foundation
@@ -81,6 +82,13 @@ final class SessionViewModel: ObservableObject {
     private var pasteboardObserver: NSObjectProtocol?
     private var foregroundObserver: NSObjectProtocol?
     private var backgroundObserver: NSObjectProtocol?
+    private var didEnterBackgroundObserver: NSObjectProtocol?
+    private var audioInterruptionObserver: NSObjectProtocol?
+    private var audioRouteObserver: NSObjectProtocol?
+    private var isInBackground = false
+    private var lastAutoReconnectUs: UInt64 = 0
+    private var pendingAutoReconnectReason: String?
+    private var stagedSendURLs: [URL] = []
     private var lastPasteboardChangeCount: Int = UIPasteboard.general.changeCount
     private var lastAppliedRemoteText: String?
 
@@ -136,6 +144,9 @@ final class SessionViewModel: ObservableObject {
         if let o = pasteboardObserver { NotificationCenter.default.removeObserver(o) }
         if let o = foregroundObserver { NotificationCenter.default.removeObserver(o) }
         if let o = backgroundObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = didEnterBackgroundObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = audioInterruptionObserver { NotificationCenter.default.removeObserver(o) }
+        if let o = audioRouteObserver { NotificationCenter.default.removeObserver(o) }
         statsTimer?.invalidate()
         toastTimer?.invalidate()
     }
@@ -150,6 +161,12 @@ final class SessionViewModel: ObservableObject {
         foregroundObserver = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, !self.isClosed else { return }
+                self.isInBackground = false
+                if let pendingReason = self.pendingAutoReconnectReason {
+                    self.pendingAutoReconnectReason = nil
+                    self.attemptAutoReconnect(reason: pendingReason)
+                    return
+                }
                 self.session.visibility(true)
                 self.session.requestKeyframeThrottled()
                 self.syncLocalClipboardIfChanged()
@@ -161,6 +178,42 @@ final class SessionViewModel: ObservableObject {
                 self.releaseStickyModifiersAndAllKeys()
                 self.session.visibility(false)
             }
+        }
+        didEnterBackgroundObserver = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.isClosed else { return }
+                self.isInBackground = true
+            }
+        }
+        audioInterruptionObserver = nc.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [weak self] note in
+            let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            let type = typeRaw.flatMap(AVAudioSession.InterruptionType.init(rawValue:))
+            Task { @MainActor in
+                guard let self, !self.isClosed else { return }
+                if type == .ended {
+                    self.restartAudioIfNeeded()
+                }
+            }
+        }
+        audioRouteObserver = nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: nil, queue: .main) { [weak self] note in
+            let reasonRaw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt
+            let reason = reasonRaw.flatMap(AVAudioSession.RouteChangeReason.init(rawValue:))
+            Task { @MainActor in
+                guard let self, !self.isClosed else { return }
+                if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .categoryChange {
+                    self.restartAudioIfNeeded()
+                }
+            }
+        }
+    }
+
+    private func restartAudioIfNeeded() {
+        guard !isClosed, session.info.audio else { return }
+        audio?.stop()
+        audio = nil
+        let player = AudioPlayer(session: session)
+        if player.start() {
+            audio = player
         }
     }
 
@@ -229,6 +282,7 @@ final class SessionViewModel: ObservableObject {
     func disconnect(reason: String? = nil) {
         guard !isClosed else { return }
         isClosed = true
+        pendingAutoReconnectReason = nil
         closeReason = reason
         reconnectCoordinator.cancel()
         statsTimer?.invalidate()
@@ -289,8 +343,47 @@ final class SessionViewModel: ObservableObject {
                 transferRows = rows
             }
         case let .closed(reason):
+            let flags = session.closeFlags
+            if flags.retryRecommended && !flags.byHostBye {
+                if isInBackground {
+                    pendingAutoReconnectReason = reason
+                    return
+                }
+                attemptAutoReconnect(reason: reason)
+                return
+            }
             disconnect(reason: reason)
         }
+    }
+
+    private func attemptAutoReconnect(reason: String) {
+        guard !isClosed, !isReconnecting else { return }
+        let now = Clock.nowUs()
+        guard lastAutoReconnectUs == 0 || now &- lastAutoReconnectUs >= 10_000_000 else {
+            disconnect(reason: "连接已断开：\(reason)")
+            return
+        }
+        lastAutoReconnectUs = now
+        isReconnecting = true
+        showToast("连接中断，正在重连…（\(reason)）", duration: 6.0)
+        let vp: (width: Int, height: Int)? = currentViewportPixels.0 >= 64 ? currentViewportPixels : nil
+        reconnectCoordinator.reconnectAuto(
+            tries: 3,
+            screen: ViewerSession.localScreen,
+            viewport: vp,
+            detachCurrent: { [weak self] in self?.detachCurrentSession() },
+            attachSession: { [weak self] next in self?.attachNewSession(next) },
+            onReconnected: { [weak self] _ in
+                guard let self else { return }
+                self.isReconnecting = false
+                self.showToast("已重新连接")
+            },
+            onFatalFailure: { [weak self] errMsg in
+                guard let self else { return }
+                self.isReconnecting = false
+                self.disconnect(reason: "连接已断开：\(reason)\n重连失败：\(errMsg)")
+            }
+        )
     }
 
     private static func cursorImage(w: Int, h: Int, bgra: [UInt8]) -> CGImage? {
@@ -383,7 +476,9 @@ final class SessionViewModel: ObservableObject {
         pendingToast: String = "正在应用新设置…",
         doneToast: String? = nil
     ) {
-        guard !isClosed else { return }
+        guard !isClosed, !isReconnecting else { return }
+        let prevSettings = settings
+        let prevGameMode = gameMode
         var effective = newSettings
         if !hevcDecodeSupported() && effective.codec == .hevc {
             effective.codec = .auto
@@ -412,12 +507,18 @@ final class SessionViewModel: ObservableObject {
             detachCurrent: { [weak self] in self?.detachCurrentSession() },
             attachSession: { [weak self] next in self?.attachNewSession(next) },
             onReconnected: { [weak self] newInfo in
-                self?.isReconnecting = false
-                self?.showToast(doneToast ?? "已切换到 \(newInfo.width)×\(newInfo.height) @ \(newInfo.fps) fps")
+                guard let self else { return }
+                self.isReconnecting = false
+                self.onSettingsChanged(effective, self.showStats)
+                self.showToast(doneToast ?? "已切换到 \(newInfo.width)×\(newInfo.height) @ \(newInfo.fps) fps")
             },
             onRollbackSucceeded: { [weak self] _ in
-                self?.isReconnecting = false
-                self?.showToast("新设置无法生效，已恢复原设置", duration: 4.0)
+                guard let self else { return }
+                self.isReconnecting = false
+                self.settings = prevSettings
+                self.gameMode = prevGameMode
+                self.onSettingsChanged(prevSettings, self.showStats)
+                self.showToast("新设置无法生效，已恢复原设置", duration: 4.0)
             },
             onFatalFailure: { [weak self] errMsg in
                 self?.isReconnecting = false

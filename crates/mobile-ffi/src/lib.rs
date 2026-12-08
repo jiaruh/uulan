@@ -484,7 +484,7 @@ where
     {
         let spawned = std::thread::Builder::new().name("viewer-events".into()).spawn(move || {
             let mut bye = None;
-            let mut host_error: Option<String> = None;
+            let mut host_error: Option<(bool, String)> = None;
             for msg in combined_rx.iter() {
                 match msg {
                     CombinedEvent::Net(ev) => match ev {
@@ -498,19 +498,22 @@ where
                         }
                         Event::Privacy(state) => on_event(EV_PRIVACY, state as u32, 0, 0, 0, 0, &[]),
                         Event::Bye(code) => bye = Some(code),
-                        Event::HostError { text, .. } => {
-                            log(&format!("viewer: host error: {text}"));
-                            host_error = Some(text);
+                        Event::HostError { retry, text } => {
+                            log(&format!("viewer: host error (retry={retry}): {text}"));
+                            host_error = Some((retry, text));
+                        }
+                        Event::Chroma(is_444) => {
+                            on_event(EV_CHROMA, is_444 as u32, 0, 0, 0, 0, &[]);
                         }
                         Event::Disconnected(reason) => {
                             log(&format!("viewer: disconnected: {reason}"));
                             // What the host said before closing beats how the socket closed.
-                            let msg = match (bye, host_error.take()) {
-                                (Some(code), _) => uulan_core::session::bye_message(code).to_string(),
-                                (None, Some(text)) => text,
-                                (None, None) => format!("连接已断开：{reason}"),
+                            let (flags, msg) = match (bye, host_error.take()) {
+                                (Some(code), _) => (CLOSED_BY_HOST_BYE, uulan_core::session::bye_message(code).to_string()),
+                                (None, Some((retry, text))) => (if retry { CLOSED_RETRY } else { 0 }, text),
+                                (None, None) => (CLOSED_RETRY, format!("连接已断开：{reason}")),
                             };
-                            on_event(EV_CLOSED, 0, 0, 0, 0, 0, msg.as_bytes());
+                            on_event(EV_CLOSED, flags, 0, 0, 0, 0, msg.as_bytes());
                             break;
                         }
                         Event::SecureDesktop(true) => {
