@@ -229,7 +229,8 @@ Mac 走 Wi-Fi。2560×1440：采集 145–198 fps，编码平均 4.0 ms，采集
   macOS 的「屏幕录制」「辅助功能」权限认的是签名。发布版用 uulan 自己的证书签名（不是 Apple 开发者签名，所以第一次
   打开还是会被拦），每个版本签名一致，更新后授权照样有效，不用重新允许。从签名还不固定的旧版本（最早发布的那份 0.4.0
   和更早的版本，都是 ad-hoc 签名）更新过来时要再允许一次：pkg 安装时会自动把失效的旧授权清掉，uulan 打开后直接提示。
-- `uulan-windows-x64-setup.exe`：Windows 10 / 11 x64 安装包。装到 `C:\Program Files\uulan`，
+- `uulan-windows-x64-setup.exe`：Windows 10 / 11 x64 安装包。默认装到 `C:\Program Files\uulan`，可以换到本机其他 NTFS 硬盘（更新时默认原地更新，换位置就整体搬过去、删掉原来的文件夹）；
+  以前用免安装版的直接装就行，免安装版留下的服务副本会清掉，之后再打开免安装的 exe 会直接打开装好的这份。
   默认装上系统服务与虚拟显示器驱动（锁屏、UAC、无显示器连接、熄屏和隐私屏盖输入法，见[系统服务](#windows-系统服务)）、
   开机启动和桌面快捷方式，并加一条防火墙规则「uulan」（专用和域网络）。**更新**：直接运行新版安装包或在应用内点「立即更新」，
   设置和上次的选择都会保留；安装时会关掉正在运行的 uulan（远程会话会断开），原来开着的装好后自动重新启动。**卸载**：
@@ -338,14 +339,14 @@ uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 - `uulan --host --password PW [--port N]`：不开界面，只当被控端（Windows、Mac 都可以）。
 - `uulan --selftest [秒数]`：Mac，本机自测（见「测试和 CI」）。
 - `uulan --install-service`、`uulan --uninstall-service`：Windows，安装 / 卸载系统服务，要管理员权限。
-- `uulan-windows-x64-setup.exe /S`：静默安装或更新（管理员），沿用上次的选择（第一次装时全选）；
-  静默卸载用 `"C:\Program Files\uulan\uninstall.exe" /S`。
+- `uulan-windows-x64-setup.exe /S`：静默安装或更新（管理员），沿用上次的选择和位置（第一次装时全选）；
+  在最后加 `/D=D:\uulan` 可以指定（或更换）位置。静默卸载用 `"<安装位置>\uninstall.exe" /S`。
 
 ### 文件位置
 
 | | macOS | Windows |
 |---|---|---|
-| 程序 | `/Applications/uulan.app` | `C:\Program Files\uulan\` |
+| 程序 | `/Applications/uulan.app` | `C:\Program Files\uulan\`（或安装时选的位置） |
 | 设置 | `~/Library/Application Support/uulan/config.json` | `%APPDATA%\uulan\config.json` |
 | 日志 | `~/Library/Logs/uulan/host.log` | `%APPDATA%\uulan\host.log`、`client.log`；服务在 `%ProgramData%\uulan\` |
 | 收到的文件 | `~/Downloads` | 「下载」文件夹；服务模式下没人登录时是 `C:\Users\Public\Downloads` |

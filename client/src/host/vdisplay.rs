@@ -3,7 +3,7 @@
 //!
 //! Windows can't make one by itself. This drives the Virtual Display Driver
 //! (github.com/VirtualDrivers/Virtual-Display-Driver, MIT, an IddCx driver signed by SignPath
-//! Foundation), which the setup program puts in %ProgramFiles%\uulan\vdd and --install-service
+//! Foundation), which the setup program puts in uulan's folder (vdd) and --install-service
 //! installs on a device of our own, ROOT\UULANVDD\NNNN, left disabled. When a session finds no
 //! monitor, the driver's settings get the viewer's screen as the first (preferred) mode and the
 //! device is enabled: its monitor shows up like a plugged-in one. 15 s after the last session
@@ -38,7 +38,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-/// %ProgramFiles%\uulan\vdd: the driver package, and its settings (the driver's host reads them
+/// vdd next to the installed exe: the driver package, and its settings (the driver's host reads them
 /// as LOCAL SERVICE, so not in the SYSTEM-only %ProgramData%\uulan).
 pub fn dir() -> PathBuf {
     super::service::installed_exe().parent().unwrap().join("vdd")
@@ -275,10 +275,11 @@ fn remembered_inf() -> Option<String> {
 }
 
 /// --install-service, as administrator: the driver package from `src` (next to the exe being
-/// installed) into %ProgramFiles%\uulan\vdd, into the driver store (where Windows asks whether
+/// installed) into vdd next to the installed exe, into the driver store (where Windows asks whether
 /// to trust its publisher, unless it already does), and onto our device, which is then disabled
-/// until a session needs it.
-pub fn install(src: &Path) -> Result<()> {
+/// until a session needs it. `previous`: the vdd folder of the copy the service ran so far (uulan
+/// moved): the driver's settings may point there, and that is ours too.
+pub fn install(src: &Path, previous: Option<&Path>) -> Result<()> {
     let dst = dir();
     if !FILES.iter().all(|f| src.join(f).exists() || dst.join(f).exists()) {
         bail!("安装包里没有虚拟显示器驱动（{}）", src.display());
@@ -297,7 +298,7 @@ pub fn install(src: &Path) -> Result<()> {
             bail!("这台电脑已经装了别的程序的 Virtual Display Driver，uulan 不去动它");
         }
     }
-    if let Some(p) = read_vddpath().filter(|p| !same_dir(p, &dst)) {
+    if let Some(p) = read_vddpath().filter(|p| !same_dir(p, &dst) && !previous.is_some_and(|o| same_dir(p, o))) {
         bail!("Virtual Display Driver 的设置目录已经指向 {p}（别的程序装的），uulan 不去动它");
     }
     set_vddpath(Some(&dst))?;
@@ -368,7 +369,7 @@ unsafe fn remove_device() -> Result<()> {
 
 /// --uninstall-service: our device, the driver package (unless another device uses it) and the
 /// settings path.
-pub fn uninstall() {
+pub fn uninstall(previous: Option<&Path>) {
     unsafe {
         if let Err(e) = remove_device() {
             crate::setup::log_line(true, &format!("虚拟显示器设备没有删掉：{e:#}"));
@@ -381,7 +382,7 @@ pub fn uninstall() {
         }
     }
     remember_inf(None);
-    if read_vddpath().is_some_and(|p| same_dir(&p, &dir())) {
+    if read_vddpath().is_some_and(|p| same_dir(&p, &dir()) || previous.is_some_and(|o| same_dir(&p, o))) {
         let _ = set_vddpath(None);
     }
 }

@@ -5,9 +5,17 @@
 ; VDD: the Virtual Display Driver package (installer/vdd.env), into $INSTDIR\vdd; --install-service
 ; installs it (the virtual monitor for a PC without one, client/src/host/vdisplay.rs).
 ;
-; Installs to %ProgramFiles%\uulan (fixed: the service code expects the exe there, see
-; client/src/host/service.rs). Running a newer setup over an installed copy is the update: it
-; keeps the choices made last time (HKLM\Software\uulan) and the user's settings (%APPDATA%\uulan).
+; Installs to %ProgramFiles%\uulan, or a folder chosen on the 安装位置 page (always one of its own,
+; named uulan; on a local NTFS disk, as the service needs it at boot and the folder gets Program
+; Files' permissions: the service runs the exe as SYSTEM, so users must not be able to replace it).
+; The service code finds the exe through the uninstall entry's InstallLocation (setup_dir in
+; client/src/host/service.rs). Running a newer setup over an installed copy is the update: it keeps
+; the choices made last time (HKLM\Software\uulan) and the user's settings (%APPDATA%\uulan), and
+; the folder unless another one is chosen: then uulan moves (service, autostart, shortcuts and
+; firewall rules point to the new folder) and the old folder is removed. A copy of uulan.exe that
+; a portable exe's --install-service put in %ProgramFiles%\uulan goes when the service moves to
+; this one (remove_old_copy in service.rs); the portable exe itself stays, and opens the installed
+; one from then on (open_installed in client/src/setup.rs).
 ;
 ; The exe does the parts that need to know uulan (client/src/setup.rs):
 ;   --setup-stop            stops the service and every running uulan.exe; exit code 2 when a
@@ -55,6 +63,8 @@ VIFileVersion "${VERSION}.0"
 
 Var Relaunch   ; 1: a user's uulan was running before the update
 Var Relaunched ; 1: it was started again
+Var OldDir     ; where uulan is installed, before this setup ("": not installed)
+Var DirText    ; the 安装位置 page's text
 
 ; ---- pages ------------------------------------------------------------------------------
 
@@ -67,6 +77,9 @@ Var Relaunched ; 1: it was started again
 已经装过时，这一步就是更新：设置和上次的选择都会保留。$\r$\n$\r$\n\
 安装时会关闭正在运行的 uulan，正在进行的远程会话会断开；原来开着的 uulan 装好后会自动重新启动。"
 !insertmacro MUI_PAGE_WELCOME
+!define MUI_PAGE_CUSTOMFUNCTION_LEAVE DirLeave
+!define MUI_DIRECTORYPAGE_TEXT_TOP "$DirText"
+!insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_COMPONENTS
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_RUN
@@ -90,6 +103,13 @@ VIAddVersionKey /LANG=${LANG_SIMPCHINESE} "LegalCopyright" "MIT License"
 
 Section "uulan（必需）" SecMain
   SectionIn RO
+  ; Again for a silent install (/D=), which shows no 安装位置 page.
+  Call NormalizeDir
+  Call CheckDir
+  ${If} $R9 != ""
+    MessageBox MB_ICONSTOP "$R9" /SD IDOK
+    Abort
+  ${EndIf}
 
   ; Stop everything that runs the old exe, using the new one (it knows --setup-stop).
   File "/oname=$PLUGINSDIR\uulan-new.exe" "${EXE}"
@@ -101,6 +121,14 @@ Section "uulan（必需）" SecMain
   ${EndIf}
 
   SetOutPath "$INSTDIR"
+  ; Program Files' permissions also elsewhere (D:\ lets every user change what's in new folders):
+  ; SYSTEM and administrators full control, users read and run.
+  nsExec::Exec 'icacls "$INSTDIR" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /q'
+  Pop $0
+  ${If} $0 != 0
+    MessageBox MB_ICONSTOP "无法设置 $INSTDIR 的访问权限（$0）。$\r$\n换一个安装位置后重试。" /SD IDOK
+    Abort
+  ${EndIf}
   SetOverwrite try
   StrCpy $1 0
   copy:
@@ -140,6 +168,9 @@ Section "uulan（必需）" SecMain
   SetOutPath "$INSTDIR"
 !endif
   WriteUninstaller "$INSTDIR\uninstall.exe"
+  ; With uninstall.exe there: where --install-service below and the service find the exe
+  ; (setup_dir in service.rs).
+  WriteRegStr HKLM "${UNKEY}" "InstallLocation" "$INSTDIR"
 SectionEnd
 
 Section "锁屏和 UAC 支持（系统服务）" SecService
@@ -206,13 +237,23 @@ Section "-setup"
   WriteRegStr HKLM "${UNKEY}" "Publisher" "uulan"
   WriteRegStr HKLM "${UNKEY}" "URLInfoAbout" "https://github.com/jizizr/uulan"
   WriteRegStr HKLM "${UNKEY}" "DisplayIcon" "$INSTDIR\uulan.ico"
-  WriteRegStr HKLM "${UNKEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKLM "${UNKEY}" "UninstallString" '"$INSTDIR\uninstall.exe"'
   WriteRegStr HKLM "${UNKEY}" "QuietUninstallString" '"$INSTDIR\uninstall.exe" /S'
   WriteRegDWORD HKLM "${UNKEY}" "NoModify" 1
   WriteRegDWORD HKLM "${UNKEY}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K /G=0" $0 $1 $2
   WriteRegDWORD HKLM "${UNKEY}" "EstimatedSize" $0
+
+  ; Moved: everything points here now, the old folder goes.
+  ${If} $OldDir != ""
+  ${AndIf} $OldDir != $INSTDIR
+    DetailPrint "正在删除原来位置的 uulan：$OldDir"
+    Delete /REBOOTOK "$OldDir\uulan.exe"
+    Delete "$OldDir\uulan.ico"
+    Delete "$OldDir\uninstall.exe"
+    RMDir /r /REBOOTOK "$OldDir\vdd"
+    RMDir /REBOOTOK "$OldDir"
+  ${EndIf}
 
   ${If} $Relaunch == 1
     DetailPrint "正在重新启动 uulan…"
@@ -258,10 +299,85 @@ Function .onInit
   !insertmacro Utf16Log
   StrCpy $Relaunch 0
   StrCpy $Relaunched 0
+  ; An update offers the installed copy's folder (older setups always used the default one),
+  ; unless /D= gave another (NSIS has put it in $INSTDIR already).
+  StrCpy $OldDir ""
+  ReadRegStr $0 HKLM "${UNKEY}" "InstallLocation"
+  ${If} $0 != ""
+  ${AndIf} ${FileExists} "$0\uninstall.exe"
+    StrCpy $OldDir $0
+    ${If} $INSTDIR == "$PROGRAMFILES64\uulan"
+      StrCpy $INSTDIR $0
+    ${EndIf}
+  ${EndIf}
+  ${If} $OldDir == ""
+    StrCpy $DirText "uulan 会装到下面的文件夹。要换位置，点「浏览」选一个文件夹，uulan 会装在它里面的 uulan 文件夹里。"
+  ${Else}
+    StrCpy $DirText "uulan 现在装在下面的文件夹，直接点「下一步」就在原地更新。$\r$\n换一个位置的话，uulan 会搬过去（系统服务、开机启动和快捷方式都跟着改），原来的文件夹会删掉；设置和上次的选择都保留。"
+  ${EndIf}
   ; An update keeps what was chosen last time.
   !insertmacro Restore "Service" ${SecService}
   !insertmacro Restore "Autostart" ${SecAutostart}
   !insertmacro Restore "Desktop" ${SecDesktop}
+FunctionEnd
+
+Function DirLeave
+  Call NormalizeDir
+  Call CheckDir
+  ${If} $R9 != ""
+    MessageBox MB_ICONEXCLAMATION "$R9"
+    Abort
+  ${EndIf}
+FunctionEnd
+
+; A folder of its own (the uninstaller removes it): D:\Apps becomes D:\Apps\uulan.
+Function NormalizeDir
+  StrCpy $0 $INSTDIR 1 -1
+  ${If} $0 == "\"
+    StrCpy $INSTDIR $INSTDIR -1
+  ${EndIf}
+  ${GetFileName} $INSTDIR $0
+  ${If} $0 != "uulan"
+    StrCpy $INSTDIR "$INSTDIR\uulan"
+  ${EndIf}
+FunctionEnd
+
+; $R9: why uulan can't go to $INSTDIR, or "".
+Function CheckDir
+  StrCpy $R9 ""
+  StrCpy $0 $INSTDIR 2
+  StrCpy $1 $INSTDIR 1 1
+  ${If} $0 == "\\"
+  ${OrIf} $1 != ":"
+    StrCpy $R9 "要装在这台电脑的硬盘上，比如 D:\uulan：系统服务开机时就要用到 uulan，那时网络位置还连不上。"
+    Return
+  ${EndIf}
+  StrCpy $1 $INSTDIR 3
+  System::Call 'kernel32::GetDriveType(t r1) i .r2'
+  ${If} $2 != 3 ; DRIVE_FIXED
+    StrCpy $R9 "要装在这台电脑的硬盘上：$1 是网络位置、U 盘、光盘或不存在的磁盘，系统服务开机时可能用不到它。"
+    Return
+  ${EndIf}
+  System::Call 'kernel32::GetVolumeInformation(t r1, t .r3, i ${NSIS_MAX_STRLEN}, *i .r4, *i .r5, *i .r6, t .r7, i ${NSIS_MAX_STRLEN}) i .r8'
+  ${If} $8 == 0
+    StrCpy $R9 "读不到磁盘 $1 的信息，换一个位置。"
+    Return
+  ${EndIf}
+  ${If} $7 != "NTFS"
+  ${AndIf} $7 != "ReFS"
+    StrCpy $R9 "要装在 NTFS 格式的磁盘上（uulan 要给安装文件夹设访问权限），$1 是 $7 格式。"
+    Return
+  ${EndIf}
+  ; Folders whose permissions must stay as they are.
+  SetShellVarContext current
+  ${If} $INSTDIR == "$APPDATA\uulan"
+    StrCpy $R9 "这是 uulan 存设置的文件夹，换一个位置。"
+  ${EndIf}
+  SetShellVarContext all
+  ${If} $INSTDIR == "$APPDATA\uulan"
+    StrCpy $R9 "这是 uulan 系统服务存数据的文件夹，换一个位置。"
+  ${EndIf}
+  SetShellVarContext current
 FunctionEnd
 
 ; Already running again after the update: nothing to offer.

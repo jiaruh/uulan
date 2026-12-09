@@ -286,6 +286,10 @@ fn main() {
     let launch_args = args.clone();
     if args.is_empty() || args == ["--background"] {
         #[cfg(windows)]
+        if setup::open_installed(&launch_args) {
+            return;
+        }
+        #[cfg(windows)]
         if !win::instance::claim(&launch_args) {
             return;
         }

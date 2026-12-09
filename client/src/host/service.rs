@@ -5,9 +5,9 @@
 //! capture or send input to: the viewer saw a frozen or black picture and could not unlock. A
 //! SYSTEM process in the user's session can, so:
 //!
-//!   uulan.exe --install-service    (as administrator) copies uulan.exe to
-//!                                  %ProgramFiles%\uulan (unless it runs from there: the setup
-//!                                  program, installer/uulan.nsi, installs it there) and registers
+//!   uulan.exe --install-service    (as administrator) copies uulan.exe to the setup program's
+//!                                  folder, else %ProgramFiles%\uulan (unless it runs from there:
+//!                                  installer/uulan.nsi installs it there) and registers
 //!                                  the auto-start service "uulan" (LocalSystem); again to update it
 //!   uulan.exe --uninstall-service
 //!   uulan.exe --service            the service: keeps one system host running in the session
@@ -63,10 +63,79 @@ pub fn data_dir() -> PathBuf {
     base.join("uulan")
 }
 
-/// Where --install-service puts the exe the service runs.
+/// Where --install-service puts the exe the service runs: the folder the setup program installed
+/// to, else %ProgramFiles%\uulan.
 pub fn installed_exe() -> PathBuf {
-    let base = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Program Files"));
-    base.join("uulan").join("uulan.exe")
+    setup_dir()
+        .unwrap_or_else(|| {
+            let base =
+                std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Program Files"));
+            base.join("uulan")
+        })
+        .join("uulan.exe")
+}
+
+/// The setup program's folder (installer/uulan.nsi; the user may choose it): InstallLocation of
+/// its uninstall entry, which every version of the setup writes, while its uninstall.exe is there.
+pub fn setup_dir() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    let mut buf = [0u16; 1024];
+    let mut n = (buf.len() * 2) as u32;
+    unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            w!("Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\uulan"),
+            w!("InstallLocation"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr().cast()),
+            Some(&mut n),
+        )
+        .ok()
+        .ok()?;
+    }
+    let dir = PathBuf::from(String::from_utf16_lossy(&buf[..(n as usize / 2).saturating_sub(1)]));
+    (dir.is_absolute() && dir.join("uninstall.exe").exists()).then_some(dir)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    a.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches('\\'))
+}
+
+/// The exe the registered service runs (its binary path, without --service).
+fn service_exe(svc: &Sc) -> Option<PathBuf> {
+    unsafe {
+        let mut need = 0u32;
+        let _ = QueryServiceConfigW(svc.0, None, 0, &mut need);
+        if need == 0 {
+            return None;
+        }
+        let mut buf = vec![0u64; (need as usize).div_ceil(8)];
+        let cfg = buf.as_mut_ptr() as *mut QUERY_SERVICE_CONFIGW;
+        QueryServiceConfigW(svc.0, Some(cfg), need, &mut need).ok()?;
+        let line = (*cfg).lpBinaryPathName.to_string().ok()?;
+        let path = match line.strip_prefix('"') {
+            Some(rest) => rest.split('"').next()?,
+            None => line.split(' ').next()?,
+        };
+        Some(PathBuf::from(path))
+    }
+}
+
+/// The service ran a copy in another folder: %ProgramFiles%\uulan, made by a portable exe's
+/// --install-service, before uulan was installed elsewhere. Removed (exe, driver files, the folder
+/// if that leaves it empty) once the service runs the new one. Not a setup program's folder (it
+/// has uninstall.exe): the setup removes that itself when it moves uulan.
+fn remove_old_copy(old: &Path, current: &Path) {
+    let (Some(dir), Some(cur)) = (old.parent(), current.parent()) else { return };
+    let ours = old.file_name().is_some_and(|n| n.eq_ignore_ascii_case("uulan.exe"))
+        && dir.file_name().is_some_and(|n| n.eq_ignore_ascii_case("uulan"));
+    if !ours || same_dir(dir, cur) || dir.join("uninstall.exe").exists() {
+        return;
+    }
+    let _ = std::fs::remove_file(old);
+    let _ = std::fs::remove_dir_all(dir.join("vdd"));
+    let _ = std::fs::remove_dir(dir);
 }
 
 // ---- service control manager ------------------------------------------------------
@@ -113,7 +182,7 @@ pub fn stop() {
     }
 }
 
-/// Installed by the setup program: the files in %ProgramFiles%\uulan are its to remove.
+/// Installed by the setup program: the files in its folder are its to remove.
 fn setup_installed() -> bool {
     installed_exe().with_file_name("uninstall.exe").exists()
 }
@@ -195,13 +264,15 @@ fn firewall(add: bool) {
     }
 }
 
-/// --install-service (as administrator): copies this exe to %ProgramFiles%\uulan, (re)registers
+/// --install-service (as administrator): copies this exe to installed_exe's folder, (re)registers
 /// the service and starts it.
 pub fn install() -> Result<()> {
     unsafe {
         let scm = Sc(OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS)
             .context("需要以管理员身份运行 (run as administrator)")?);
         let existing = OpenServiceW(scm.0, NAME, SERVICE_ALL_ACCESS).ok().map(Sc);
+        // The copy the service ran so far, maybe in another folder (see remove_old_copy).
+        let previous = existing.as_ref().and_then(service_exe);
         if let Some(s) = &existing {
             stop_service(s);
         }
@@ -273,12 +344,16 @@ pub fn install() -> Result<()> {
         firewall(true);
         // The virtual monitor for when this PC has none (vdisplay.rs): not having it is no reason
         // to fail the service.
-        if let Err(e) = super::vdisplay::install(&me.parent().unwrap().join("vdd")) {
+        let old_vdd = previous.as_deref().and_then(Path::parent).map(|d| d.join("vdd"));
+        if let Err(e) = super::vdisplay::install(&me.parent().unwrap().join("vdd"), old_vdd.as_deref()) {
             crate::setup::log_line(true, &format!("虚拟显示器没有装上（没有显示器时就连不上）：{e:#}"));
         }
         StartServiceW(svc.0, None).context("无法启动服务")?;
         if !wait_for(&svc, SERVICE_RUNNING, Duration::from_secs(10)) {
             bail!("服务没有在 10 秒内启动，见 {}", data_dir().join("service.log").display());
+        }
+        if let Some(old) = &previous {
+            remove_old_copy(old, &target);
         }
         Ok(())
     }
@@ -287,16 +362,21 @@ pub fn install() -> Result<()> {
 /// --uninstall-service (as administrator).
 pub fn uninstall() -> Result<()> {
     let (_scm, svc) = open(SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS).ok_or_else(|| anyhow!("服务没有安装，或需要以管理员身份运行"))?;
+    let previous = service_exe(&svc);
     stop_service(&svc);
     unsafe { DeleteService(svc.0)? };
     firewall(false);
-    super::vdisplay::uninstall();
+    let old_vdd = previous.as_deref().and_then(Path::parent).map(|d| d.join("vdd"));
+    super::vdisplay::uninstall(old_vdd.as_deref());
     super::display_off::recover();
     super::privacy::show_pointer();
     if !setup_installed() {
         let _ = std::fs::remove_dir_all(super::vdisplay::dir());
         let _ = std::fs::remove_file(installed_exe());
         let _ = std::fs::remove_dir(installed_exe().parent().unwrap());
+    }
+    if let Some(old) = &previous {
+        remove_old_copy(old, &installed_exe());
     }
     Ok(())
 }

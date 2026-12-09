@@ -1,6 +1,6 @@
 # Builds the Windows exe and wraps it in the setup program (installer/uulan.nsi):
 #   dist\uulan.exe          the portable exe
-#   dist\uulan-setup.exe    the installer: installs to Program Files, can install the system
+#   dist\uulan-setup.exe    the installer: installs to Program Files (or a chosen folder), can install the system
 #                           service (with the virtual monitor driver, installer\vdd.env),
 #                           updates an installed copy
 #

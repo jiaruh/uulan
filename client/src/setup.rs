@@ -60,6 +60,22 @@ pub fn log_line(err: bool, text: &str) {
     }
 }
 
+/// A portable uulan.exe (an older one: releases have only the setup since 0.5.0) opened while
+/// the setup program has installed uulan: opens the installed copy instead, so old copies and
+/// their shortcuts don't run an old version next to it. True when it did.
+pub fn open_installed(args: &[String]) -> bool {
+    if cfg!(debug_assertions) {
+        return false;
+    }
+    let Some(dir) = super::host::service::setup_dir() else { return false };
+    let installed = dir.join("uulan.exe");
+    let Ok(me) = std::env::current_exe() else { return false };
+    if !installed.exists() || me.canonicalize().ok() == installed.canonicalize().ok() {
+        return false;
+    }
+    std::process::Command::new(&installed).args(args).spawn().is_ok()
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
