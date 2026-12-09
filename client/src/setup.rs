@@ -26,6 +26,40 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
+/// One line of output for the setup program's details list (nsExec::ExecToLog in
+/// installer/uulan.nsi). nsExec decodes a child's output as the ANSI code page unless it starts as
+/// UTF-16LE, so UTF-8 Chinese came out garbled. The setup program sets UULAN_SETUP_LOG: then the
+/// line goes out as UTF-16LE, after a BOM on the first one. Otherwise (a console, SSH) as usual.
+pub fn log_line(err: bool, text: &str) {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static BOM_SENT: AtomicBool = AtomicBool::new(false);
+    if std::env::var_os("UULAN_SETUP_LOG").is_some() {
+        let mut buf = Vec::new();
+        if !BOM_SENT.swap(true, Ordering::Relaxed) {
+            buf.extend([0xFF, 0xFE]);
+        }
+        for u in text.encode_utf16().chain("\r\n".encode_utf16()) {
+            buf.extend(u.to_le_bytes());
+        }
+        // A console refuses bytes that are not UTF-8: fall back to the usual output.
+        let sent = if err {
+            std::io::stderr().lock().write_all(&buf).is_ok()
+        } else {
+            let mut out = std::io::stdout().lock();
+            out.write_all(&buf).and_then(|()| out.flush()).is_ok()
+        };
+        if sent {
+            return;
+        }
+    }
+    if err {
+        eprintln!("{text}");
+    } else {
+        println!("{text}");
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }

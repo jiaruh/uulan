@@ -147,7 +147,7 @@ fn stop_service(svc: &Sc) {
             let _ = ControlService(svc.0, SERVICE_CONTROL_STOP, &mut st);
         }
         if !wait_for(svc, SERVICE_STOPPED, Duration::from_secs(15)) {
-            eprintln!("the service did not stop within 15 s");
+            crate::setup::log_line(true, "系统服务 15 秒内没有停下来");
         }
     }
 }
@@ -160,6 +160,9 @@ fn protect(dir: &Path) {
         .arg(dir)
         .args(["/inheritance:r", "/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "/q"])
         .creation_flags(CREATE_NO_WINDOW.0)
+        // Not into the setup program's details list: its text is in the OEM code page.
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
         .status();
 }
 
@@ -170,7 +173,12 @@ const FIREWALL_RULE: &str = "uulan 被控服务";
 fn firewall(add: bool) {
     use std::os::windows::process::CommandExt;
     let netsh = |args: Vec<String>| {
-        let _ = std::process::Command::new("netsh").args(args).creation_flags(CREATE_NO_WINDOW.0).status();
+        let _ = std::process::Command::new("netsh")
+            .args(args)
+            .creation_flags(CREATE_NO_WINDOW.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     };
     let base = |verb: &str| vec!["advfirewall".into(), "firewall".into(), verb.into(), "rule".into(), format!("name={FIREWALL_RULE}")];
     netsh(base("delete"));
@@ -266,7 +274,7 @@ pub fn install() -> Result<()> {
         // The virtual monitor for when this PC has none (vdisplay.rs): not having it is no reason
         // to fail the service.
         if let Err(e) = super::vdisplay::install(&me.parent().unwrap().join("vdd")) {
-            eprintln!("虚拟显示器没有装上（没有显示器时就连不上）：{e:#}");
+            crate::setup::log_line(true, &format!("虚拟显示器没有装上（没有显示器时就连不上）：{e:#}"));
         }
         StartServiceW(svc.0, None).context("无法启动服务")?;
         if !wait_for(&svc, SERVICE_RUNNING, Duration::from_secs(10)) {

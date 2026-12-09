@@ -371,7 +371,7 @@ unsafe fn remove_device() -> Result<()> {
 pub fn uninstall() {
     unsafe {
         if let Err(e) = remove_device() {
-            eprintln!("虚拟显示器设备没有删掉：{e:#}");
+            crate::setup::log_line(true, &format!("虚拟显示器设备没有删掉：{e:#}"));
         }
         let foreign = find().map(|(_, f)| f.foreign).unwrap_or(true);
         if !foreign {

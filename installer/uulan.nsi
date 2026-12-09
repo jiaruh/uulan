@@ -233,6 +233,12 @@ SectionEnd
 
 ; ---- functions ----------------------------------------------------------------------------
 
+; nsExec reads uulan.exe's output as the ANSI code page unless it is UTF-16LE: this asks
+; uulan.exe for UTF-16LE (setup::log_line), so its Chinese lines in the details list read right.
+!macro Utf16Log
+  System::Call 'kernel32::SetEnvironmentVariable(t "UULAN_SETUP_LOG", t "utf16")'
+!macroend
+
 !macro Restore value section
   ClearErrors
   ReadRegDWORD $0 HKLM "${REGKEY}" "${value}"
@@ -249,6 +255,7 @@ Function .onInit
   ${EndIf}
   SetRegView 64
   InitPluginsDir
+  !insertmacro Utf16Log
   StrCpy $Relaunch 0
   StrCpy $Relaunched 0
   ; An update keeps what was chosen last time.
@@ -274,6 +281,7 @@ FunctionEnd
 
 Function un.onInit
   SetRegView 64
+  !insertmacro Utf16Log
 FunctionEnd
 
 Section "Uninstall"

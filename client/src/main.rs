@@ -259,7 +259,7 @@ fn main() {
             // The setup program's calls: a message box in a session nobody sees (a silent install
             // over SSH) would hang it.
             if args.iter().any(|a| a == "--quiet") || args[0] == "--launch-unelevated" {
-                eprintln!("error: {e:#}");
+                setup::log_line(true, &format!("error: {e:#}"));
                 std::process::exit(1);
             }
             fail(&format!("{e:#}"));
@@ -403,9 +403,9 @@ fn service_command(args: &[String]) -> Option<Result<()>> {
         }
         "--launch-unelevated" => setup::launch_unelevated(&args[1..]),
         "--install-service" => service::install().map(|()| {
-            println!("uulan 系统服务已安装并启动：{}", service::installed_exe().display());
+            setup::log_line(false, &format!("uulan 系统服务已安装并启动：{}", service::installed_exe().display()));
         }),
-        "--uninstall-service" => service::uninstall().map(|()| println!("uulan 系统服务已卸载")),
+        "--uninstall-service" => service::uninstall().map(|()| setup::log_line(false, "uulan 系统服务已卸载")),
         "--service" => service::run_service(),
         "--system-host" => service::run_system_host(),
         _ => return None,
