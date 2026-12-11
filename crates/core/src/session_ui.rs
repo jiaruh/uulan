@@ -337,6 +337,7 @@ pub enum Icon {
     Fps,
     Quality,
     Codec,
+    LockResolution,
     Audio,
     Clipboard,
     Privacy,
@@ -361,6 +362,7 @@ impl Icon {
             Icon::Fps => "fps",
             Icon::Quality => "quality",
             Icon::Codec => "codec",
+            Icon::LockResolution => "lock_resolution",
             Icon::Audio => "audio",
             Icon::Clipboard => "clipboard",
             Icon::Privacy => "privacy",
@@ -566,6 +568,8 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             // Short names, hotkey text only for 全屏 (the rest are in 更多 or in the spec), so the
             // menu stays narrow; the connection details are in 更多.
             stream_items(st, &mut out);
+            out.push(Entry::Separator);
+            out.push(Entry::cmd("锁定分辨率", Cmd::LockResolution, s.lock_resolution).with_icon(Icon::LockResolution));
             out.push(Entry::Separator);
             out.push(Entry::cmd("声音", Cmd::Audio, s.audio).with_icon(Icon::Audio));
             out.push(Entry::cmd("剪贴板同步", Cmd::Clipboard, s.clipboard).with_icon(Icon::Clipboard));
@@ -1016,6 +1020,7 @@ mod tests {
         fst.fullscreen = true;
         let w = menu(MenuKind::Full, &fst);
         assert!(matches!(&w[0], Entry::Sub { label, items, icon: Some(Icon::Display) } if label == "显示器" && items.len() == 2));
+        assert!(w.iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::LockResolution), icon: Some(Icon::LockResolution), .. })));
         // It ends with 退出全屏, 最小化, 断开连接.
         let tail: Vec<_> = w[w.len() - 3..]
             .iter()
@@ -1150,6 +1155,7 @@ mod tests {
 
         // Enabled and checked in both Quality and Full->More when hevc_444_available is true.
         let q = menu(MenuKind::Quality, &state(Viewer::Windows, &s, Some(&st_hevc)));
+        assert!(q.iter().any(|e| matches!(e, Entry::Item { cmd: Some(Cmd::LockResolution), .. })));
         let item = q.iter().find(|e| matches!(e, Entry::Item { cmd: Some(Cmd::Chroma444), .. })).unwrap();
         assert!(matches!(item, Entry::Item { label, checked: true, enabled: true, .. } if label == "4:4:4 清晰文字（办公/代码）"));
 

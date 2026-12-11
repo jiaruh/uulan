@@ -191,6 +191,7 @@ fn menu_glyph(i: Icon) -> u16 {
         Icon::Fps => 0xE916,            // Stopwatch
         Icon::Quality => 0xE8B9,        // Photo
         Icon::Codec => 0xE714,          // Video
+        Icon::LockResolution => 0xE72E, // Lock
         Icon::Audio => 0xE767,          // Volume
         Icon::Clipboard => 0xE77F,      // Paste
         Icon::Privacy => 0xED1A,        // Hide

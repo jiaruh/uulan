@@ -329,7 +329,7 @@ Windows 控制 Mac 时默认 Ctrl 和 Win 互换，按 Windows 的习惯直接�
 uulan 192.168.1.20 --password 123456 --res 4k --fps 120 --codec auto
 ```
 
-常用参数：`--res native|4k|1944p|1800p|2k|1080p|720p`、`--width W --height H`、`--fps N`、`--bitrate KBPS`、
+常用参数：`--res native|4k|1944p|1800p|2k|1080p|720p`、`--width W --height H`、`--fps N`、`--bitrate KBPS`、`--lock-resolution`、
 `--codec auto|h264|hevc`、`--display ID`、`--no-audio`、`--no-clipboard`、`--cursor-in-video`、`--fullscreen`、`--vsync`、
 `--discover`（列出局域网里的被控端）、`--headless --seconds N --dump FILE`。没给 `--password` 时用主窗口里记住的密码。
 完整说明见 `uulan --help`。

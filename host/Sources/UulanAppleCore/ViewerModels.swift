@@ -149,6 +149,7 @@ public enum ViewerChromeStyle {
         case "fps": return "speedometer"
         case "quality": return "photo"
         case "codec": return "film"
+        case "lock_resolution": return "lock"
         case "audio": return "speaker.wave.2"
         case "clipboard": return "doc.on.clipboard"
         case "privacy": return "eye.slash"
