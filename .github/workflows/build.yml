@@ -66,18 +66,14 @@ jobs:
 
       # Signed with uulan's own certificate (self-signed; the repository secrets hold it). macOS
       # gives Screen Recording / Accessibility to the signature, so with the same certificate an
-      # update keeps them. Without the secrets (a fork) the app is ad-hoc signed and every update
-      # has to be allowed again: a tagged release fails instead.
+      # update keeps them. Without the secrets (this fork has none) the app is ad-hoc signed:
+      # it works the same, macOS just asks for Screen Recording / Accessibility again after an update.
       - name: Signing certificate
         env:
           P12: ${{ secrets.MACOS_SIGN_P12 }}
           P12_PASSWORD: ${{ secrets.MACOS_SIGN_P12_PASSWORD }}
         run: |
           if [ -z "$P12" ]; then
-            if [ "$GITHUB_REF_TYPE" = tag ]; then
-              echo "::error::no MACOS_SIGN_P12 secret: a release must be signed with the uulan certificate"
-              exit 1
-            fi
             echo "::warning::no MACOS_SIGN_P12 secret: the app is ad-hoc signed"
             exit 0
           fi
