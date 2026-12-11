@@ -17,7 +17,7 @@ u8  type
 
 | type | 方向 | 内容 |
 |---|---|---|
-| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略） |
+| 0x01 Hello | C→H | u16 version(=2), u16 width, u16 height（0×0 = 原生分辨率）, u16 fps, u32 bitrate_kbps, u8 codec(0=H264,1=HEVC), u8 flags, u32 display_id（0 = 主显示器）, u16 pw_len, pw(utf8)，可选尾部：u16 viewport_w, u16 viewport_h（原地重连时窗口画面区的物理像素，被控端直接按这个大小开流；0×0 = 没有；旧端忽略），再可选 u16 screen_w, u16 screen_h, u16 screen_scale（控制端显示会话那块屏的物理像素和缩放百分比，100 = 1 倍；被控端自己没有可用显示器时按它建一块虚拟屏（Mac；Windows 要装系统服务）；旧端忽略），再可选 u8 hello_options（bit0 = 锁定分辨率：被控端保持协商后的流尺寸，不因网络拥塞或窗口大小变化调整；有这个字节时前面的 viewport/screen 占位也要写，0 表示没有；旧端忽略） |
 | 0x02 HelloAck | H→C | u8 status(0 ok,1 密码错,2 版本不符,3 无法开始采集（或「允许被控」关着、Hello 格式不对）,4 Windows 被控端正在锁屏 / 登录界面 / UAC 授权窗口，且没装系统服务所以采集不到)；status≠0 时后面可跟 UTF-8 原因（写给控制端用户看的整句话，控制端原样显示；旧被控端不带，旧控制端忽略）。成功时接着：u32 token, u16 udp_port, u16 width, u16 height, u16 fps, u32 bitrate_kbps, u8 codec, u8 granted_flags, u32 display_id, 显示器列表, str8 host_name |
 | 0x03 Key | C→H | u16 scancode（PC Set-1，扩展键高字节 0xE0，如 0xE04B=←）, u8 flags(bit0=按下, bit1=自动重复) |
 | 0x04 MouseButton | C→H | u8 button(0左 1右 2中 3X1 4X2), u8 flags(bit0=按下, bit1=在当前位置按，忽略 x/y——游戏模式), u16 x, u16 y（0..65535 归一化） |

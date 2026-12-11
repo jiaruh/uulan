@@ -279,6 +279,8 @@ final class Session {
     private var sessionChroma444 = false
     private var sessionDisplayName = ""
     private var sessionAudio = false
+    /// Viewer asked for a fixed stream size (Hello trailer; set before the metrics queue starts).
+    private var lockResolution = false
 
     // Adaptive controller & 500 ms metrics queue (accessed exclusively on `metricsQueue` after start).
     private let metricsQueue = DispatchQueue(label: "uulan.session.metrics", qos: .utility)
@@ -376,6 +378,7 @@ final class Session {
         if let sw = r.u16(), let sh = r.u16(), let sc = r.u16(), sw > 0, sh > 0 {
             viewerScreen = (Int(sw), Int(sh), Int(sc))
         }
+        let lockResolution = (r.u8() ?? 0) & P.helloOptLockResolution != 0
         guard let server = server, constantTimeEqual(pwBytes, Array(server.password.utf8)) else {
             log("wrong password from \(ipString(peerIP))")
             sendAck(status: 1); return
@@ -441,7 +444,8 @@ final class Session {
             result = try startPipeline(
                 display: chosen, reqW: Int(reqW), reqH: Int(reqH),
                 reqFps: Int(reqFps), negotiatedFps: negotiatedFps, negotiatedKbps: negotiatedKbps,
-                hevc: hevc, chroma444: want444, flags: granted, telemetryEnabled: telemEnabled
+                hevc: hevc, chroma444: want444, flags: granted, telemetryEnabled: telemEnabled,
+                lockResolution: lockResolution
             )
         } catch {
             log("failed to start: \(error)")
@@ -499,6 +503,7 @@ final class Session {
             "target_fps": result.activeFps,
             "target_kbps": result.activeKbps,
             "telemetry_enabled": telemEnabled,
+            "lock_resolution": lockResolution,
         ])
         server.publish(self, SessionStatus(
             peer: peerStr, width: result.width, height: result.height,
@@ -514,7 +519,7 @@ final class Session {
     private func startPipeline(
         display info: DisplayInfo, reqW: Int, reqH: Int,
         reqFps: Int, negotiatedFps: Int, negotiatedKbps: Int,
-        hevc: Bool, chroma444: Bool, flags: UInt8, telemetryEnabled: Bool
+        hevc: Bool, chroma444: Bool, flags: UInt8, telemetryEnabled: Bool, lockResolution: Bool
     ) throws -> (width: Int, height: Int, activeFps: Int, activeKbps: Int, chroma444: Bool, revision: UInt32, cursorScale: Double) {
         // Right after a wake ScreenCaptureKit can take a moment to list the display again.
         var displays = try ScreenCapture.shareableDisplays()
@@ -547,6 +552,7 @@ final class Session {
         let activeKbps = ctrl.currentKbps
 
         self.telemetryEnabled = telemetryEnabled
+        self.lockResolution = lockResolution
         self.sessionWidth = w
         self.sessionHeight = h
         self.nativeW = pw; self.nativeH = ph
@@ -1068,7 +1074,7 @@ final class Session {
     /// Clean seconds count on a still screen too: it used to take 30 busy seconds in a row, which
     /// a desktop rarely has, so a lowered resolution stayed for the rest of the session.
     private func updateCongestLevel(metrics m: OneSecMetrics, ctrl: AdaptiveController, nowUs: UInt64) {
-        guard !hidden else { return }
+        guard !hidden, !lockResolution else { return }
         let active = m.encFrames >= 10
         if active {
             netBadWindows.append(ctrl.lastNetBad)
@@ -1100,7 +1106,7 @@ final class Session {
     private func updateStreamSize(reason: String) {
         guard nativeW > 0, nativeH > 0, baseW > 0 else { return }
         var s = Double(baseW) / Double(nativeW)
-        if viewportW > 0 && viewportH > 0 {
+        if !lockResolution && viewportW > 0 && viewportH > 0 {
             s = min(s, Double(viewportW) / Double(nativeW), Double(viewportH) / Double(nativeH))
         }
         s *= Self.congestScales[congestLevel]
@@ -1233,7 +1239,7 @@ final class Session {
         case P.requestKeyframe:
             triggerKeyframe()
         case P.viewport:
-            guard let vw = r.u16(), let vh = r.u16() else { return }
+            guard let vw = r.u16(), let vh = r.u16(), !lockResolution else { return }
             metricsQueue.async { [weak self] in
                 guard let self = self else { return }
                 self.viewportW = Int(vw); self.viewportH = Int(vh)

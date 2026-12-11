@@ -341,6 +341,7 @@ mod tests {
         let p = Params {
             width: 1920,
             height: 1080,
+            lock_resolution: false,
             fps: 60,
             bitrate_kbps: 20_000,
             hevc: false,

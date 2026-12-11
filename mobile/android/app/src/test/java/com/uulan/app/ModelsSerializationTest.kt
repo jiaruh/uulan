@@ -49,6 +49,7 @@ class ModelsSerializationTest {
         val cfg = AppConfig(
             settings = StreamSettings(
                 resolution = Resolution.R1080,
+                lockResolution = true,
                 fps = 90,
                 quality = Quality.Original,
                 customMbps = 120,
@@ -68,6 +69,7 @@ class ModelsSerializationTest {
         )
         val parsed = AppConfig.fromJsonString(cfg.toJsonString())
         assertEquals(Resolution.R1080, parsed.settings.resolution)
+        assertTrue(parsed.settings.lockResolution)
         assertEquals(90, parsed.settings.fps)
         assertEquals(Quality.Original, parsed.settings.quality)
         assertEquals(CodecPref.Hevc, parsed.settings.codec)
@@ -84,6 +86,7 @@ class ModelsSerializationTest {
         assertEquals(47800, connectJson.getInt("port"))
         assertEquals(1920, connectJson.getInt("width"))
         assertEquals(1080, connectJson.getInt("height"))
+        assertTrue(connectJson.getBoolean("lock_resolution"))
         assertEquals(90, connectJson.getInt("fps"))
         assertTrue(connectJson.getBoolean("hevc"))
         assertTrue(connectJson.getBoolean("chroma_444"))

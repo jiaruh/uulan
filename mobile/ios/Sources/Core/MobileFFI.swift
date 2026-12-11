@@ -93,6 +93,7 @@ struct SavedHostEntry: Identifiable, Equatable, Codable {
 
 struct DesktopConfigSettings: Equatable, Codable {
     var resolution: String = "R1440"
+    var lockResolution: Bool = false
     var fps: Int = 120
     var quality: String = "Ultra"
     var customMbps: Int = 80
@@ -109,7 +110,9 @@ struct DesktopConfigSettings: Equatable, Codable {
     var edgePos: Double = 0.5
 
     enum CodingKeys: String, CodingKey {
-        case resolution, fps, quality
+        case resolution
+        case lockResolution = "lock_resolution"
+        case fps, quality
         case customMbps = "custom_mbps"
         case codec
         case chroma444 = "chroma_444"
@@ -127,6 +130,7 @@ struct DesktopConfigSettings: Equatable, Codable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         resolution = try c.decodeIfPresent(String.self, forKey: .resolution) ?? "R1440"
+        lockResolution = try c.decodeIfPresent(Bool.self, forKey: .lockResolution) ?? false
         fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? 120
         quality = try c.decodeIfPresent(String.self, forKey: .quality) ?? "Ultra"
         customMbps = try c.decodeIfPresent(Int.self, forKey: .customMbps) ?? 80
@@ -146,6 +150,7 @@ struct DesktopConfigSettings: Equatable, Codable {
     var connectionSettings: UulanConnectionSettings {
         var s = UulanConnectionSettings()
         s.resolution = UulanResolution(rawValue: resolution) ?? .r1440
+        s.lockResolution = lockResolution
         s.fps = fps
         s.quality = UulanQuality(rawValue: quality) ?? .ultra
         s.customMbps = customMbps
@@ -160,6 +165,7 @@ struct DesktopConfigSettings: Equatable, Codable {
 
     mutating func apply(_ s: UulanConnectionSettings) {
         resolution = s.resolution.rawValue
+        lockResolution = s.lockResolution
         fps = s.fps
         quality = s.quality.rawValue
         customMbps = s.customMbps

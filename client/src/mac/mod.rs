@@ -512,6 +512,7 @@ fn viewer_params_json(req: &SessionRequest, game: bool, window_place: Option<&Va
         "password": p.password,
         "width": p.width,
         "height": p.height,
+        "lock_resolution": p.lock_resolution,
         "fps": p.fps,
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
@@ -602,10 +603,11 @@ struct MacSession {
     game_reconnect: bool,
 }
 
-fn params_key(p: &uulan_core::net::Params) -> (u16, u16, u16, u32, bool, bool, bool, bool, u32, bool) {
+fn params_key(p: &uulan_core::net::Params) -> (u16, u16, bool, u16, u32, bool, bool, bool, bool, u32, bool) {
     (
         p.width,
         p.height,
+        p.lock_resolution,
         p.fps,
         p.bitrate_kbps,
         p.hevc,

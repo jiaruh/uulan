@@ -66,6 +66,8 @@ pub struct Ctl {
     /// The viewer's requested bitrate: the rate control's ceiling.
     ceiling_kbps: u32,
     adaptive: bool,
+    /// Viewer asked for a fixed stream size: ignore both the initial and later viewport size.
+    lock_resolution: bool,
     viewport: Mutex<Option<(u32, u32)>>,
     viewport_changed: AtomicBool,
     pub cursor_scale: AtomicU32,
@@ -311,6 +313,7 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         (Some(w), Some(h), Some(s)) if w > 0 && h > 0 => Some((w, h, s)),
         _ => None,
     };
+    let lock_resolution = r.u8().unwrap_or(0) & HELLO_OPT_LOCK_RESOLUTION != 0;
     if !server.password_matches(pw) {
         log(format!("wrong password from {ip}"));
         return ack_error(&mut rd, 1, "");
@@ -391,7 +394,8 @@ pub fn run(server: Arc<Server>, stream: TcpStream) {
         kbps: AtomicU32::new(if telemetry { kbps.min(adapt::START_KBPS) } else { kbps }),
         ceiling_kbps: kbps,
         adaptive: telemetry,
-        viewport: Mutex::new(hello_viewport),
+        lock_resolution,
+        viewport: Mutex::new(if lock_resolution { None } else { hello_viewport }),
         viewport_changed: AtomicBool::new(false),
         cursor_scale: AtomicU32::new(1f32.to_bits()),
         enc_stats: Arc::new(EncStats::default()),
@@ -632,7 +636,9 @@ fn dispatch(s: &Arc<Session>, inj: &Injector, ty: u8, body: &[u8]) {
         T_VIEWPORT => {
             if let (Some(w), Some(h)) = (r.u16(), r.u16()) {
                 *s.ctl.viewport.lock().unwrap() = Some((w as u32, h as u32));
-                s.ctl.viewport_changed.store(true, Relaxed);
+                if !s.ctl.lock_resolution {
+                    s.ctl.viewport_changed.store(true, Relaxed);
+                }
             }
         }
         T_VISIBILITY => {
@@ -1079,7 +1085,7 @@ fn video_loop(
         let (hevc, chroma_444, software) =
             enc_slot.as_ref().map_or((false, false, cap.software), |e| (e.hevc, e.chroma_444, e.software || cap.software));
         // Window-sized stream: re-create the encoder at the new size, continuing the frame ids.
-        if ctl.viewport_changed.load(Relaxed) && last_resize.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
+        if !ctl.lock_resolution && ctl.viewport_changed.load(Relaxed) && last_resize.map_or(true, |t| t.elapsed() >= Duration::from_secs(1)) {
             ctl.viewport_changed.store(false, Relaxed);
             let vp = *ctl.viewport.lock().unwrap();
             let want = window_size(cap.native, base, vp);

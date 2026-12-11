@@ -55,6 +55,8 @@ public struct ViewerParams: Equatable, Sendable {
     /// 0 = the display's native size (the window's viewport limits it afterwards).
     public var width: Int
     public var height: Int
+    /// Keep the negotiated stream size fixed (no congestion/window resizing on newer hosts).
+    public var lockResolution: Bool
     public var fps: Int
     public var kbps: Int
     public var hevc: Bool
@@ -78,6 +80,7 @@ public struct ViewerParams: Equatable, Sendable {
         password: String,
         width: Int = 0,
         height: Int = 0,
+        lockResolution: Bool = false,
         fps: Int = 60,
         kbps: Int = 50_000,
         hevc: Bool = false,
@@ -94,6 +97,7 @@ public struct ViewerParams: Equatable, Sendable {
         self.password = password
         self.width = width
         self.height = height
+        self.lockResolution = lockResolution
         self.fps = fps
         self.kbps = kbps
         self.hevc = hevc
@@ -112,6 +116,7 @@ public struct ViewerParams: Equatable, Sendable {
             lhs.password == rhs.password &&
             lhs.width == rhs.width &&
             lhs.height == rhs.height &&
+            lhs.lockResolution == rhs.lockResolution &&
             lhs.fps == rhs.fps &&
             lhs.kbps == rhs.kbps &&
             lhs.hevc == rhs.hevc &&
@@ -540,7 +545,8 @@ public final class ViewerSession {
     public static func connect(_ p: ViewerParams, ffi: UulanViewerFFI = UulanViewerFFI.shared) throws -> ViewerSession {
         var req: [String: Any] = [
             "host": p.host, "port": Int(p.port), "password": p.password,
-            "width": p.width, "height": p.height, "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
+            "width": p.width, "height": p.height, "lock_resolution": p.lockResolution,
+            "fps": p.fps, "kbps": p.kbps, "hevc": p.hevc,
             "audio": p.audio, "clipboard": p.clipboard, "chroma_444": p.hevc && p.chroma444 && hevc444Supported(),
             "display_id": Int(p.displayId), "cursor_in_video": p.cursorInVideo,
         ]

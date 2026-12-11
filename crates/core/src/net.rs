@@ -25,6 +25,8 @@ pub struct Params {
     /// 0x0 = the display's native resolution.
     pub width: u16,
     pub height: u16,
+    /// Keep this stream at the negotiated size (no congestion/window resizing on newer hosts).
+    pub lock_resolution: bool,
     pub fps: u16,
     pub bitrate_kbps: u32,
     pub hevc: bool,
@@ -915,12 +917,17 @@ fn hello(p: &Params) -> Vec<u8> {
         .bytes(pw);
     let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
-    if viewport.is_some() || screen.is_some() {
+    // The option byte is positional: keep zero viewport/screen placeholders before it when needed.
+    if viewport.is_some() || screen.is_some() || p.lock_resolution {
         let (vw, vh) = viewport.unwrap_or((0, 0));
         w.u16(vw).u16(vh);
     }
-    if let Some((sw, sh, scale)) = screen {
+    if screen.is_some() || p.lock_resolution {
+        let (sw, sh, scale) = screen.unwrap_or((0, 0, 0));
         w.u16(sw).u16(sh).u16(scale);
+    }
+    if p.lock_resolution {
+        w.u8(HELLO_OPT_LOCK_RESOLUTION);
     }
     w.0
 }
@@ -2128,6 +2135,7 @@ mod tests {
         Params {
             width: 2560,
             height: 1440,
+            lock_resolution: false,
             fps: 120,
             bitrate_kbps: 58_000,
             hevc: false,
@@ -2149,18 +2157,29 @@ mod tests {
         let base = hello(&p).len();
         let tail = |p: &Params| {
             let h = hello(p);
-            h[base..].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>()
+            h[base..].to_vec()
         };
+        let u16s = |b: &[u8]| b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>();
         assert!(tail(&p).is_empty(), "nothing after the password without a window or screen");
         p.viewport = Some((1280, 720));
-        assert_eq!(tail(&p), [1280, 720]);
+        assert_eq!(u16s(&tail(&p)), [1280, 720]);
         // The screen comes after the viewport; without a window, a 0×0 viewport keeps its place.
         p.screen = Some((3840, 2160, 150));
-        assert_eq!(tail(&p), [1280, 720, 3840, 2160, 150]);
+        assert_eq!(u16s(&tail(&p)), [1280, 720, 3840, 2160, 150]);
         p.viewport = None;
-        assert_eq!(tail(&p), [0, 0, 3840, 2160, 150]);
+        assert_eq!(u16s(&tail(&p)), [0, 0, 3840, 2160, 150]);
         p.screen = Some((0, 0, 100));
         assert!(tail(&p).is_empty());
+        // The lock option is positional too: zero viewport/screen placeholders, then one byte.
+        p.screen = None;
+        p.lock_resolution = true;
+        let t = tail(&p);
+        assert_eq!(u16s(&t[..10]), [0, 0, 0, 0, 0]);
+        assert_eq!(t[10], HELLO_OPT_LOCK_RESOLUTION);
+        p.screen = Some((3840, 2160, 150));
+        let t = tail(&p);
+        assert_eq!(u16s(&t[..10]), [0, 0, 3840, 2160, 150]);
+        assert_eq!(t[10], HELLO_OPT_LOCK_RESOLUTION);
     }
 
     fn hello_ack_payload() -> Vec<u8> {

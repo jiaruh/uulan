@@ -93,6 +93,14 @@ fun SettingsTab(
                             engine.updateSettings { it.copy(resolution = Resolution.entries[idx]) }
                         },
                     )
+                    SwitchPreference(
+                        title = "锁定分辨率",
+                        summary = "网络拥塞或窗口大小变化时保持所选分辨率；码率和帧率仍会自适应",
+                        checked = settings.lockResolution,
+                        onCheckedChange = { on ->
+                            engine.updateSettings { it.copy(lockResolution = on) }
+                        },
+                    )
                     WindowDropdownPreference(
                         title = "目标帧率",
                         items = FPS_CHOICES.map { "$it fps" },

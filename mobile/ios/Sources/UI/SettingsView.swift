@@ -24,6 +24,8 @@ struct SettingsView: View {
                     }
                 }
 
+                Toggle("锁定分辨率", isOn: settingsBinding.lockResolution)
+
                 Picker("默认帧率", selection: settingsBinding.fps) {
                     ForEach(UulanConnectionSettings.fpsChoices, id: \.self) { f in
                         Text("\(f) fps").tag(f)
@@ -95,7 +97,7 @@ struct SettingsView: View {
             } header: {
                 Text("画面与编码")
             } footer: {
-                Text("自动编码会在 4K 及以上或启用 4:4:4 时优先使用 HEVC，其余低延迟场景使用 H.264。")
+                Text("锁定分辨率后，网络拥塞或窗口大小变化时保持所选分辨率；码率和帧率仍会自适应。自动编码会在 4K 及以上或启用 4:4:4 时优先使用 HEVC。")
             }
 
             Section("功能与会话") {

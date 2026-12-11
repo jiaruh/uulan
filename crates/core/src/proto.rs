@@ -85,6 +85,10 @@ pub const F_FILE_CLIP_BIDIR: u8 = 1 << 6;
 /// Optional 4:4:4 chroma subsampling (crisper small text & code over LAN); ignored by older hosts.
 pub const F_CHROMA_444: u8 = 1 << 7;
 
+/// Optional Hello trailer after viewport/screen: bit0 asks the host to keep the negotiated
+/// stream size fixed (no congestion or viewport resizing). Older hosts ignore it.
+pub const HELLO_OPT_LOCK_RESOLUTION: u8 = 1 << 0;
+
 /// Clipboard (0x0A) formats.
 pub const CLIP_TEXT: u8 = 0;
 /// Bidirectional (H -> C under F_FILE_CLIP; C -> H under F_FILE_CLIP_BIDIR): files on the

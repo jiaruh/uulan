@@ -66,6 +66,8 @@ pub enum Cmd {
     BrowseFiles,
     /// Toggle optional 4:4:4 chroma subsampling (requires reconnect).
     Chroma444,
+    /// Keep the stream at the negotiated size (requires reconnect).
+    LockResolution,
 }
 
 const ID_DISPLAY: u32 = 1000;
@@ -103,6 +105,7 @@ impl Cmd {
             Cmd::DisplayOff => 1516,
             Cmd::PickPrivacyImage => 1517,
             Cmd::ClearPrivacyImage => 1518,
+            Cmd::LockResolution => 1519,
             Cmd::Combo(k) => ID_COMBO + k as u32,
             Cmd::Minimize => 1700,
             Cmd::Disconnect => 1701,
@@ -137,6 +140,7 @@ impl Cmd {
             1516 => Cmd::DisplayOff,
             1517 => Cmd::PickPrivacyImage,
             1518 => Cmd::ClearPrivacyImage,
+            1519 => Cmd::LockResolution,
             _ if at(ID_COMBO, 100).is_some() => Cmd::Combo(at(ID_COMBO, 100)?),
             1700 => Cmd::Minimize,
             1701 => Cmd::Disconnect,
@@ -542,6 +546,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
         MenuKind::Quality => {
             stream_items(st, &mut out);
             out.push(Entry::Separator);
+            out.push(Entry::cmd("锁定分辨率", Cmd::LockResolution, s.lock_resolution));
             out.push(chroma_444_entry(st));
             out.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if v == Viewer::Windows {
@@ -611,6 +616,7 @@ pub fn menu(kind: MenuKind, st: &State) -> Vec<Entry> {
             }
             more.push(Entry::cmd("显示统计", Cmd::Stats, s.show_stats).with_hotkey(v));
             more.push(Entry::cmd("全屏时显示悬浮按钮", Cmd::Toolbar, s.show_toolbar).with_hotkey(v));
+            more.push(Entry::cmd("锁定分辨率", Cmd::LockResolution, s.lock_resolution));
             more.push(chroma_444_entry(st));
             more.push(Entry::cmd("光标画进视频", Cmd::CursorInVideo, s.cursor_in_video));
             if st.swap_applies() {
@@ -785,6 +791,10 @@ pub fn apply(cmd: Cmd, s: &mut Settings, game: bool) -> Option<bool> {
         }
         Cmd::Chroma444 => {
             s.chroma_444 = !s.chroma_444;
+            true
+        }
+        Cmd::LockResolution => {
+            s.lock_resolution = !s.lock_resolution;
             true
         }
         Cmd::SwapCtrlCmd => {
@@ -1078,6 +1088,8 @@ mod tests {
         assert!(s.chroma_444);
         assert_eq!(apply(Cmd::Chroma444, &mut s, true), Some(true));
         assert!(!s.chroma_444);
+        assert_eq!(apply(Cmd::LockResolution, &mut s, false), Some(true));
+        assert!(s.lock_resolution);
         assert_eq!(apply(Cmd::Fullscreen, &mut s, false), None);
         assert_eq!(hotkey('o'), Some(Action::OpenMenu));
         assert_eq!(Cmd::Game.hotkey(), Some('G'));

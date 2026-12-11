@@ -410,6 +410,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
     public static let fpsChoices: [Int] = [30, 60, 90, 120, 144]
 
     public var resolution: UulanResolution = .r1440
+    public var lockResolution: Bool = false
     public var fps: Int = 120
     public var quality: UulanQuality = .ultra
     public var customMbps: Int = 80
@@ -421,6 +422,27 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
     public var swapCtrlCmd: Bool = true
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case resolution, lockResolution, fps, quality, customMbps, codec, chroma444, audio, clipboard, cursorInVideo, swapCtrlCmd
+    }
+
+    /// Settings written before a field existed keep their defaults.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        resolution = try c.decodeIfPresent(UulanResolution.self, forKey: .resolution) ?? resolution
+        lockResolution = try c.decodeIfPresent(Bool.self, forKey: .lockResolution) ?? lockResolution
+        fps = try c.decodeIfPresent(Int.self, forKey: .fps) ?? fps
+        quality = try c.decodeIfPresent(UulanQuality.self, forKey: .quality) ?? quality
+        customMbps = try c.decodeIfPresent(Int.self, forKey: .customMbps) ?? customMbps
+        codec = try c.decodeIfPresent(UulanCodecPref.self, forKey: .codec) ?? codec
+        chroma444 = try c.decodeIfPresent(Bool.self, forKey: .chroma444) ?? chroma444
+        audio = try c.decodeIfPresent(Bool.self, forKey: .audio) ?? audio
+        clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard) ?? clipboard
+        cursorInVideo = try c.decodeIfPresent(Bool.self, forKey: .cursorInVideo) ?? cursorInVideo
+        swapCtrlCmd = try c.decodeIfPresent(Bool.self, forKey: .swapCtrlCmd) ?? swapCtrlCmd
+    }
 
     public func bitrateKbps(size: (width: Int, height: Int)) -> Int {
         if quality == .custom {
@@ -457,6 +479,7 @@ public struct UulanConnectionSettings: Equatable, Codable, Sendable {
             password: password,
             width: req.width,
             height: req.height,
+            lockResolution: lockResolution,
             fps: fps,
             kbps: bitrateKbps(size: est),
             hevc: hevc,

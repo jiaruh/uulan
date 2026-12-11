@@ -83,6 +83,8 @@ public enum P {
     public static let flagFileClipBidir: UInt8 = 1 << 6
     /// 4:4:4 chroma subsampling (HEVC Main 4:4:4 / AYUV).
     public static let flagChroma444: UInt8 = 1 << 7
+    /// Optional Hello trailer after viewport/screen: bit0 keeps the stream size fixed.
+    public static let helloOptLockResolution: UInt8 = 1 << 0
     /// Clipboard message formats (the payload's first byte; a payload without one is text).
     public static let clipText: UInt8 = 0
     public static let clipFiles: UInt8 = 1

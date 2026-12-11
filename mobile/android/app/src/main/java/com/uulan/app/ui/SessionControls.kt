@@ -853,6 +853,14 @@ fun SessionControlSidebar(
                                     }
                                 },
                             )
+                            SwitchPreference(
+                                title = "锁定分辨率",
+                                summary = "网络或窗口变化时不改流分辨率",
+                                checked = settings.lockResolution,
+                                onCheckedChange = { on ->
+                                    engine.reconnectWith(newSettings = settings.copy(lockResolution = on))
+                                },
+                            )
                             WindowDropdownPreference(
                                 title = "帧率",
                                 items = FPS_CHOICES.map { "$it fps" },

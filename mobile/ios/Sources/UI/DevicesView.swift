@@ -396,6 +396,7 @@ private struct ConnectSheet: View {
                             Text(r.label).tag(r)
                         }
                     }
+                    Toggle("锁定分辨率", isOn: $settings.lockResolution)
                     Picker("帧率", selection: $settings.fps) {
                         ForEach(UulanConnectionSettings.fpsChoices, id: \.self) { f in
                             Text("\(f) fps").tag(f)

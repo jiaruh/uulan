@@ -1311,6 +1311,15 @@ impl MainView {
                     group(&theme)
                         .child(toggle("audio", "声音", "播放对方电脑的声音（48 kHz 立体声）", st.audio, |c, v| c.settings.audio = v, true, cx))
                         .child(toggle("clipboard", "剪贴板同步", "两边复制的文本与文件自动同步", st.clipboard, |c, v| c.settings.clipboard = v, false, cx))
+                        .child(toggle(
+                            "lock_resolution",
+                            "锁定分辨率",
+                            "网络拥塞或窗口大小变化时保持所选分辨率；码率和帧率仍会自适应",
+                            st.lock_resolution,
+                            |c, v| c.settings.lock_resolution = v,
+                            false,
+                            cx,
+                        ))
                         .child(setting_row(
                             "4:4:4 清晰文字（办公/代码）",
                             Some(chroma_tip.into()),

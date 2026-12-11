@@ -766,6 +766,18 @@ struct SessionControlSidebar: View {
                 viewModel.applySettings(s)
             }
 
+            Toggle("锁定分辨率", isOn: Binding(
+                get: { viewModel.settings.lockResolution },
+                set: { on in
+                    var s = viewModel.settings
+                    s.lockResolution = on
+                    viewModel.applySettings(s)
+                }
+            ))
+            .font(.system(size: 13))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+
             sidebarMenuPicker(
                 title: "帧率",
                 valueLabel: "\(viewModel.settings.fps) fps",

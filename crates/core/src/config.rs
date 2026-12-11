@@ -154,6 +154,8 @@ pub const FPS_CHOICES: [u16; 5] = [30, 60, 90, 120, 144];
 #[serde(default)]
 pub struct Settings {
     pub resolution: Resolution,
+    /// Keep the negotiated stream size fixed: no congestion or window-size resizing.
+    pub lock_resolution: bool,
     pub fps: u16,
     pub quality: Quality,
     pub custom_mbps: u32,
@@ -178,6 +180,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             resolution: Resolution::R1440,
+            lock_resolution: false,
             fps: 120,
             quality: Quality::Ultra,
             custom_mbps: 80,
@@ -224,6 +227,7 @@ impl Settings {
         Params {
             width: w,
             height: h,
+            lock_resolution: self.lock_resolution,
             fps: self.fps,
             bitrate_kbps: self.bitrate_kbps(size),
             hevc,

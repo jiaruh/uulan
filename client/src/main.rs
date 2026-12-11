@@ -43,6 +43,7 @@ usage: uulan                      open the main window
                       exact stream size (the host keeps the aspect ratio, never upscales)
   --fps N             frame rate cap
   --bitrate KBPS      video bitrate (default: from the quality preset)
+  --lock-resolution   keep the stream size fixed (no congestion/window resizing)
   --codec auto|h264|hevc
   --display ID        host display id (default: main display)
   --screen WxH[@PCT]  the screen to tell the host about (pixels, scale in percent; default: the
@@ -138,6 +139,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Cli>> {
             "--height" => h = Some(val("--height")?.parse::<u16>()?),
             "--fps" => s.fps = val("--fps")?.parse()?,
             "--bitrate" => bitrate = Some(val("--bitrate")?.parse::<u32>()?),
+            "--lock-resolution" => s.lock_resolution = true,
             "--codec" => {
                 s.codec = match val("--codec")?.to_ascii_lowercase().as_str() {
                     "auto" => CodecPref::Auto,

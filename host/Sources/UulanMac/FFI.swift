@@ -310,6 +310,7 @@ private func parseViewerParams(_ obj: [String: Any]) -> ViewerParams? {
     var p = ViewerParams(host: host, port: UInt16(clamping: int("port", 47800)), password: password)
     p.width = int("width", 0)
     p.height = int("height", 0)
+    p.lockResolution = bool("lock_resolution", false)
     p.fps = int("fps", 60)
     p.kbps = int("kbps", 50_000)
     p.hevc = bool("hevc", false)
@@ -352,7 +353,7 @@ private func resolveViewer(_ id: UInt64) -> ViewerController? {
 }
 
 /// Connects (in the background) and opens a viewer window. Params JSON: host, port, password,
-/// width, height, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, swap_ctrl_cmd,
+/// width, height, lock_resolution, fps, kbps, hevc, audio, clipboard, display_id, cursor_in_video, swap_ctrl_cmd,
 /// show_stats, fullscreen, show_toolbar, edge_pos. Events: connected, reconnected,
 /// reconnect_failed, cmd, edge_pos, window_state, privacy, files, file_cancel, paste_files,
 /// host_copied, then exactly one closed. Any thread.

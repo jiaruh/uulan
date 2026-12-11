@@ -152,6 +152,7 @@ data class ConnectionPreset(
 
 data class StreamSettings(
     val resolution: Resolution = Resolution.R1440,
+    val lockResolution: Boolean = false,
     val fps: Int = 120,
     val quality: Quality = Quality.Ultra,
     val customMbps: Int = 80,
@@ -185,6 +186,7 @@ data class StreamSettings(
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("resolution", resolution.id)
+        put("lock_resolution", lockResolution)
         put("fps", fps)
         put("quality", quality.id)
         put("custom_mbps", customMbps.coerceIn(2, 400))
@@ -219,6 +221,7 @@ data class StreamSettings(
             put("password", password)
             put("width", resolution.reqWidth)
             put("height", resolution.reqHeight)
+            put("lock_resolution", lockResolution)
             put("fps", fps)
             put("kbps", bitrateKbps(nativeWidth, nativeHeight))
             put("hevc", useHevc(nativeWidth, nativeHeight, hevcAvailable))
@@ -238,6 +241,7 @@ data class StreamSettings(
             if (obj == null) return StreamSettings()
             return StreamSettings(
                 resolution = Resolution.fromId(obj.optString("resolution")),
+                lockResolution = obj.optBoolean("lock_resolution", false),
                 fps = obj.optInt("fps", 120).let { if (it in FPS_CHOICES) it else 120 },
                 quality = Quality.fromId(obj.optString("quality")),
                 customMbps = obj.optInt("custom_mbps", 80).coerceIn(2, 400),

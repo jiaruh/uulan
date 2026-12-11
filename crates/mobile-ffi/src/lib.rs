@@ -303,6 +303,7 @@ pub(crate) fn mobile_build_params_impl(
     json!({
         "width": p.width,
         "height": p.height,
+        "lock_resolution": p.lock_resolution,
         "fps": p.fps,
         "kbps": p.bitrate_kbps,
         "hevc": p.hevc,
@@ -349,6 +350,7 @@ pub(crate) fn net_connect_impl(params_json: &str) -> Result<Box<NetSession>, Str
     let p = Params {
         width: int("width", 0) as u16,
         height: int("height", 0) as u16,
+        lock_resolution: flag("lock_resolution"),
         fps: int("fps", 60) as u16,
         bitrate_kbps: int("kbps", 50_000) as u32,
         hevc,
@@ -1388,7 +1390,7 @@ mod tests {
         assert!(!opts["resolutions"].as_array().unwrap().is_empty());
         assert_eq!(opts["fps_choices"], json!([30, 60, 90, 120, 144]));
 
-        let settings_c = CString::new(r#"{"resolution":"R1080","fps":60,"quality":"High"}"#).unwrap();
+        let settings_c = CString::new(r#"{"resolution":"R1080","lock_resolution":true,"fps":60,"quality":"High"}"#).unwrap();
         let pw_c = CString::new("123456").unwrap();
         let built: Value = serde_json::from_str(&take_c_str(unsafe {
             uulan_mobile_build_params(settings_c.as_ptr(), pw_c.as_ptr(), 0, 1920, 1080, true)
@@ -1397,6 +1399,7 @@ mod tests {
         assert_eq!(built["width"], 1920);
         assert_eq!(built["height"], 1080);
         assert_eq!(built["fps"], 60);
+        assert_eq!(built["lock_resolution"], true);
         assert_eq!(built["password"], "123456");
 
         let _ = std::fs::remove_dir_all(&base);
