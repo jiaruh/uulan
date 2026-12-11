@@ -573,6 +573,9 @@ pub struct InputSender {
     /// Hash of the privacy-screen picture last sent on this TCP connection (None = not synced yet,
     /// Some(None) = cleared/black, Some(Some(h)) = sent that picture).
     sent_privacy_image: Mutex<Option<Option<u64>>>,
+    /// A fixed-size stream does not follow the viewer window, even on a host too old for the
+    /// Hello option: don't offer the size it would adapt to.
+    lock_resolution: bool,
 }
 
 impl InputSender {
@@ -727,6 +730,9 @@ impl InputSender {
     /// The window's video area in physical pixels: the host streams at most that much
     /// (same aspect ratio), so a small window costs less and is shown 1:1 without rescaling.
     pub fn viewport(&self, w: u32, h: u32) {
+        if self.lock_resolution {
+            return;
+        }
         let mut wr = Writer::with_capacity(4);
         wr.u16(w.min(65535) as u16).u16(h.min(65535) as u16);
         self.tcp_send(T_VIEWPORT, &wr.0);
@@ -915,7 +921,7 @@ fn hello(p: &Params) -> Vec<u8> {
         .u32(p.display_id)
         .u16(pw.len() as u16)
         .bytes(pw);
-    let viewport = p.viewport.filter(|v| v.0 > 0 && v.1 > 0);
+    let viewport = if p.lock_resolution { None } else { p.viewport }.filter(|v| v.0 > 0 && v.1 > 0);
     let screen = p.screen.filter(|s| s.0 > 0 && s.1 > 0);
     // The option byte is positional: keep zero viewport/screen placeholders before it when needed.
     if viewport.is_some() || screen.is_some() || p.lock_resolution {
@@ -1050,6 +1056,7 @@ pub fn connect(host: &str, port: u16, p: &Params) -> Result<Client> {
         // Ctrl<->Win only makes Ctrl+C mean Cmd+C on a Mac; a Windows host gets keys as they are.
         swap_ctrl_cmd: AtomicBool::new(p.swap_ctrl_cmd && info.host_os == OS_MAC),
         sent_privacy_image: Mutex::new(None),
+        lock_resolution: p.lock_resolution,
     });
 
     let (ev_tx, ev_rx) = channel();
@@ -1948,6 +1955,7 @@ mod tests {
             last_kf_req_us: AtomicU64::new(0),
             swap_ctrl_cmd: AtomicBool::new(false),
             sent_privacy_image: Mutex::new(None),
+            lock_resolution: false,
         });
         let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
         let (rx, frames) = UdpRx::new(sock, host.local_addr().unwrap(), TOKEN, false, input, Arc::default(), Arc::default());
@@ -2171,7 +2179,9 @@ mod tests {
         p.screen = Some((0, 0, 100));
         assert!(tail(&p).is_empty());
         // The lock option is positional too: zero viewport/screen placeholders, then one byte.
+        // Locking means the viewport is not offered at all, so older hosts won't follow it either.
         p.screen = None;
+        p.viewport = Some((1280, 720));
         p.lock_resolution = true;
         let t = tail(&p);
         assert_eq!(u16s(&t[..10]), [0, 0, 0, 0, 0]);
